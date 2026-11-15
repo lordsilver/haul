@@ -1,11 +1,12 @@
 name: Release
 
 # Pushing a tag like v0.1.0 builds the Windows installers and the headless
-# `haul` server, and publishes them as a GitHub release with checksums (and
-# build provenance while the repository is public). Running it by hand builds
-# the same files as workflow artifacts, without a release; given an existing
-# tag, it builds that tag's source with this workflow and replaces the tag's
-# release, so older releases can follow the current file names and notes.
+# `haul` server, and publishes them as a GitHub release (with build provenance
+# while the repository is public; GitHub records each file's SHA-256 itself).
+# Running it by hand builds the same files as workflow artifacts, without a
+# release; given an existing tag, it builds that tag's source with this
+# workflow and replaces the tag's release, so older releases can follow the
+# current file names and notes.
 
 on:
   push:
