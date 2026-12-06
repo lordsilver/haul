@@ -35,11 +35,13 @@ jobs:
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: actions/setup-node@v7
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
-          node-version: 26
+          cache: false
+          mise_dir: ${{ runner.temp }}/mise
       # crates/haul-desktop/windows/installer.nsi is Tauri's installer template
       # for this CLI version, with Haul's changes; update the two together.
       - name: Build
@@ -91,8 +93,14 @@ jobs:
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+        with:
+          cache: false
+          mise_dir: ${{ runner.temp }}/mise
+          install_args: rust
       - name: Build
         run: cargo build --locked --release -p haul-web --target ${{ matrix.target }}
       - name: Package
