@@ -22,7 +22,7 @@ The server listens on 127.0.0.1 only, and has no login: anything running on the 
 
 ## Building from source
 
-With Rust 1.96 or later:
+With Rust 1.100.1 or later:
 
 ```sh
 git clone https://github.com/lordsilver/haul && cd haul
