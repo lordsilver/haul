@@ -21,6 +21,13 @@ const DELETED: &str = "ddownload: the file was deleted";
 async fn page(cx: &Cx<'_>, url: &str) -> Result<Option<String>, ResolveError> {
     let r = cx.http.client.get(url).send().await?;
     super::rate_limited(&r)?;
+    let status = r.status().as_u16();
+    if matches!(status, 404 | 410) {
+        return Err(ResolveError::gone(DELETED));
+    }
+    if status >= 500 {
+        return Err(ResolveError::Network(format!("ddownload: HTTP {status}")));
+    }
     let page = r.text().await?;
     if page.contains("File Not Found") {
         return Err(ResolveError::gone(DELETED));

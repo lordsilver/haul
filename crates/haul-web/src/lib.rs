@@ -296,9 +296,10 @@ async fn json_errors(resp: Response) -> Response {
 }
 
 fn is_local(authority: &str, port: u16) -> bool {
-    ["127.0.0.1", "localhost", "[::1]"]
-        .iter()
-        .any(|host| authority == format!("{host}:{port}"))
+    ["127.0.0.1", "localhost", "[::1]"].iter().any(|host| {
+        authority.eq_ignore_ascii_case(&format!("{host}:{port}"))
+            || (port == 80 && authority.eq_ignore_ascii_case(host))
+    })
 }
 
 async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {

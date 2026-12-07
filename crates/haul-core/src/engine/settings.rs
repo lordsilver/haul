@@ -102,7 +102,12 @@ fn text_list(value: &Value, key: &str, trim: bool) -> Result<Vec<String>, String
             .map(|v| v.as_str().map(str::to_string))
             .collect::<Option<_>>()
             .ok_or_else(|| format!("{key} is a list of texts"))?,
-        None => text(value, key)?.lines().map(str::to_string).collect(),
+        None => value
+            .as_str()
+            .ok_or_else(|| format!("{key} must be text"))?
+            .lines()
+            .map(str::to_string)
+            .collect(),
     };
     Ok(list
         .into_iter()
@@ -930,4 +935,24 @@ fn check_proxy(proxy: &str) -> Result<(), String> {
         ));
     }
     Http::new(Some(proxy), config::USER_AGENT).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::text_list;
+
+    #[test]
+    fn text_list_keeps_spaces_in_passwords_when_untrimmed() {
+        let got = text_list(
+            &json!(" leading\nmiddle\ntrailing "),
+            "archive_passwords",
+            false,
+        )
+        .unwrap();
+        assert_eq!(got, [" leading", "middle", "trailing "]);
+        let trimmed = text_list(&json!(" leading\nmiddle\ntrailing "), "proxies", true).unwrap();
+        assert_eq!(trimmed, ["leading", "middle", "trailing"]);
+    }
 }

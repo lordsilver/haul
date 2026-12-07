@@ -12,8 +12,8 @@ use reqwest::header::{ACCEPT_ENCODING, RANGE};
 
 use super::{
     Cx, Entry, FILE_EXTENSIONS, Look, Need, Probed, ResolveError, content_length, content_range,
-    content_type, disposition_name, gates, gone_or_broken, guess_name, header_checksum, host_of,
-    known, rate_limited, real, site_of, wraps,
+    disposition_name, gates, gone_or_broken, guess_name, header_checksum, host_of, is_html_type,
+    is_text_html, known, rate_limited, real, site_of, wraps,
 };
 
 pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, ResolveError> {
@@ -59,7 +59,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         return Err(guarded_by(url, r).await);
     }
     rate_limited(&r)?;
-    if status < 400 && !content_type(r.headers()).contains("text/html") {
+    if status < 400 && !is_text_html(r.headers()) {
         let size = match content_range(r.headers()) {
             Some((_, total)) => total,
             None => content_length(r.headers()),
@@ -185,10 +185,14 @@ pub(crate) fn gate_message(url: &str, gate: Option<gates::Gate>) -> String {
 
 const PEEK: usize = 64 * 1024;
 
-static OG_TITLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)property="og:title"\s+content="([^"]+)""#).unwrap());
+static OG_TITLE: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    [
+        Regex::new(r#"(?i)<meta\b[^>]*\bproperty\s*=\s*["']og:title["'][^>]*\bcontent\s*=\s*["']([^"']+)["']"#).unwrap(),
+        Regex::new(r#"(?i)<meta\b[^>]*\bcontent\s*=\s*["']([^"']+)["'][^>]*\bproperty\s*=\s*["']og:title["']"#).unwrap(),
+    ]
+});
 static TITLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)<title>([^<]+)</title>").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)<title\b[^>]*>([^<]+)</title>").unwrap());
 static FILE_IN_TITLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(r#"(?i)([^\s<>/:*?"|]+\.(?:{FILE_EXTENSIONS})\b)"#)).unwrap()
 });
@@ -219,7 +223,7 @@ pub(super) async fn probe(cx: &Cx<'_>, url: &str) -> Option<Probed> {
 
 /// Whether `r` is a web page that answered (not an error's page).
 fn is_html(r: &reqwest::Response) -> bool {
-    r.status().as_u16() < 400 && content_type(r.headers()).contains("html")
+    r.status().as_u16() < 400 && is_html_type(r.headers())
 }
 
 /// What the headers of a file (or of an error) say of it.
@@ -245,10 +249,13 @@ fn file_probed(r: &reqwest::Response) -> Option<Probed> {
 
 /// The file a page's title names (`Download Archive.part1.rar - Host`).
 fn named_in_title(page: &str) -> Option<String> {
-    [&OG_TITLE, &TITLE].into_iter().find_map(|pattern| {
-        let title = pattern.captures(page)?;
-        Some(FILE_IN_TITLE.captures(&title[1])?[1].to_string())
-    })
+    OG_TITLE
+        .iter()
+        .chain(std::iter::once(&*TITLE))
+        .find_map(|pattern| {
+            let title = pattern.captures(page)?;
+            Some(FILE_IN_TITLE.captures(&title[1])?[1].to_string())
+        })
 }
 
 /// Up to about `most` bytes of `r`'s body.
@@ -318,7 +325,7 @@ const PAGE: usize = 4 * 1024 * 1024;
 
 /// Addresses in a page: in `href`s, and written out in its text.
 static HREF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)\bhref\s*=\s*["']([^"'#\s]+)"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(?i)\bhref\s*=\s*["']([^"'\s]+)"#).unwrap());
 static BARE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://[^\s"'<>()\[\]{}]+"#).unwrap());
 
@@ -355,7 +362,7 @@ pub(super) async fn page(
     if status >= 400 {
         return Err(ResolveError::Failed(format!("HTTP {status}")));
     }
-    if !content_type(r.headers()).contains("html") {
+    if !is_html_type(r.headers()) {
         return Err(ResolveError::failed("not a web page"));
     }
     let base = answered_at(&r);
@@ -392,18 +399,24 @@ pub(super) async fn page(
 /// A page's name for itself: its `og:title`, else its `<title>`, the site's
 /// name after a separator left off.
 pub(super) fn page_title(page: &str) -> Option<String> {
-    let raw = [&OG_TITLE, &TITLE]
-        .into_iter()
+    let raw = OG_TITLE
+        .iter()
+        .chain(std::iter::once(&*TITLE))
         .find_map(|re| re.captures(page).map(|c| c[1].to_string()))?;
     short_title(&super::decode_entities(&raw))
 }
 
 /// A page's title without the site's name after a separator ("Example |
-/// Site" is "Example").
+/// Site" is "Example"). Stronger separators (`|`, `»`, `—`, `–`) win over
+/// a plain hyphen so subtitles like `Example - Special Edition | Site` stay
+/// intact; when only ` - ` appears, only the last one is stripped.
 pub fn short_title(raw: &str) -> Option<String> {
-    let name = [" | ", " – ", " — ", " - ", " » "]
+    let strong = [" | ", " » ", " — ", " – "]
         .iter()
-        .fold(raw, |name, sep| name.split(sep).next().unwrap_or(name))
+        .find_map(|sep| raw.split_once(sep).map(|(head, _)| head));
+    let name = strong
+        .or_else(|| raw.rsplit_once(" - ").map(|(head, _)| head))
+        .unwrap_or(raw)
         .trim();
     // Download sites title every page "Download …".
     let name = name
@@ -544,6 +557,7 @@ pub(super) fn links_in(page: &str, base: &url::Url, own: &str) -> Vec<String> {
     let in_page = |page: &str| -> Vec<String> {
         HREF.captures_iter(page)
             .map(|c| c[1].to_string())
+            .filter(|href| !href.starts_with('#'))
             .chain(BARE.find_iter(page).map(|m| m.as_str().to_string()))
             .collect()
     };
@@ -651,6 +665,41 @@ mod tests {
             )
             .as_deref(),
             Some("Example Set-GRP")
+        );
+        // Named entities and reversed og:title attributes.
+        assert_eq!(
+            page_title(
+                r#"<meta content="Example &ndash; Edition &raquo; SITE.example" property="og:title" />"#
+            )
+            .as_deref(),
+            Some("Example – Edition")
+        );
+        assert_eq!(
+            short_title("Example - Special Edition | Site").as_deref(),
+            Some("Example - Special Edition")
+        );
+        assert_eq!(
+            short_title("Example - Special Edition - Site").as_deref(),
+            Some("Example - Special Edition")
+        );
+        assert_eq!(
+            page_title(r#"<title id="t">Example Set &mdash; Site</title>"#).as_deref(),
+            Some("Example Set")
+        );
+    }
+
+    #[test]
+    fn href_keeps_fragments_for_mega_and_named_links() {
+        let base = url::Url::parse("https://blog.example/post/1").unwrap();
+        let page = r##"<a href="#comments">Comments</a>
+            <a href="https://mega.nz/file/AbCdEfGh#AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8">MEGA</a>
+            <a href="https://pixeldrain.com/u/abc123#Archive.part01.rar">Part 1</a>"##;
+        assert_eq!(
+            links_in(page, &base, "https://blog.example/post/1"),
+            [
+                "https://mega.nz/file/AbCdEfGh#AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+                "https://pixeldrain.com/u/abc123#Archive.part01.rar",
+            ]
         );
     }
 

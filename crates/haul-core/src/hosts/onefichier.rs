@@ -25,8 +25,10 @@ static WAIT: LazyLock<[Regex; 2]> = LazyLock::new(|| {
     ]
 });
 
-/// The link without the affiliate parameter, keeping 1fichier's bare `?ID` form.
+/// The link without its fragment or affiliate parameter, keeping 1fichier's
+/// bare `?ID` form.
 fn clean(url: &str) -> String {
+    let url = url.split_once('#').map_or(url, |(head, _)| head);
     match url.split_once('?') {
         Some((base, query)) => {
             let kept: Vec<&str> = query
@@ -74,19 +76,24 @@ enum Checked {
 }
 
 /// The checker's line for file `id`: `link;name;size`, or `link;;;NOT FOUND`
-/// (also `BAD LINK`, `PRIVATE`).
+/// (also `BAD LINK`, `PRIVATE`). Names may hold `;`, so the size is taken
+/// after the last `;`.
 fn parse_check(answer: &str, id: &str) -> Option<Checked> {
-    let line = answer.lines().find(|l| l.contains(id))?;
-    let fields: Vec<&str> = line.trim().split(';').collect();
-    match fields.as_slice() {
-        [_, "", "", "NOT FOUND" | "BAD LINK"] => Some(Checked::Gone),
-        [_, "", "", "PRIVATE"] => Some(Checked::Private),
-        [_, name, size, ..] if !name.is_empty() => Some(Checked::Found {
-            name: (*name).to_string(),
-            size: size.parse().ok()?,
-        }),
-        _ => None,
+    let line = answer.lines().find(|l| l.contains(id))?.trim();
+    let (_, rest) = line.split_once(';')?;
+    match rest {
+        ";;NOT FOUND" | ";;BAD LINK" => return Some(Checked::Gone),
+        ";;PRIVATE" => return Some(Checked::Private),
+        _ => {}
     }
+    let (name, size) = rest.rsplit_once(';')?;
+    if name.is_empty() {
+        return None;
+    }
+    Some(Checked::Found {
+        name: name.to_string(),
+        size: size.parse().ok()?,
+    })
 }
 
 /// Asks the link checker about `url`; `None` when it does not answer.
@@ -151,15 +158,21 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             ..Entry::default()
         }]);
     }
-    let html = cx
+    let r = cx
         .http
         .client
         .post(&clean)
         .form(&[("dl_no_ssl", "on"), ("dlinline", "on")])
         .send()
-        .await?
-        .text()
         .await?;
+    super::rate_limited(&r)?;
+    if super::generic::challenged(r.headers()) {
+        return Err(super::generic::guarded_by(url, r).await);
+    }
+    if matches!(r.status().as_u16(), 404 | 410) {
+        return Err(ResolveError::gone(GONE));
+    }
+    let html = r.text().await?;
     if let Some(link) = OK_LINK.iter().find_map(|re| re.captures(&html)) {
         return Ok(vec![Entry {
             url: link[1].to_string(),
@@ -207,6 +220,16 @@ mod tests {
         );
         assert_eq!(parse_check(answer, "priv9"), Some(Checked::Private));
         assert_eq!(parse_check(answer, "missing"), None);
+        assert_eq!(
+            parse_check(
+                "https://1fichier.com/?semi1;Example; Part 1.rar;1234\n",
+                "semi1"
+            ),
+            Some(Checked::Found {
+                name: "Example; Part 1.rar".into(),
+                size: 1234,
+            })
+        );
     }
 
     #[test]
@@ -238,6 +261,10 @@ mod tests {
         );
         assert_eq!(
             clean("https://1fichier.com/?abc"),
+            "https://1fichier.com/?abc"
+        );
+        assert_eq!(
+            clean("https://1fichier.com/?abc#Archive.part1.rar"),
             "https://1fichier.com/?abc"
         );
         assert_eq!(clean("https://1fichier.com/?af=1"), "https://1fichier.com/");

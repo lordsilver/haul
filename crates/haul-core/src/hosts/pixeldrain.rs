@@ -119,7 +119,7 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> super::Look {
     else {
         return super::Look::Unknown;
     };
-    if r.status() == 404 {
+    if matches!(r.status().as_u16(), 404 | 410) {
         return super::Look::Gone("pixeldrain: the file was deleted".into());
     }
     if r.status() != 200 {

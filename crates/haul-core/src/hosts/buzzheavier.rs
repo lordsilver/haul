@@ -8,7 +8,13 @@ use reqwest::header::{LOCATION, REFERER};
 use super::{Cx, Entry, ResolveError};
 
 pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, ResolveError> {
-    let id = super::last_path_part(url);
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/');
+    let trimmed = path.strip_suffix("/download").unwrap_or(path);
+    let id = super::last_path_part(trimmed);
     let base = &cx.cfg.endpoints.buzzheavier;
     let r = cx
         .http
@@ -26,6 +32,9 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
     // and is waited out first.
     if super::generic::challenged(r.headers()) {
         return Err(super::generic::guarded_by(url, r).await);
+    }
+    if matches!(r.status().as_u16(), 404 | 410) {
+        return Err(ResolveError::gone("buzzheavier: the file was deleted"));
     }
     let location = [r.headers().get("hx-redirect"), r.headers().get(LOCATION)]
         .into_iter()

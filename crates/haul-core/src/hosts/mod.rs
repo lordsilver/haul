@@ -226,7 +226,7 @@ impl ResolveError {
 /// `value`, `error`, `detail`), or the first line of a short plain-text body.
 /// Reads at most 4 KiB, for at most two seconds.
 pub(crate) async fn refusal_reason(mut resp: reqwest::Response) -> Option<String> {
-    let json = content_type(resp.headers()).contains("json");
+    let json = is_json_type(resp.headers());
     let mut body = Vec::new();
     while body.len() < 4096 {
         match tokio::time::timeout(Duration::from_secs(2), resp.chunk()).await {
@@ -431,49 +431,57 @@ fn group_named(links: Vec<(String, Option<String>)>) -> Vec<Entry> {
     for (url, _) in links {
         hosts.entry(host_of(&url)).or_default().push(url);
     }
-    let count = hosts.values().next().map_or(0, Vec::len);
-    let aligned = hosts.values().all(|links| links.len() == count);
-    let mut grouped = Vec::with_capacity(count);
-    if aligned {
-        for n in 0..count {
-            let links: Vec<String> = hosts.values().map(|links| links[n].clone()).collect();
-            let names: Vec<String> = links.iter().filter_map(|url| guess_name(url)).collect();
-            if names
-                .iter()
-                .map(|n| name_key(n))
-                .collect::<HashSet<_>>()
-                .len()
-                > 1
-            {
-                grouped.clear();
-                break;
-            }
-            grouped.push((links, names.into_iter().reduce(better_name)));
-        }
+    // Group hosts that share the same link count: when every host has the
+    // same count (including 1), they align together; when one outlier host
+    // has a different count (say a single folder link or a missing part in
+    // a multi-host vault), multi-part hosts sharing a count still align with
+    // each other while the outlier stays ungrouped.
+    let all_same = hosts
+        .values()
+        .next()
+        .is_some_and(|first| hosts.values().all(|l| l.len() == first.len()));
+    let mut by_count: IndexMap<usize, Vec<Vec<String>>> = IndexMap::new();
+    for urls in hosts.into_values() {
+        by_count.entry(urls.len()).or_default().push(urls);
     }
-    let mut out: Vec<Entry> = if grouped.len() == count && aligned {
-        grouped
-            .into_iter()
-            .map(|(mut links, name)| Entry {
+    let mut out: Vec<Entry> = Vec::new();
+    for (count, group) in by_count {
+        let can_align = group.len() >= 2 && (count >= 2 || all_same);
+        let mut grouped = Vec::with_capacity(if can_align { count } else { 0 });
+        if can_align {
+            for n in 0..count {
+                let links: Vec<String> = group.iter().map(|links| links[n].clone()).collect();
+                let names: Vec<String> = links.iter().filter_map(|url| guess_name(url)).collect();
+                if names
+                    .iter()
+                    .map(|n| name_key(n))
+                    .collect::<HashSet<_>>()
+                    .len()
+                    > 1
+                {
+                    grouped.clear();
+                    break;
+                }
+                grouped.push((links, names.into_iter().reduce(better_name)));
+            }
+        }
+        if can_align && grouped.len() == count {
+            out.extend(grouped.into_iter().map(|(mut links, name)| Entry {
                 url: links.remove(0),
                 mirrors: links,
                 name,
                 deferred: true,
                 ..Entry::default()
-            })
-            .collect()
-    } else {
-        hosts
-            .into_values()
-            .flatten()
-            .map(|url| Entry {
+            }));
+        } else {
+            out.extend(group.into_iter().flatten().map(|url| Entry {
                 name: guess_name(&url),
                 url,
                 deferred: true,
                 ..Entry::default()
-            })
-            .collect()
-    };
+            }));
+        }
+    }
     out.extend(nested.into_iter().map(|(url, _)| Entry {
         url,
         deferred: true,
@@ -898,6 +906,29 @@ mod tests {
         assert_eq!(names(&uneven), [Some("one.rar"), Some("two.rar"), None]);
         assert!(uneven.iter().all(|e| e.mirrors.is_empty()));
 
+        // In a multi-host vault, one outlier host (say a folder link) does
+        // not break alignment for the hosts that share a multi-part count.
+        let partial = group_mirrors(vec![
+            "https://pixeldrain.com/u/p1".into(),
+            "https://pixeldrain.com/u/p2".into(),
+            "https://rapidgator.net/file/1/R.part1.rar".into(),
+            "https://rapidgator.net/file/2/R.part2.rar".into(),
+            "https://gofile.io/d/folder1".into(),
+        ]);
+        assert_eq!(
+            names(&partial),
+            [Some("R.part1.rar"), Some("R.part2.rar"), None]
+        );
+        assert_eq!(
+            partial[0].mirrors,
+            ["https://rapidgator.net/file/1/R.part1.rar"]
+        );
+        assert_eq!(
+            partial[1].mirrors,
+            ["https://rapidgator.net/file/2/R.part2.rar"]
+        );
+        assert!(partial[2].mirrors.is_empty());
+
         // One link per host whose names disagree: two files, not one.
         let disagree = group_mirrors(vec![
             "https://host.example/a/one.rar".into(),
@@ -989,10 +1020,22 @@ mod tests {
         );
         assert_eq!(disposition_name(&h).as_deref(), Some("plain.rar"));
         h.insert(
+            CONTENT_DISPOSITION,
+            HeaderValue::from_static(r#"attachment; filename="Example; Part 1.rar""#),
+        );
+        assert_eq!(disposition_name(&h).as_deref(), Some("Example; Part 1.rar"));
+        h.insert(
             CONTENT_RANGE,
-            HeaderValue::from_static("bytes 100-199/1000"),
+            HeaderValue::from_static("Bytes 100-199/1000"),
         );
         assert_eq!(content_range(&h), Some((100, Some(1000))));
+        h.insert(CONTENT_RANGE, HeaderValue::from_static("BYTES */1234"));
+        assert_eq!(unsatisfied_total(&h), Some(1234));
+        assert_eq!(
+            last_path_part("https://buzzheavier.com/abc123#Archive.part1.rar"),
+            "abc123"
+        );
+        assert_eq!(last_path_part("https://gofile.io/d/abc123?ref=1"), "abc123");
         h.insert(CONTENT_RANGE, HeaderValue::from_static("bytes 0-0/*"));
         assert_eq!(content_range(&h), Some((0, None)));
         h.insert(

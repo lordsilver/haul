@@ -2440,6 +2440,20 @@ impl Engine {
                 if let Some(it) = st.items.get_mut(&row) {
                     it.mirrors.extend(urls.into_iter().map(Into::into));
                     it.merge_wrappers(Some(&id.to_string()), &[]);
+                    if it.extract_password.is_none() {
+                        it.extract_password.clone_from(&password);
+                    }
+                    if it.size == 0
+                        && let Some(size) = e.size.filter(|s| *s > 0)
+                    {
+                        it.size = size;
+                    }
+                    if it.listed_size.is_none() {
+                        it.listed_size = e.listed_size;
+                    }
+                    if it.checksum.is_none() {
+                        it.checksum = e.checksum;
+                    }
                     if wants_size(it) {
                         probe.push(row.clone());
                     }
@@ -2602,10 +2616,32 @@ impl Engine {
                 .filter(|m| !st.items[&other].mirrors.contains(m))
                 .cloned()
                 .collect();
-            let (source, also) = (st.items[id].source.clone(), st.items[id].also_from.clone());
+            let (source, also, password, size, listed_size, checksum) = {
+                let it = &st.items[id];
+                (
+                    it.source.clone(),
+                    it.also_from.clone(),
+                    it.extract_password.clone(),
+                    it.size,
+                    it.listed_size,
+                    it.checksum.clone(),
+                )
+            };
             let o = st.items.get_mut(&other).expect("listed above");
             o.mirrors.extend(extra);
             o.merge_wrappers(source.as_ref(), &also);
+            if o.extract_password.is_none() {
+                o.extract_password = password;
+            }
+            if o.size == 0 && size > 0 {
+                o.size = size;
+            }
+            if o.listed_size.is_none() {
+                o.listed_size = listed_size;
+            }
+            if o.checksum.is_none() {
+                o.checksum = checksum;
+            }
             return true;
         }
         for other in others {
@@ -3594,12 +3630,12 @@ fn sibling_parts(
         }
         (seen.len() >= 2).then_some((form?, seen))
     };
-    // Its parts' form, when they all fit within `count` files.
+    // Its parts' form, when they all fit within `count` files. Split zips
+    // number their final `.zip` as `u32::MAX`, which sits outside `1..=count`.
     let fits = |found: Option<(parts::Form, std::collections::BTreeSet<u32>)>, count: usize| {
         let (form, seen) = found?;
-        seen.last()
-            .is_some_and(|n| *n as usize <= count)
-            .then_some((form, count))
+        let highest = seen.range(..u32::MAX).next_back().copied().unwrap_or(0);
+        (highest as usize <= count).then_some((form, count))
     };
     let files: Vec<&Entry> = entries.iter().filter(|e| !hosts::lists(&e.url)).collect();
     let own = fits(
@@ -3994,19 +4030,88 @@ mod tests {
         use super::recycle;
 
         let dir = tempfile::tempdir().unwrap();
-        let name = format!("haul-test-{}.bin", uuid::Uuid::new_v4());
+        let stem = format!("haul-test-{}", uuid::Uuid::new_v4());
+        let name = format!("{stem}.bin");
         let file = dir.path().join(&name);
         std::fs::write(&file, b"x").unwrap();
         assert!(recycle(&file, None).unwrap());
         assert!(!file.exists());
         let mut ours = trash::os_limited::list().unwrap();
-        ours.retain(|item| item.name == *name);
+        // On Windows, `trash` reads Explorer's display name (`SIGDN_PARENTRELATIVE`),
+        // which omits known extensions when "Hide extensions for known file types" is on.
+        ours.retain(|item| item.name == *name || item.name == *stem);
         assert_eq!(ours.len(), 1, "one item in the bin");
         trash::os_limited::purge_all(&ours).unwrap();
 
         assert!(!recycle(&file, None).unwrap(), "gone already");
         assert!(!recycle(dir.path(), None).unwrap(), "folders stay");
         assert!(dir.path().exists());
+    }
+
+    #[test]
+    fn sibling_split_zip_containers_merge_by_part_number() {
+        use super::{Entry, Found, Item, State, sibling_parts};
+        let mut items = indexmap::IndexMap::new();
+        let mut page = Item::new(["https://site.example/post"], None, String::new());
+        page.wrapper = true;
+        let page_id = page.id.clone();
+        items.insert(page_id.clone(), page);
+
+        let mut w1 = Item::new(
+            ["https://filecrypt.cc/Container/AAAAAAAA.html"],
+            None,
+            String::new(),
+        );
+        w1.wrapper = true;
+        w1.source = Some(page_id.clone());
+        w1.title = Some("Example Set".into());
+        w1.found = Some(Found { files: 3, links: 3 });
+        let w1_id = w1.id.clone();
+        items.insert(w1_id.clone(), w1);
+
+        let mut w2 = Item::new(
+            ["https://filecrypt.cc/Container/BBBBBBBB.html"],
+            None,
+            String::new(),
+        );
+        w2.wrapper = true;
+        w2.source = Some(page_id);
+        let w2_id = w2.id.clone();
+        items.insert(w2_id.clone(), w2);
+
+        for (n, name) in [(1, "a.z01"), (2, "a.z02"), (3, "a.zip")] {
+            let mut it = Item::new(
+                [format!("https://pixeldrain.com/u/p{n}")],
+                Some(name.into()),
+                String::new(),
+            );
+            it.source = Some(w1_id.clone());
+            items.insert(it.id.clone(), it);
+        }
+        let st = State::new(items, Default::default(), Default::default(), false, 4);
+        let entries = vec![
+            Entry {
+                url: "https://mediafire.com/file/1/b.z01".into(),
+                name: Some("b.z01".into()),
+                ..Entry::default()
+            },
+            Entry {
+                url: "https://mediafire.com/file/2/b.z02".into(),
+                name: Some("b.z02".into()),
+                ..Entry::default()
+            },
+            Entry {
+                url: "https://mediafire.com/file/3/b.zip".into(),
+                name: Some("b.zip".into()),
+                ..Entry::default()
+            },
+        ];
+        let matched = sibling_parts(&st, &w2_id, Some("Example Set"), &entries)
+            .expect("split zip siblings should merge");
+        assert_eq!(matched.len(), 3);
+        assert!(matched.contains_key(&1));
+        assert!(matched.contains_key(&2));
+        assert!(matched.contains_key(&u32::MAX));
     }
 }
 

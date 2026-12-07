@@ -29,6 +29,15 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
     let j: Value = super::api_json(j, "gofile").await?;
     match j["status"].as_str().unwrap_or_default() {
         "ok" => {}
+        "error-notFound" => {
+            return Err(ResolveError::gone("gofile: the folder was deleted"));
+        }
+        status if status.to_ascii_lowercase().contains("ratelimit") => {
+            return Err(ResolveError::Wait {
+                seconds: GOFILE_LIMIT_WAIT,
+                message: "gofile: too many requests from this address".into(),
+            });
+        }
         // A free account is turned away as a guest is, and passwords are
         // typed in the browser; either way a person has to open the page.
         status @ ("error-notPremium" | "error-passwordRequired") => {
@@ -42,6 +51,21 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
 }
 
 fn walk(node: &Value, token: &str, out: &mut Vec<Entry>) {
+    if node["type"] == "file"
+        && let Some(link) = node["link"].as_str()
+    {
+        out.push(Entry {
+            url: link.to_string(),
+            name: node["name"].as_str().map(str::to_string),
+            size: node["size"].as_u64(),
+            headers: BTreeMap::from([("Cookie".into(), format!("accountToken={token}"))]),
+            checksum: node["md5"]
+                .as_str()
+                .and_then(|h| Checksum::from_hex(Algo::Md5, h)),
+            ..Entry::default()
+        });
+        return;
+    }
     let Some(children) = node["children"].as_object() else {
         return;
     };

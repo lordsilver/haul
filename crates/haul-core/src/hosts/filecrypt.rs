@@ -34,8 +34,8 @@ use serde::Serialize;
 use sha1::{Digest, Sha1};
 
 use super::{
-    Cx, Entry, ResolveError, StopOnDrop, Unwrapped, content_type, gone_or_broken, group_named,
-    guess_name, page_text, rate_limited,
+    Cx, Entry, ResolveError, StopOnDrop, Unwrapped, gone_or_broken, group_named, guess_name,
+    is_text_html, page_text, rate_limited,
 };
 use crate::container;
 
@@ -452,7 +452,9 @@ pub(super) fn shown(html: &str) -> Option<Unwrapped> {
         .collect();
     let mut files = group_named(links);
     for file in &mut files {
-        file.listed_size = sizes.get(&file.url).copied();
+        file.listed_size = std::iter::once(&file.url)
+            .chain(&file.mirrors)
+            .find_map(|u| sizes.get(u).copied());
     }
     Some(Unwrapped {
         title: heading(html),
@@ -483,10 +485,11 @@ fn table_rows(html: &str) -> Vec<Row> {
         .captures_iter(html)
         .map(|c| {
             let whole = c.get(0).expect("the match");
-            let cells = html[whole.end()..]
-                .split("</tr>")
-                .next()
-                .unwrap_or_default();
+            let tail = &html[whole.end()..];
+            let cells = tail
+                .to_ascii_lowercase()
+                .find("</tr>")
+                .map_or(tail, |end| &tail[..end]);
             let status = whole.as_str();
             let alive = if status.contains("offline") {
                 Some(false)
@@ -507,9 +510,15 @@ fn table_rows(html: &str) -> Vec<Row> {
 }
 
 /// `2.00` `G` in bytes. The page counts in 1024s, whatever it calls them
-/// (2147483648 bytes show as `2.00 GB`).
+/// (2147483648 bytes show as `2.00 GB`). Handles thousands separators when
+/// both `,` and `.` appear (`1,024.50` or `1.024,50`).
 fn shown_size(number: &str, unit: &str) -> Option<u64> {
-    let number: f64 = number.replace(',', ".").parse().ok()?;
+    let normalized = match (number.rfind('.'), number.rfind(',')) {
+        (Some(dot), Some(comma)) if dot > comma => number.replace(',', ""),
+        (Some(_), Some(_)) => number.replace('.', "").replace(',', "."),
+        _ => number.replace(',', "."),
+    };
+    let number: f64 = normalized.parse().ok()?;
     let power = match unit.to_ascii_uppercase().as_str() {
         "" => 0,
         "K" => 1,
@@ -704,6 +713,10 @@ async fn from_dlc(cx: &Cx<'_>, id: &str) -> Result<Unwrapped, ResolveError> {
         .get(format!("{}/DLC/{id}.dlc", cx.cfg.endpoints.filecrypt))
         .send()
         .await?;
+    if super::generic::challenged(r.headers()) {
+        let dlc_url = format!("{}/DLC/{id}.dlc", cx.cfg.endpoints.filecrypt);
+        return Err(super::generic::guarded_by(&dlc_url, r).await);
+    }
     rate_limited(&r)?;
     gone_or_broken(&r)?;
     let status = r.status().as_u16();
@@ -712,7 +725,7 @@ async fn from_dlc(cx: &Cx<'_>, id: &str) -> Result<Unwrapped, ResolveError> {
             "filecrypt.cc answered HTTP {status} on its .dlc link; solve its gate in a browser"
         )));
     }
-    if content_type(r.headers()).contains("text/html") {
+    if is_text_html(r.headers()) {
         return Err(ResolveError::person(
             "filecrypt.cc answered its .dlc link with a web page; solve its gate in a browser",
         ));
@@ -1041,5 +1054,8 @@ mod tests {
                     .all(|b| b.is_ascii_alphanumeric() && !b.is_ascii_uppercase()),
             "{nonce}"
         );
+        assert_eq!(shown_size("1,024.50", "M"), Some(1_074_266_112));
+        assert_eq!(shown_size("1.024,50", "M"), Some(1_074_266_112));
+        assert_eq!(shown_size("2.00", "G"), Some(2 * 1024 * 1024 * 1024));
     }
 }

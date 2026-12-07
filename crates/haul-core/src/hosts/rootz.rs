@@ -29,14 +29,24 @@ struct File {
 async fn lookup(cx: &Cx<'_>, url: &str) -> Result<File, ResolveError> {
     let short = super::link_id(&LINK, url, "rootz")?;
     let base = &cx.cfg.endpoints.rootz;
-    let page = cx
+    let r = cx
         .http
         .client
         .get(format!("{base}/d/{short}"))
         .send()
-        .await?
-        .text()
         .await?;
+    super::rate_limited(&r)?;
+    if super::generic::challenged(r.headers()) {
+        return Err(super::generic::guarded_by(url, r).await);
+    }
+    let status = r.status().as_u16();
+    if matches!(status, 404 | 410) {
+        return Err(ResolveError::gone(DELETED));
+    }
+    if status >= 500 {
+        return Err(ResolveError::Network(format!("rootz: HTTP {status}")));
+    }
+    let page = r.text().await?;
     let token = TOKEN
         .captures(&page)
         .map(|c| c[1].to_string())

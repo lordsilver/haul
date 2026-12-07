@@ -111,23 +111,38 @@ pub fn safe(name: &str) -> String {
     if trimmed.is_empty() {
         return "file".into();
     }
-    let stem = trimmed.split('.').next().unwrap_or_default();
+    let stem = trimmed.split('.').next().unwrap_or_default().trim_end();
     let mut out = if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
         format!("_{trimmed}")
     } else {
         trimmed.to_string()
     };
     if out.len() > MAX_NAME {
-        let ext = out
-            .rfind('.')
-            .map(|i| out[i..].to_string())
-            .filter(|e| e.len() <= 16)
+        let lower = out.to_ascii_lowercase();
+        let tail = ["tar.gz", "tar.bz2", "tar.xz", "tar.zst"]
+            .iter()
+            .find_map(|ext| {
+                let suffix = format!(".{ext}");
+                lower
+                    .ends_with(&suffix)
+                    .then(|| out[out.len() - suffix.len()..].to_string())
+            })
+            .or_else(|| {
+                crate::parts::archive_base(&out)
+                    .map(|base| out[base.len()..].to_string())
+                    .filter(|s| s.len() <= 24)
+            })
+            .or_else(|| {
+                out.rfind('.')
+                    .map(|i| out[i..].to_string())
+                    .filter(|e| e.len() <= 16)
+            })
             .unwrap_or_default();
-        let mut cut = MAX_NAME - ext.len();
+        let mut cut = MAX_NAME - tail.len();
         while !out.is_char_boundary(cut) {
             cut -= 1;
         }
-        out = format!("{}{ext}", &out[..cut]);
+        out = format!("{}{tail}", &out[..cut]);
     }
     out
 }
@@ -157,10 +172,14 @@ mod tests {
         assert_eq!(safe(".."), "file");
         assert_eq!(safe("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(safe("con.txt"), "_con.txt");
+        assert_eq!(safe("con .txt"), "_con .txt");
         assert_eq!(safe("tab\there"), "tab_here");
         let long = format!("{}.part01.rar", "x".repeat(300));
         let s = safe(&long);
-        assert!(s.len() <= 200 && s.ends_with(".rar"), "{s}");
+        assert!(s.len() <= 200 && s.ends_with(".part01.rar"), "{s}");
+        let long_tar = format!("{}.tar.gz", "x".repeat(300));
+        let st = safe(&long_tar);
+        assert!(st.len() <= 200 && st.ends_with(".tar.gz"), "{st}");
     }
 
     #[test]

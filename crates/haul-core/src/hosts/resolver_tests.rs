@@ -1811,3 +1811,116 @@ fn hosts_with_an_api_for_files_tell_their_size_up_front() {
     assert!(tells_size("https://mega.nz/file/AAAAAAAA#abc"));
     assert!(!tells_size("https://site.example/archive.part1.rar"));
 }
+
+#[tokio::test]
+async fn buzzheavier_gofile_rootz_and_rapidgator_edge_cases() {
+    let app = Router::new()
+        .route(
+            "/abc123/download",
+            get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [("hx-redirect", "https://cdn.example/file.rar")],
+                )
+            }),
+        )
+        .route("/dead404/download", get(|| async { StatusCode::NOT_FOUND }))
+        .route(
+            "/contents/missing1",
+            get(|| async { Json(json!({ "status": "error-notFound" })) }),
+        )
+        .route(
+            "/contents/busy1",
+            get(|| async { Json(json!({ "status": "error-rateLimit" })) }),
+        )
+        .route(
+            "/contents/single1",
+            get(|| async {
+                Json(json!({
+                    "status": "ok",
+                    "data": {
+                        "type": "file",
+                        "name": "Example.rar",
+                        "size": 1024,
+                        "link": "https://cdn.example/Example.rar"
+                    }
+                }))
+            }),
+        )
+        .route("/d/gone404", get(|| async { StatusCode::NOT_FOUND }))
+        .route(
+            "/d/busy429",
+            get(|| async { (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "30")]) }),
+        )
+        .route(
+            "/api/v2/user/login",
+            get(|| async { Json(json!({ "status": 200, "response": { "token": "tok1" } })) }),
+        )
+        .route(
+            "/api/v2/file/download",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                match q.get("file_id").map(String::as_str) {
+                    Some("0123456789ABCDEF0123456789ABCDEF") => Json(json!({
+                        "status": 200,
+                        "response": { "download_url": "https://cdn.example/up.rar" }
+                    })),
+                    _ => Json(json!({ "status": 404, "details": "File not found" })),
+                }
+            }),
+        );
+    let base = serve(app).await;
+    let mut cfg = config(&base);
+    cfg.accounts.insert("gofile_token".into(), "tok".into());
+    cfg.accounts.insert("rapidgator_user".into(), "u".into());
+    cfg.accounts.insert("rapidgator_pass".into(), "p".into());
+    let (http, tokens) = (http(), Tokens::default());
+    let cx = context(&http, &cfg, &tokens);
+
+    // buzzheavier handles fragments, trailing `/download`, and 404 -> Gone.
+    let e = buzzheavier::resolve(&cx, "https://buzzheavier.com/abc123#Archive.part1.rar")
+        .await
+        .unwrap();
+    assert_eq!(e[0].url, "https://cdn.example/file.rar");
+    let e = buzzheavier::resolve(&cx, "https://buzzheavier.com/abc123/download")
+        .await
+        .unwrap();
+    assert_eq!(e[0].url, "https://cdn.example/file.rar");
+    assert!(matches!(
+        buzzheavier::resolve(&cx, "https://buzzheavier.com/dead404").await,
+        Err(ResolveError::Gone(_))
+    ));
+
+    // gofile handles query/fragment URLs, error-notFound -> Gone, error-rateLimit -> Wait, and direct file nodes.
+    assert!(matches!(
+        gofile::resolve(&cx, "https://gofile.io/d/missing1?ref=1").await,
+        Err(ResolveError::Gone(_))
+    ));
+    assert!(matches!(
+        gofile::resolve(&cx, "https://gofile.io/d/busy1#Archive.rar").await,
+        Err(ResolveError::Wait { .. })
+    ));
+    let single = gofile::resolve(&cx, "https://gofile.io/d/single1")
+        .await
+        .unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].name.as_deref(), Some("Example.rar"));
+
+    // rootz classifies 404 -> Gone and 429 -> Wait before looking for a token.
+    assert!(matches!(
+        rootz::resolve(&cx, "https://rootz.so/d/gone404").await,
+        Err(ResolveError::Gone(_))
+    ));
+    assert!(matches!(
+        rootz::resolve(&cx, "https://rootz.so/d/busy429").await,
+        Err(ResolveError::Wait { seconds: 30, .. })
+    ));
+
+    // rapidgator accepts uppercase hex ids.
+    let up = rapidgator::resolve(
+        &cx,
+        "https://rapidgator.net/file/0123456789ABCDEF0123456789ABCDEF/Example.rar.html",
+    )
+    .await
+    .unwrap();
+    assert_eq!(up[0].url, "https://cdn.example/up.rar");
+}

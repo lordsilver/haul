@@ -14,6 +14,23 @@ use crate::{parts::PartName, paths};
 ///
 /// unrar asks for a password when it meets an encrypted header or file; a
 /// wrong one is a bad password in RAR5 and a CRC error in RAR4.
+/// The name unrar expects for volume `name`: `.dat` or `.bin` volumes
+/// renamed for a host that takes no `.rar` become `.rar` again, since unrar
+/// walks volumes by their `.rar` extension.
+fn volume_name(name: &str) -> String {
+    let safe = paths::safe(name);
+    let Some(part) = PartName::parse(&safe) else {
+        return safe;
+    };
+    if part.form == crate::parts::Form::RarPart {
+        let lower = safe.to_ascii_lowercase();
+        if lower.ends_with(".dat") || lower.ends_with(".bin") {
+            return format!("{}.rar", &safe[..safe.len() - 4]);
+        }
+    }
+    safe
+}
+
 pub(super) fn rar(
     parts: &[Part],
     staging: &Path,
@@ -22,9 +39,10 @@ pub(super) fn rar(
     progress: &Progress,
 ) -> Result<(), Failure> {
     let first_dir = parts[0].path.parent();
-    let in_place = parts.iter().all(|p| {
+    let names: Vec<String> = parts.iter().map(|p| volume_name(&p.name)).collect();
+    let in_place = parts.iter().zip(&names).all(|(p, expected)| {
         p.path.parent() == first_dir
-            && p.path.file_name().and_then(|n| n.to_str()) == Some(paths::safe(&p.name).as_str())
+            && p.path.file_name().and_then(|n| n.to_str()) == Some(expected.as_str())
     });
     let pieces = PartName::parse(&parts[0].name).filter(|p| p.form.is_pieces());
     let first = if let Some(pieces) = pieces {
@@ -45,13 +63,13 @@ pub(super) fn rar(
     } else {
         let vol = staging.join("vol");
         std::fs::create_dir_all(&vol).map_err(|e| e.to_string())?;
-        for p in parts {
-            let link = vol.join(paths::safe(&p.name));
+        for (p, expected) in parts.iter().zip(&names) {
+            let link = vol.join(expected);
             if !link.exists() && std::fs::hard_link(&p.path, &link).is_err() {
                 std::fs::copy(&p.path, &link).map_err(|e| format!("{}: {e}", p.path.display()))?;
             }
         }
-        vol.join(paths::safe(&parts[0].name))
+        vol.join(&names[0])
     };
     let mut total = 0;
     let mut listing = dll::Rar::open(&first, false, password, &progress.done)?;
@@ -93,6 +111,12 @@ mod dll {
     };
 
     use unrar_sys as sys;
+
+    // `unrar_sys` calls Windows registry APIs (`RegOpenKeyExW`, `RegQueryValueExW`,
+    // `RegCloseKey`) in `pathfn.cpp` without emitting a link directive for advapi32.
+    #[cfg(windows)]
+    #[link(name = "advapi32")]
+    unsafe extern "C" {}
 
     use super::Failure;
 

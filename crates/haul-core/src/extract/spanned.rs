@@ -85,7 +85,10 @@ fn directory(j: &mut Joined, len: u64) -> Result<Directory, String> {
         if &locator[..4] == LOCATOR64 {
             let disk = u64::from(u32_at(&locator, 4)?);
             let offset = u64_at(&locator, 8)?;
-            let record_at = j.disk_start(disk).ok_or_else(damaged)? + offset;
+            let record_at = j
+                .disk_start(disk)
+                .and_then(|start| start.checked_add(offset))
+                .ok_or_else(damaged)?;
             let record = read_at(j, record_at, 56)?;
             if &record[..4] != END64 {
                 return Err(damaged());
@@ -159,7 +162,10 @@ fn rewrite(b: &[u8], j: &Joined) -> Result<(Vec<u8>, usize), String> {
         at += 4 + len;
     }
 
-    let absolute = j.disk_start(disk).ok_or_else(damaged)? + offset;
+    let absolute = j
+        .disk_start(disk)
+        .and_then(|start| start.checked_add(offset))
+        .ok_or_else(damaged)?;
     let mut zip64 = Vec::new();
     if size == FULL32 {
         zip64.extend_from_slice(&size64.to_le_bytes());
@@ -201,7 +207,10 @@ pub(super) fn unspan(parts: &[Part]) -> Result<Joined, String> {
     let mut j = Joined::open(parts)?;
     let len = j.len();
     let dir = directory(&mut j, len)?;
-    let at = j.disk_start(dir.disk).ok_or_else(damaged)? + dir.offset;
+    let at = j
+        .disk_start(dir.disk)
+        .and_then(|start| start.checked_add(dir.offset))
+        .ok_or_else(damaged)?;
     let old = read_at(&mut j, at, dir.size)?;
 
     let mut central = Vec::with_capacity(old.len());

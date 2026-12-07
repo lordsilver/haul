@@ -6,14 +6,17 @@ use super::*;
 /// language usually left empty.
 pub(super) static CD_EXT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)filename\*\s*=\s*UTF-8'[^']*'([^;]+)"#).unwrap());
+pub(super) static CD_QUOTED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?i)filename\s*=\s*"([^"]+)""#).unwrap());
 pub(super) static CD_PLAIN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"(?i)filename\s*=\s*"?([^";]+)"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"(?i)filename\s*=\s*([^";]+)"#).unwrap());
 
 /// The file name in `Content-Disposition`, preferring the encoded form.
 pub(crate) fn disposition_name(headers: &HeaderMap) -> Option<String> {
     let cd = headers.get(CONTENT_DISPOSITION)?.to_str().ok()?;
     let raw = CD_EXT
         .captures(cd)
+        .or_else(|| CD_QUOTED.captures(cd))
         .or_else(|| CD_PLAIN.captures(cd))?
         .get(1)?
         .as_str()
@@ -32,6 +35,24 @@ pub(crate) fn content_type(headers: &HeaderMap) -> &str {
         .unwrap_or_default()
 }
 
+/// Whether `Content-Type` is an HTML media type, case-insensitively.
+pub(crate) fn is_html_type(headers: &HeaderMap) -> bool {
+    let ct = content_type(headers);
+    ct.to_ascii_lowercase().contains("html")
+}
+
+/// Whether `Content-Type` is `text/html`, case-insensitively.
+pub(crate) fn is_text_html(headers: &HeaderMap) -> bool {
+    content_type(headers)
+        .to_ascii_lowercase()
+        .contains("text/html")
+}
+
+/// Whether `Content-Type` is JSON, case-insensitively.
+pub(crate) fn is_json_type(headers: &HeaderMap) -> bool {
+    content_type(headers).to_ascii_lowercase().contains("json")
+}
+
 /// `Content-Length` as sent. Read from the header because reqwest reports a
 /// HEAD response's body length, which is always zero.
 pub(crate) fn content_length(headers: &HeaderMap) -> Option<u64> {
@@ -44,10 +65,16 @@ pub(crate) fn content_length(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
+/// Strips a leading ASCII case-insensitive `"bytes"` unit token.
+fn strip_bytes_unit(v: &str) -> Option<&str> {
+    let head = v.get(..5)?;
+    head.eq_ignore_ascii_case("bytes").then(|| &v[5..])
+}
+
 /// `(start, total)` from `Content-Range: bytes START-END/TOTAL`.
 pub(crate) fn content_range(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
     let v = headers.get(CONTENT_RANGE)?.to_str().ok()?.trim();
-    let rest = v.strip_prefix("bytes")?.trim_start();
+    let rest = strip_bytes_unit(v)?.trim_start();
     let (range, total) = rest.split_once('/')?;
     let start = range.split_once('-')?.0.trim().parse().ok()?;
     Some((start, total.trim().parse().ok()))
@@ -56,8 +83,7 @@ pub(crate) fn content_range(headers: &HeaderMap) -> Option<(u64, Option<u64>)> {
 /// The size a 416 states (`Content-Range: bytes */1234`), when it does.
 pub(crate) fn unsatisfied_total(headers: &HeaderMap) -> Option<u64> {
     let v = headers.get(CONTENT_RANGE)?.to_str().ok()?;
-    v.trim()
-        .strip_prefix("bytes")?
+    strip_bytes_unit(v.trim())?
         .trim_start()
         .strip_prefix("*/")?
         .trim()

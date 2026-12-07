@@ -696,7 +696,7 @@ impl Engine {
                 ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
             })
         });
-        if hosts::content_type(resp.headers()).contains("text/html") && !wants_a_page {
+        if hosts::is_text_html(resp.headers()) && !wants_a_page {
             return Err(Fail::NeedsUser(
                 Need::Person,
                 "got a web page, not the file (link dead or needs a browser)".into(),
@@ -892,7 +892,7 @@ impl Engine {
                 }
                 done += chunk.len() as u64;
                 untold += chunk.len() as u64;
-                self.0.limiter.throttle(chunk.len()).await;
+                or_cancel(cancel, self.0.limiter.throttle(chunk.len())).await?;
                 if told_at.elapsed() >= tell_every {
                     let bytes = std::mem::take(&mut untold);
                     self.tell_progress(id, host, done, bytes, &mut mark, &mut mark_bytes);

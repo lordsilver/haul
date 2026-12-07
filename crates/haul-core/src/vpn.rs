@@ -111,7 +111,11 @@ pub async fn nordvpn_servers(
 /// Every server in the countries chosen, least loaded first; none until
 /// the service credentials and a number of servers are set.
 pub fn nordvpn_candidates(cfg: &Config, servers: &[Server]) -> Vec<Server> {
-    if !cfg.nordvpn_on || cfg.account("nordvpn_password").is_none() || cfg.nordvpn_servers == 0 {
+    if !cfg.nordvpn_on
+        || cfg.account("nordvpn_user").is_none()
+        || cfg.account("nordvpn_password").is_none()
+        || cfg.nordvpn_servers == 0
+    {
         return Vec::new();
     }
     servers

@@ -180,9 +180,13 @@ pub(super) static ENTITY: LazyLock<Regex> =
 
 /// HTML's character references, named and numeric (filecrypt.cc writes a
 /// name's brackets as `&#40;` and `&#41;`); an unknown one stays as it is.
-/// The last part of a link's path, which several hosts use as the file's id.
+/// The last part of a link's path, which several hosts use as the file's id
+/// (query string and fragment left off).
 pub(super) fn last_path_part(url: &str) -> &str {
-    url.trim_end_matches('/')
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .trim_end_matches('/')
         .rsplit('/')
         .next()
         .unwrap_or_default()
@@ -215,6 +219,16 @@ pub(super) fn decode_once(text: &str) -> String {
                     "quot" => Some('"'),
                     "apos" => Some('\''),
                     "nbsp" => Some(' '),
+                    "ndash" => Some('–'),
+                    "mdash" => Some('—'),
+                    "raquo" => Some('»'),
+                    "laquo" => Some('«'),
+                    "lsquo" => Some('‘'),
+                    "rsquo" => Some('’'),
+                    "ldquo" => Some('“'),
+                    "rdquo" => Some('”'),
+                    "bull" => Some('•'),
+                    "hellip" => Some('…'),
                     _ => None,
                 }
             };

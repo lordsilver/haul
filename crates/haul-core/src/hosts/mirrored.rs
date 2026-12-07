@@ -63,9 +63,11 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
         // A host's page that does not answer leaves that host out.
         if let Ok(shown) = fetch(cx, &getlink, &links_url).await
             && let Some(link) = SHOWN.captures(&shown)
-            && !urls.contains(&link[1].to_string())
         {
-            urls.push(link[1].to_string());
+            let target = super::decode_entities(&link[1]);
+            if !urls.contains(&target) {
+                urls.push(target);
+            }
         }
     }
     if urls.is_empty() {
@@ -96,7 +98,16 @@ async fn fetch(cx: &Cx<'_>, url: &str, referer: &str) -> Result<String, ResolveE
         .send()
         .await?;
     super::wait_from(&r, "mirrored.to", 60)?;
+    if super::generic::challenged(r.headers()) {
+        return Err(super::generic::guarded_by(url, r).await);
+    }
     let status = r.status().as_u16();
+    if matches!(status, 404 | 410) {
+        return Err(ResolveError::gone(format!("mirrored.to: HTTP {status}")));
+    }
+    if status >= 500 {
+        return Err(ResolveError::Network(format!("mirrored.to: HTTP {status}")));
+    }
     if status >= 400 {
         return Err(ResolveError::Failed(format!("mirrored.to: HTTP {status}")));
     }

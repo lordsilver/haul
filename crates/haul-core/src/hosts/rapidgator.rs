@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use super::{Cx, Entry, ResolveError, guess_name};
 
-static FILE_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/file/([0-9a-f]{32})").unwrap());
+static FILE_ID: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)/file/([0-9a-f]{32})").unwrap());
 
 fn details(j: &Value) -> String {
     match &j["details"] {

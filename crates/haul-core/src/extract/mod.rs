@@ -173,25 +173,36 @@ pub fn extract(
     })
 }
 
-/// Takes away hidden extraction folders a run that did not finish left in
-/// `dir`. Only one extraction runs at a time, so none of them is in use.
+/// Removes a staging path whether it is a directory or a file (as `join`
+/// creates).
+fn remove_staging(path: &Path) {
+    if path.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Takes away hidden extraction folders or files a run that did not finish
+/// left in `dir`. Only one extraction runs at a time, so none of them is in
+/// use.
 fn clear_staging(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for e in entries.flatten() {
         if e.file_name().to_string_lossy().starts_with(STAGING) {
-            let _ = std::fs::remove_dir_all(e.path());
+            remove_staging(&e.path());
         }
     }
 }
 
-/// The hidden folder, taken away however the extraction ends.
+/// The hidden folder or file, taken away however the extraction ends.
 struct Staging(PathBuf);
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        remove_staging(&self.0);
     }
 }
 
@@ -839,5 +850,42 @@ mod tests {
             std::fs::read_to_string(dir.path().join("note.txt")).unwrap(),
             "secret stuff\n"
         );
+    }
+
+    #[test]
+    fn unpacks_rar_volumes_renamed_to_dat_or_bin() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = parts_in(
+            dir.path(),
+            &[
+                ("R5.part1.rar", "R5.part1.dat"),
+                ("R5.part2.rar", "R5.part2.bin"),
+                ("R5.part3.rar", "R5.part3.rar"),
+            ],
+        );
+        let progress = Progress::default();
+        extract(&parts, &[], &progress).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("Example/sub/readme.txt")).unwrap(),
+            "hello from haul\n"
+        );
+        assert_eq!(progress.fraction(), 1.0);
+    }
+
+    #[test]
+    fn staging_cleans_up_files_as_well_as_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("{STAGING}file"));
+        std::fs::write(&file, b"partial").unwrap();
+        drop(Staging(file.clone()));
+        assert!(!file.exists(), "a dropped staging file is removed");
+
+        let leftover_file = dir.path().join(format!("{STAGING}leftover-file"));
+        let leftover_dir = dir.path().join(format!("{STAGING}leftover-dir"));
+        std::fs::write(&leftover_file, b"partial").unwrap();
+        std::fs::create_dir_all(&leftover_dir).unwrap();
+        clear_staging(dir.path());
+        assert!(!leftover_file.exists());
+        assert!(!leftover_dir.exists());
     }
 }

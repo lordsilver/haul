@@ -19,7 +19,7 @@ static KEY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"/(?:file|download|view)/([A-Za-z0-9]{8,20})").unwrap());
 static BUTTON: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     [
-        Regex::new(r#"href\s*=\s*"(https?://[^"]+)"\s*id\s*=\s*"downloadButton""#).unwrap(),
+        Regex::new(r#"href\s*=\s*"(https?://[^"]+)"[^>]*?id\s*=\s*"downloadButton""#).unwrap(),
         Regex::new(r#"id\s*=\s*"downloadButton"[^>]*?href\s*=\s*"(https?://[^"]+)""#).unwrap(),
         Regex::new(r#"data-scrambled-url\s*=\s*"([A-Za-z0-9+/=]+)""#).unwrap(),
     ]
@@ -43,10 +43,10 @@ async fn info(cx: &Cx<'_>, key: &str) -> Result<Info, ResolveError> {
         .await?;
     let answer: Value = super::api_json(answer, "mediafire").await?;
     let f = &answer["response"]["file_info"];
-    match (
-        f["filename"].as_str(),
-        f["size"].as_str().and_then(|s| s.parse().ok()),
-    ) {
+    let size = f["size"]
+        .as_u64()
+        .or_else(|| f["size"].as_str().and_then(|s| s.parse().ok()));
+    match (f["filename"].as_str(), size) {
         (Some(name), Some(size)) => Ok(Info {
             name: name.to_string(),
             size,
@@ -54,7 +54,18 @@ async fn info(cx: &Cx<'_>, key: &str) -> Result<Info, ResolveError> {
                 .as_str()
                 .and_then(|h| Checksum::from_hex(Algo::Sha256, h)),
         }),
-        _ => Err(ResolveError::gone("mediafire: the file was deleted")),
+        _ => {
+            let code = answer["response"]["error"].as_u64();
+            // 110: unknown or invalid quickkey; 111/112/114: deleted or private.
+            if matches!(code, None | Some(110 | 111 | 112 | 114)) {
+                Err(ResolveError::gone("mediafire: the file was deleted"))
+            } else {
+                let why = answer["response"]["message"]
+                    .as_str()
+                    .unwrap_or("API error");
+                Err(ResolveError::Failed(format!("mediafire: {why}")))
+            }
+        }
     }
 }
 
@@ -85,6 +96,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         .get(format!("{base}/file/{key}"))
         .send()
         .await?;
+    super::rate_limited(&page)?;
     if super::generic::challenged(page.headers()) {
         return Err(super::generic::guarded_by(url, page).await);
     }
@@ -132,6 +144,11 @@ mod tests {
         assert_eq!(
             button(plain).as_deref(),
             Some("https://download2.mediafire.com/x/R.rar")
+        );
+        let with_attrs = r#"<a href="https://download3.mediafire.com/x/R.rar" class="input" id="downloadButton">"#;
+        assert_eq!(
+            button(with_attrs).as_deref(),
+            Some("https://download3.mediafire.com/x/R.rar")
         );
         let scrambled = format!(
             r#"<a id="downloadButton" href="javascript:void(0)" data-scrambled-url="{}">"#,

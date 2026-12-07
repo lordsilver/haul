@@ -23,7 +23,7 @@ pub struct Link {
     pub package: String,
 }
 
-static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s"'<>]+"#).unwrap());
+static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s"'<>`]+"#).unwrap());
 
 /// Every http(s) link in `text`, without the punctuation of the sentence
 /// around it.
@@ -232,6 +232,10 @@ mod tests {
         assert_eq!(
             extract_urls("[https://site.example/b]; and https://site.example/c!"),
             ["https://site.example/b", "https://site.example/c"]
+        );
+        assert_eq!(
+            extract_urls("use `https://site.example/d.rar` please"),
+            ["https://site.example/d.rar"]
         );
     }
 

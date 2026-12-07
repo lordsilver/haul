@@ -160,6 +160,9 @@ impl Pace {
             .rev()
             .find(|(at, _)| *at >= from && now.saturating_duration_since(*at) >= over)?;
         let span = last_at.saturating_duration_since(first_at);
+        if span.is_zero() {
+            return None;
+        }
         Some(last.saturating_sub(first) as f64 / span.as_secs_f64())
     }
 
