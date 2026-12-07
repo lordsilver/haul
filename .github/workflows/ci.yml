@@ -13,11 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  CARGO_BUILD_WARNINGS: deny
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
-  # Incremental state is never reused on fresh runners; leaving it out keeps
-  # the cached target lean.
-  CARGO_INCREMENTAL: "0"
   # Build-script output stays in the target tree, which the cache carries. In
   # mbx's shared folder it was lost on every restore, so the scripts ran again
   # and everything depending on them rebuilt.

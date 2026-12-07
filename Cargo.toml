@@ -10,3 +10,8 @@ version = "0.12.9"
 edition = "2024"
 rust-version = "1.100.1"
 repository = "https://github.com/lordsilver/haul"
+
+[workspace.lints.cargo]
+unused_dependencies = "deny"
+unused_workspace_dependencies = "deny"
+unused_workspace_package_fields = "deny"
