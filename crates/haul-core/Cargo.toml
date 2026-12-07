@@ -63,3 +63,6 @@ axum = "0.8.9"
 futures-util = "0.3.34"
 tempfile = "3.27.0"
 tokio = { version = "1.53.2", features = ["test-util"] }
+
+[lints]
+workspace = true
