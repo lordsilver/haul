@@ -43,14 +43,51 @@ if ("isolated_ok" in run) {
 		`Browser CDP (${run.version}): cold=${run.cold_total_ms}ms (base ${ref.cold_total_ms}ms), warm=${run.warm_median_ms}ms (base ${ref.warm_median_ms}ms), isolated=${run.isolated_ok}, download=${run.download_ok}`,
 	);
 } else if ("passed" in run && "total" in run) {
+	const ref = baseline.walk_suite ?? {};
 	const passRate = run.total > 0 ? run.passed / run.total : 0;
-	const expected = baseline.walk_suite?.expected_pass_rate ?? 1.0;
+	const expected = ref.expected_pass_rate ?? 1.0;
 	if (passRate < expected) {
 		failures.push(`walk_suite pass rate ${run.passed}/${run.total} < ${expected}`);
 	}
+	if (ref.scenarios_total && run.total < ref.scenarios_total) {
+		failures.push(`walk_suite ran ${run.total} scenarios, baseline has ${ref.scenarios_total}`);
+	}
+	// A walk's own time (beyond its pages' and the browser's) may grow by
+	// half, plus three seconds for a machine's noise, before it counts.
+	const known = new Map((ref.scenarios ?? []).map((s) => [s.name, s]));
+	const lines = [];
+	for (const s of run.scenarios ?? []) {
+		const was = known.get(s.name);
+		if (!was) {
+			lines.push(`  new       ${s.verdict.padEnd(6)} ${s.over_s.toFixed(1).padStart(5)} s  ${s.name}`);
+			continue;
+		}
+		const fine = (v) => v === "ok" || v === "gap";
+		const limit = was.over_s * 1.5 + 3;
+		let mark = "same";
+		if (fine(was.verdict) && !fine(s.verdict)) {
+			mark = "WORSE";
+			failures.push(`${s.name}: ${was.verdict} -> ${s.verdict}`);
+		} else if (s.over_s > limit) {
+			mark = "SLOWER";
+			failures.push(`${s.name}: walk ${s.over_s}s > ${limit.toFixed(1)}s (baseline ${was.over_s}s)`);
+		} else if (was.verdict === "gap" && s.verdict === "GAP CLOSED") {
+			mark = "better";
+		} else if (s.over_s + 1 < was.over_s * 0.67) {
+			mark = "faster";
+		}
+		lines.push(
+			`  ${mark.padEnd(9)} ${s.verdict.padEnd(6)} ${s.over_s.toFixed(1).padStart(5)} s (was ${was.over_s.toFixed(1)})  ${s.name}`,
+		);
+		known.delete(s.name);
+	}
+	for (const name of known.keys()) {
+		if (run.scenarios) failures.push(`${name}: in the baseline, not in this run`);
+	}
 	console.log(
-		`Walk suite (${run.browser}): ${run.passed}/${run.total} passed, base=${run.base_s}s, overhead=${run.walk_overhead_s}s`,
+		`Walk suite (${run.browser}): ${run.passed}/${run.total} passed, base=${run.base_s}s, overhead=${run.walk_overhead_s}s (baseline ${ref.walk_overhead_s ?? "?"}s)`,
 	);
+	if (lines.length) console.log(lines.join("\n"));
 } else {
 	console.error("Unrecognized benchmark JSON shape");
 	process.exit(2);

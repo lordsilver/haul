@@ -915,7 +915,7 @@ fn walk_one(
     port: u16,
     profiles: &Path,
     base: f32,
-) -> (String, Option<String>, f32) {
+) -> (String, Option<String>, f32, serde_json::Value) {
     let url = format!(
         "http://{}",
         scenario.start.replacen('/', &format!(":{port}/"), 1)
@@ -1016,6 +1016,12 @@ fn walk_one(
         line,
         (!fine).then(|| format!("{}: {verdict}", scenario.name)),
         if scenario.gap { 0.0 } else { over },
+        serde_json::json!({
+            "name": scenario.name,
+            "verdict": verdict,
+            "took_s": (took * 10.0).round() / 10.0,
+            "over_s": (over * 10.0).round() / 10.0,
+        }),
     )
 }
 
@@ -1064,9 +1070,9 @@ fn every_scenario_is_walked_to_where_it_leads() {
                     if only.as_ref().is_some_and(|o| !scenario.name.contains(o)) {
                         continue;
                     }
-                    let (line, wrong, over) =
+                    let (line, wrong, over, json) =
                         walk_one(at, scenario, &found.exe, port, &profiles, base);
-                    haul_core::lock::held(&done).push((at, line, wrong, over));
+                    haul_core::lock::held(&done).push((at, line, wrong, over, json));
                 }
             });
         }
@@ -1078,11 +1084,11 @@ fn every_scenario_is_walked_to_where_it_leads() {
     let card: Vec<&str> = done.iter().map(|(_, line, ..)| line.as_str()).collect();
     // The number to bring down: what the walks took beyond their pages'
     // own time, the known gaps left out.
-    let over: f32 = done.iter().map(|(.., over)| over).sum();
+    let over: f32 = done.iter().map(|(.., over, _)| over).sum();
     if let Ok(path) = std::env::var("HAUL_WALK_JSON")
         && !path.is_empty()
     {
-        let passed = done.iter().filter(|(_, _, w, _)| w.is_none()).count();
+        let passed = done.iter().filter(|(_, _, w, ..)| w.is_none()).count();
         let report = serde_json::json!({
             "browser": found.name,
             "passed": passed,
@@ -1090,6 +1096,7 @@ fn every_scenario_is_walked_to_where_it_leads() {
             "base_s": (base * 10.0).round() / 10.0,
             "walk_overhead_s": (over * 10.0).round() / 10.0,
             "elapsed_s": started.elapsed().as_secs(),
+            "scenarios": done.iter().map(|(.., json)| json).collect::<Vec<_>>(),
         });
         let _ = std::fs::write(&path, report.to_string());
     }
@@ -1101,7 +1108,7 @@ fn every_scenario_is_walked_to_where_it_leads() {
     );
     let wrong: Vec<&str> = done
         .iter()
-        .filter_map(|(_, _, w, _)| w.as_deref())
+        .filter_map(|(_, _, w, ..)| w.as_deref())
         .collect();
     assert!(
         wrong.is_empty(),
@@ -1122,4 +1129,4 @@ const SLACK: f32 = 3.0;
 
 /// A scenario's place, its line of the scorecard, what went wrong, and the
 /// seconds its walk took beyond its pages' own.
-type Walked = (usize, String, Option<String>, f32);
+type Walked = (usize, String, Option<String>, f32, serde_json::Value);

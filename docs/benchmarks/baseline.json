@@ -2,7 +2,7 @@
   "schema_version": 1,
   "recorded_at": "2026-12-13",
   "haul_version": "0.12.12",
-  "environment": "Windows 11 x64 + WSL2",
+  "environment": "Windows 11 x64, 12 logical cores (the walk suite: median of 3 runs)",
   "browser_cdp": {
     "bundled_ungoogled_chromium": {
       "version": "Chrome/159.0.8154.58",
@@ -47,11 +47,155 @@
   "http_impersonation": {
     "crate_version": "primp 2.0.2 (ChromeV158)",
     "hosts_tested": 16,
-    "unlocked_without_browser": ["buzzheavier.com", "fuckingfast.co"],
+    "unlocked_without_browser": [
+      "buzzheavier.com",
+      "fuckingfast.co",
+      "fuckingfast.net"
+    ],
     "unlocked_ms_median": 233
   },
   "walk_suite": {
-    "scenarios_total": 23,
-    "expected_pass_rate": 1.0
+    "browser": "Edge",
+    "runs": 3,
+    "scenarios_total": 27,
+    "expected_pass_rate": 1.0,
+    "walk_overhead_s": 56.7,
+    "scenarios": [
+      {
+        "name": "a listing delivered in batches beside a sponsored file address",
+        "verdict": "ok",
+        "over_s": 0.8999999761581421
+      },
+      {
+        "name": "a listing delivered in batches with a stale busy flag",
+        "verdict": "ok",
+        "over_s": 3.299999952316284
+      },
+      {
+        "name": "four successive buttons on the same page",
+        "verdict": "ok",
+        "over_s": 2.200000047683716
+      },
+      {
+        "name": "two sites, a press each",
+        "verdict": "ok",
+        "over_s": 1.0
+      },
+      {
+        "name": "an ad's layer over the button, and a pop-under on every click",
+        "verdict": "ok",
+        "over_s": 3.4000000953674316
+      },
+      {
+        "name": "a cookie dialog that swallows clicks outside it",
+        "verdict": "ok",
+        "over_s": 0.0
+      },
+      {
+        "name": "countdowns, and a step at the foot of a long page",
+        "verdict": "ok",
+        "over_s": 2.0
+      },
+      {
+        "name": "a step whose script loads late, in a link around a block",
+        "verdict": "ok",
+        "over_s": 1.899999976158142
+      },
+      {
+        "name": "a captcha on a separate form leaves the download available",
+        "verdict": "ok",
+        "over_s": 0.30000001192092896
+      },
+      {
+        "name": "a captcha on a separate form cannot free the protected download",
+        "verdict": "ok",
+        "over_s": 0.4000000059604645
+      },
+      {
+        "name": "a published link stays readable beside an unrelated captcha",
+        "verdict": "ok",
+        "over_s": 0.20000000298023224
+      },
+      {
+        "name": "a page-wide captcha still waits before downloading a file",
+        "verdict": "ok",
+        "over_s": 0.20000000298023224
+      },
+      {
+        "name": "a captcha that answers itself, needed by the next page",
+        "verdict": "ok",
+        "over_s": 0.30000001192092896
+      },
+      {
+        "name": "a captcha that stalls until its page is loaded again",
+        "verdict": "ok",
+        "over_s": 20.299999237060547
+      },
+      {
+        "name": "an ad that sends the tab away during a countdown",
+        "verdict": "ok",
+        "over_s": 0.20000000298023224
+      },
+      {
+        "name": "an article's own links that read like steps",
+        "verdict": "ok",
+        "over_s": 3.4000000953674316
+      },
+      {
+        "name": "an advert's dialog that freezes the page",
+        "verdict": "ok",
+        "over_s": 0.10000000149011612
+      },
+      {
+        "name": "steps in other languages",
+        "verdict": "ok",
+        "over_s": 1.2999999523162842
+      },
+      {
+        "name": "a mirror index whose list opens in a new tab, from a release",
+        "verdict": "ok",
+        "over_s": 3.200000047683716
+      },
+      {
+        "name": "a mirror index whose list opens in a new tab, added on its own",
+        "verdict": "ok",
+        "over_s": 3.5
+      },
+      {
+        "name": "a last page that links where it leads",
+        "verdict": "ok",
+        "over_s": 0.10000000149011612
+      },
+      {
+        "name": "a file's page on a host Haul has no code for",
+        "verdict": "ok",
+        "over_s": 0.30000001192092896
+      },
+      {
+        "name": "a checkbox under an advert's frame, then a jigsaw",
+        "verdict": "ok",
+        "over_s": 8.399999618530273
+      },
+      {
+        "name": "a step that is only a picture",
+        "verdict": "ok",
+        "over_s": 0.0
+      },
+      {
+        "name": "a picture ad beside a download opening a new tab",
+        "verdict": "ok",
+        "over_s": 0.10000000149011612
+      },
+      {
+        "name": "a download section populated after page load",
+        "verdict": "ok",
+        "over_s": 0.699999988079071
+      },
+      {
+        "name": "a check page that starts over when its fields are looked up",
+        "verdict": "ok",
+        "over_s": 0.10000000149011612
+      }
+    ]
   }
 }
