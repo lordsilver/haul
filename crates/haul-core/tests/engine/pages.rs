@@ -1594,3 +1594,39 @@ async fn a_row_with_several_browser_mirrors_tries_the_next_one() {
     assert!(s.items[0].retry_in > 0);
     assert_eq!(s.items[0].again, s.items[0].retry_in);
 }
+
+/// A direct link handed back by a browser pass that fails with zero bytes
+/// served (for example HTTP 401/403) must not immediately re-enter `passing`
+/// in an infinite loop on the same mirror.
+#[tokio::test]
+async fn a_handed_link_that_fails_immediately_does_not_repass_in_a_loop() {
+    let t = Setup::new().await;
+    let engine = Engine::start(through_stand_in(&t)).await.unwrap();
+    engine.set_pages_pass(true);
+    let page = "http://ddownload.com/dd/abc123";
+    let id = ddownload_waiting_its_pass(&engine, page).await;
+
+    // Browser pass hands back a URL that answers 403 immediately (0 bytes).
+    engine
+        .set_direct(&id, &format!("{}/refuse", t.ip), BTreeMap::new(), None)
+        .unwrap();
+    let s = wait_for(
+        &engine,
+        "row stops re-passing after zero-byte failure",
+        |s| s.items[0].status.as_str() == "waiting" || s.items[0].status.as_str() == "captcha",
+    )
+    .await;
+    assert_ne!(s.items[0].status.as_str(), "passing");
+    assert_eq!(s.items[0].open_urls, [page]);
+    assert!(
+        engine
+            .plan_passes(&haul_core::Browsing {
+                out_of_sight: &[],
+                with_person: &|_| false,
+                has_page: &|_| false,
+            })
+            .start
+            .is_none(),
+        "must not immediately launch another pass on the same mirror"
+    );
+}

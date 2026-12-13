@@ -126,6 +126,22 @@ jobs:
           - name: Install WebKitGTK
             if: runner.os == 'Linux'
             run: |
+              # Keep only Ubuntu's archive (third-party repos like Microsoft's can 403 on AWS runners)
+              # and skip unused apt/dpkg indexes and fsyncs on ephemeral runners.
+              for src in /etc/apt/sources.list.d/*; do
+                [ -e "$src" ] && [ "$(basename "$src")" != "ubuntu.sources" ] && sudo rm -f "$src" || true
+              done
+              printf '%s\n' \
+                'Acquire::Languages "none";' \
+                'Acquire::PDiffs "false";' \
+                'Acquire::IndexTargets::deb::DEP-11::DefaultEnabled "false";' \
+                'Acquire::IndexTargets::deb::DEP-11-icons::DefaultEnabled "false";' \
+                'Acquire::IndexTargets::deb::DEP-11-icons-small::DefaultEnabled "false";' \
+                'Acquire::IndexTargets::deb::DEP-11-icons-hidpi::DefaultEnabled "false";' \
+                'Acquire::IndexTargets::deb::CNF::DefaultEnabled "false";' |
+                sudo tee /etc/apt/apt.conf.d/99ci-fast > /dev/null
+              echo 'force-unsafe-io' | sudo tee /etc/dpkg/dpkg.cfg.d/99ci-fast > /dev/null
+              sudo rm -f /var/lib/man-db/auto-update
               sudo apt-get update
               sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
       # Mr. Boxington target mode: restores the pruned target tree and Cargo
