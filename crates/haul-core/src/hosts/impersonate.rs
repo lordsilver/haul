@@ -94,12 +94,20 @@ pub(super) async fn get_follow(
         return None;
     }
     let client = build_client(proxy, true).ok()?;
-    let resp = client.get(url).send().await.ok()?;
+    let mut resp = client.get(url).send().await.ok()?;
     let status = resp.status().as_u16();
     let final_url = resp.url().to_string();
     let headers = copy_headers(resp.headers());
-    let mut body = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
-    if body.len() > max_bytes {
+    // Only a page is read, and only its first `max_bytes`: a file behind
+    // the check is never downloaded here.
+    let mut body = Vec::new();
+    if super::headers::is_html_type(&headers) {
+        while body.len() < max_bytes {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
         body.truncate(max_bytes);
     }
     Some(Impersonated {

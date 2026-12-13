@@ -112,6 +112,15 @@ impl Walker {
         }
     }
 
+    /// The browser asks for the walk's first page at `now`: the hops on the
+    /// way there, and the walk's idle time, count from here, however long
+    /// the browser took to start asking (a busy machine takes seconds).
+    pub fn set_out(&mut self, now: Instant) {
+        self.moved = now;
+        self.busy = now;
+        self.page_since = now;
+    }
+
     /// Whether the page may go to another site at `now`: on the way to its
     /// first page, soon after a press, or along the hops after one. Counts
     /// the hop when it may.
@@ -281,6 +290,20 @@ mod tests {
         assert!(w.may_leave(late + Duration::from_secs(4)));
         assert!(w.may_leave(late + Duration::from_secs(12)), "the hop after");
         assert!(!w.may_leave(late + Duration::from_secs(40)));
+    }
+
+    /// A busy machine's browser asks for the first page long after the
+    /// walk began: that page, and the hops on its way, are still the walk's
+    /// own (seen on CI, the first page asked for 22 s in and refused).
+    #[test]
+    fn a_first_page_asked_for_late_is_still_the_walks_own() {
+        let t = Instant::now();
+        let mut w = Walker::new(t);
+        let late = t + Duration::from_secs(22);
+        w.set_out(late);
+        assert!(w.may_leave(late), "the first page");
+        assert!(w.may_leave(late + Duration::from_secs(2)), "its redirect");
+        assert!(!w.may_leave(late + Duration::from_secs(60)));
     }
 
     /// Nothing is pressed while the page's captcha waits for its answer; one

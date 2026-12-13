@@ -1,0 +1,6 @@
+# The walk suite starts four browsers at once and times every walk against
+# a limit: beside the release suite on CI's four cores, its pages were asked
+# for 22 s late and its walks failed. It runs alone.
+[[profile.default.overrides]]
+filter = 'test(=chromium::walk_suite::every_scenario_is_walked_to_where_it_leads)'
+threads-required = "num-test-threads"

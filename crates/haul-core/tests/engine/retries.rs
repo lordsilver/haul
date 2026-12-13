@@ -177,6 +177,30 @@ async fn pause_resume_and_remove() {
     );
 }
 
+/// A task of the old engine still ending (here, a clone held on to) does
+/// not keep the next one out of the data folder, nor write to it any more.
+#[tokio::test]
+async fn a_shut_down_engine_frees_its_folder_while_its_tasks_end() {
+    let t = Setup::new().await;
+    let engine = start_from_file(&t).await;
+    let lingering = engine.clone();
+    engine.shutdown().await;
+    drop(engine);
+    let next = Engine::start(t.options())
+        .await
+        .expect("the folder is free once the engine is shut down");
+    next.set_paused(true);
+    next.add_text(&format!("{}/files/h.bin", t.ip), "");
+    next.shutdown().await;
+    // The old engine saving again would put its own (empty) queue back.
+    lingering.set_paused(false);
+    drop(lingering);
+    drop(next);
+    let again = start_from_file(&t).await;
+    assert_eq!(again.snapshot().items.len(), 1);
+    assert!(again.paused(), "the new engine's pause is kept");
+}
+
 #[tokio::test]
 async fn queue_and_settings_survive_restart_and_a_second_instance_is_refused() {
     let t = Setup::new().await;
