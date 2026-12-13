@@ -944,7 +944,7 @@ fn walk_one(
         handle: Handle::default(),
         take_links: if scenario.lists { Some(&take) } else { None },
         ends_settled: false,
-        press_download: false,
+        press_download_after: None,
         keep_to_site: true,
         hand_clearance: false,
         walk: true,
@@ -1071,6 +1071,7 @@ fn every_scenario_is_walked_to_where_it_leads() {
             });
         }
     });
+    shutdown_pool();
     let _ = std::fs::remove_dir_all(&profiles);
     let mut done = std::mem::take(&mut *haul_core::lock::held(&done));
     done.sort_by_key(|(at, ..)| *at);

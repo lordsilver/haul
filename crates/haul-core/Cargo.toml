@@ -8,6 +8,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+adblock = { version = "0.13.6", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 aes = "0.9.3"
 base64 = "0.23.1"
 bytes = "1.12.1"

@@ -54,7 +54,7 @@ jobs:
     needs: version
     if: ${{ !failure() && !cancelled() }}
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -72,11 +72,38 @@ jobs:
             [tools]
             node = "26"
             rust = { version = "stable", profile = "minimal" }
+      # Bundle a pinned, BSD-3-Clause ungoogled-chromium build right beside
+      # Haul.exe so background page passes are reproducible across machines
+      # and insulated from Edge/Chrome auto-updates or restart-manager quirks.
+      - name: Bundle ungoogled-chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://github.com/ungoogled-software/ungoogled-chromium-windows/releases/download/159.0.8154.58-1.1/ungoogled-chromium_159.0.8154.58-1.1_windows_x64.zip"
+          sha="2d0d7967644adf1c96c668bb998fef14ff631c7cfc6ccd9af451a7dd49326d83"
+          zip="${RUNNER_TEMP}/ungoogled-chromium.zip"
+          stage="${RUNNER_TEMP}/ungoogled-chromium"
+          curl -fsSL --retry 3 -o "$zip" "$url"
+          actual=$(sha256sum "$zip" | awk '{print $1}')
+          if [ "$actual" != "$sha" ]; then
+            echo "::error::ungoogled-chromium SHA-256 mismatch: got $actual, expected $sha"
+            exit 1
+          fi
+          mkdir -p "$stage" crates/haul-desktop/browser
+          7z x -bd -o"$stage" "$zip" >/dev/null
+          chrome=$(find "$stage" -maxdepth 3 -name chrome.exe -print -quit)
+          if [ -z "$chrome" ]; then
+            echo "::error::chrome.exe not found in ungoogled-chromium archive"
+            exit 1
+          fi
+          cp -R "$(dirname "$chrome")/." crates/haul-desktop/browser/
+          ls -la crates/haul-desktop/browser/chrome.exe
+          rm -rf "$zip" "$stage"
       # crates/haul-desktop/windows/installer.nsi is Tauri's installer template
       # for this CLI version, with Haul's changes; update the two together.
       - name: Build
         working-directory: crates/haul-desktop
-        run: npx --yes @tauri-apps/cli@2.12.2 build --bundles nsis,msi
+        run: npx --yes @tauri-apps/cli@2.12.2 build --config tauri.bundle-browser.conf.json --bundles nsis,msi
       - name: Collect
         shell: bash
         env:

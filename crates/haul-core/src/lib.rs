@@ -5,6 +5,7 @@
 //! The web server and the desktop app only present it, so everything that
 //! talks to a host or touches the queue lives here.
 
+pub mod adblock;
 pub mod bridge;
 pub mod config;
 pub mod container;

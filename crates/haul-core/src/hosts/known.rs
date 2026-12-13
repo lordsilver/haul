@@ -392,6 +392,39 @@ pub fn presses_download(url: &str, lists: bool) -> bool {
     !lists && !page_passes(url) && !super::wraps(url) && !super::is_paste(url)
 }
 
+/// Grace window before the universal download-button presser engages as a
+/// fallback on a host that already has a `handoff.js` recipe.
+pub const FALLBACK_PRESS_GRACE: Duration = Duration::from_secs(8);
+
+/// How long after a page pass starts before Haul's universal download-button
+/// presser may click a download button on `url`:
+/// - `None` on wrappers, pastes, and link-listing pages (never pressed;
+///   approved by the user, plan D-8).
+/// - `Some(Duration::ZERO)` on file hosts without a `handoff.js` recipe.
+/// - `Some(FALLBACK_PRESS_GRACE)` on file hosts that have a `handoff.js`
+///   recipe, so a DOM change on a known host still falls back to clicking its
+///   download button instead of timing out (`LIST_DOWNLOADS` already skips
+///   disabled buttons, countdowns, and pages with pending captchas).
+pub fn press_download_after(url: &str, lists: bool) -> Option<Duration> {
+    if lists || super::wraps(url) || super::is_paste(url) {
+        return None;
+    }
+    if page_passes(url) {
+        Some(FALLBACK_PRESS_GRACE)
+    } else {
+        Some(Duration::ZERO)
+    }
+}
+
+/// Whether `a` and `b` belong to the same known host family (including
+/// alternate domains such as `vik1ngf1le.online` and `vikingfile.com`).
+pub fn same_known_host(a: &str, b: &str) -> bool {
+    matches!(
+        (known_of(a), known_of(b)),
+        (Some(ka), Some(kb)) if std::ptr::eq(ka, kb)
+    )
+}
+
 /// Whether a pass of `url`'s page walks it ([`crate::walker`]): a page on a
 /// site Haul has no code for, which may be a file's page, a list of links,
 /// or a link shortener that leads to either through pages of its own and
@@ -408,7 +441,9 @@ pub fn walk_ends_at(url: &str) -> bool {
 
 #[cfg(test)]
 mod presses_tests {
-    use super::presses_download;
+    use std::time::Duration;
+
+    use super::{FALLBACK_PRESS_GRACE, press_download_after, presses_download, same_known_host};
 
     #[test]
     fn no_button_is_pressed_on_a_wrapper_or_a_paste() {
@@ -422,6 +457,50 @@ mod presses_tests {
         ));
         assert!(!presses_download("https://site.example/file/abc123", true));
         assert!(presses_download("https://site.example/file/abc123", false));
+    }
+
+    #[test]
+    fn fallback_download_presser_engages_after_grace_on_known_file_hosts_only() {
+        assert_eq!(
+            press_download_after("https://filecrypt.cc/Container/AAAAAAAA.html", false),
+            None
+        );
+        assert_eq!(
+            press_download_after("https://paste2.org/paste/example-set", false),
+            None
+        );
+        assert_eq!(
+            press_download_after("https://site.example/file/abc123", true),
+            None
+        );
+        assert_eq!(
+            press_download_after("https://site.example/file/abc123", false),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            press_download_after("https://vikingfile.com/f/abc123", false),
+            Some(FALLBACK_PRESS_GRACE)
+        );
+        assert_eq!(
+            press_download_after("https://ddownload.com/abc123/archive.part1.rar", false),
+            Some(FALLBACK_PRESS_GRACE)
+        );
+    }
+
+    #[test]
+    fn known_host_aliases_are_recognized_as_same_host() {
+        assert!(same_known_host(
+            "https://vik1ngf1le.online/f/abc123",
+            "https://vikingfile.com/d/abc123"
+        ));
+        assert!(!same_known_host(
+            "https://vikingfile.com/f/abc123",
+            "https://ads.example/setup.exe"
+        ));
+        assert!(!same_known_host(
+            "https://site.example/a",
+            "https://site.example/b"
+        ));
     }
 
     #[test]

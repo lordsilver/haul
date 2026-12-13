@@ -227,10 +227,15 @@ impl Browser {
                         // A page that lists links has shown all it will once it
                         // settles past its checks; a walk tells by itself.
                         ends_settled: lists && !walk,
-                        // A file's page on a host Haul has no recipe for: its
-                        // download button is pressed, as a person would. Never
-                        // on a wrapper's or a paste's page.
-                        press_download: !walk && hosts::presses_download(&url, lists),
+                        // On hosts without a recipe, press download buttons at
+                        // once; on known file hosts with a recipe, engage the
+                        // universal presser as a fallback after a grace period
+                        // if the recipe has not handed over the file yet. Never
+                        // on wrappers, pastes, link listings, walks, or
+                        // clearance-only passes.
+                        press_download_after: (!walk && !engine.takes_clearance(&url))
+                            .then(|| hosts::press_download_after(&url, lists))
+                            .flatten(),
                         // A host's own page may lead to its file elsewhere; any
                         // other page shows what it has where it is.
                         keep_to_site: !hosts::page_passes(&url),
@@ -704,6 +709,7 @@ impl Desktop for Browser {
             .collect();
         serde_json::json!({
             "edge": chromium::find().map(|p| p.display().to_string()),
+            "warm_browsers": chromium::warm_count(),
             "passes_out_of_sight": passes,
             "browse_windows": windows,
         })

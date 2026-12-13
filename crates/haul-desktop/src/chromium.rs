@@ -4,7 +4,10 @@
 //! in Edge, Chrome and WebKitGTK alike (docs/decisions.md has the
 //! measurements), so Windows passes such pages here; Linux keeps its webview.
 //!
-//! On Windows background passes run headless by default. Each site keeps
+//! On Windows background passes run off screen by default and keep one warm
+//! browser per site profile across passes (creating and closing a fresh tab
+//! per pass), so the off-screen window is hidden once instead of flashing per
+//! link while Cloudflare Turnstile still passes by itself. Each site keeps
 //! its own browser profile.
 //! Haul only adds its two page scripts (`overlays.js`, `handoff.js`), reads
 //! what the hand-off leaves in the page and closes the tabs ads open; a page
@@ -13,11 +16,12 @@
 //! automation is told apart by (`Runtime.enable`).
 
 use std::{
+    collections::HashMap,
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -40,16 +44,39 @@ pub fn find() -> Option<PathBuf> {
 /// A browser to pass pages in.
 #[derive(Debug, Clone)]
 pub struct Found {
-    /// `Edge` or `Chrome`, or `HAUL_CHROMIUM` for the one it names.
+    /// `Bundled`, `Edge` or `Chrome`, or `HAUL_CHROMIUM` for the one it names.
     pub name: &'static str,
     pub exe: PathBuf,
 }
 
+/// Looks for a browser bundled alongside Haul's executable (under `browser/`
+/// or `resources/browser/`).
+fn bundled_browser() -> Option<Found> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    bundled_browser_in(&dir)
+}
+
+fn bundled_browser_in(dir: &Path) -> Option<Found> {
+    let candidates: &[&str] = if cfg!(windows) {
+        &[r"browser\chrome.exe", r"resources\browser\chrome.exe"]
+    } else {
+        &["browser/chrome", "resources/browser/chrome"]
+    };
+    candidates
+        .iter()
+        .map(|rel| dir.join(rel))
+        .find(|p| p.is_file())
+        .map(|exe| Found {
+            name: "Bundled",
+            exe,
+        })
+}
+
 /// The browsers to pass pages in, the first first: `HAUL_CHROMIUM` alone
-/// when set (any platform, for trying it out), else on Windows the Edge that
-/// comes with it, then Chrome, each where it is installed. A pass that keeps
-/// closing by itself in the first is tried in the other
-/// ([`haul_core::pass_ends`]).
+/// when set (any platform, for trying it out), else a bundled browser next
+/// to Haul if present, then on Windows the Edge that comes with it and
+/// Chrome, each where it is installed. A pass that keeps closing by itself
+/// in the first is tried in the other ([`haul_core::pass_ends`]).
 pub fn browsers() -> Vec<Found> {
     if let Some(path) = std::env::var_os("HAUL_CHROMIUM").map(PathBuf::from) {
         return path
@@ -61,24 +88,28 @@ pub fn browsers() -> Vec<Found> {
             .into_iter()
             .collect();
     }
+    let mut found = Vec::new();
+    if let Some(bundled) = bundled_browser() {
+        found.push(bundled);
+    }
     if !cfg!(windows) {
-        return Vec::new();
+        return found;
     }
     let roots = ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"];
     let names = [
         ("Edge", r"Microsoft\Edge\Application\msedge.exe"),
         ("Chrome", r"Google\Chrome\Application\chrome.exe"),
     ];
-    names
-        .iter()
-        .filter_map(|&(name, exe)| {
-            roots
-                .iter()
-                .filter_map(|root| std::env::var_os(root).map(|r| PathBuf::from(r).join(exe)))
-                .find(|p| p.is_file())
-                .map(|exe| Found { name, exe })
-        })
-        .collect()
+    for &(name, exe) in &names {
+        if let Some(exe) = roots
+            .iter()
+            .filter_map(|root| std::env::var_os(root).map(|r| PathBuf::from(r).join(exe)))
+            .find(|p| p.is_file())
+        {
+            found.push(Found { name, exe });
+        }
+    }
+    found
 }
 
 /// Lets the app stop a page being passed, and, in debug mode, see and ask
@@ -211,10 +242,11 @@ pub struct Pass<'a> {
     /// The pass ends as soon as the page settles past its checks without
     /// links Haul takes: on a paste, nothing more is coming.
     pub ends_settled: bool,
-    /// The page is a file's page on a host Haul has no recipe for: its
-    /// download button is pressed, as a person would, page after page, until
-    /// the file comes ([`press_download`]).
-    pub press_download: bool,
+    /// How long after the pass starts before Haul's universal download-button
+    /// presser may click a download button (`None` on wrappers, pastes, and
+    /// link-listing pages; `Some(Duration::ZERO)` on hosts without a recipe;
+    /// `Some(grace)` as a fallback on hosts with a recipe).
+    pub press_download_after: Option<Duration>,
     /// The page is kept on the site it lands on ([`Cdp::keep_to_site`]): a
     /// page that is no host's own (a wrapper's, one behind a check), whose
     /// files are read off it rather than reached by going elsewhere.
@@ -247,24 +279,206 @@ pub struct Shown {
     pub title: Option<String>,
 }
 
-/// Off-screen windows can appear on the taskbar before Windows applies
-/// their tool-window style. Use Chromium's windowless mode on Windows.
-/// Keep the old mode available for sites that need it.
+/// On Windows, off-screen windows keep Cloudflare Turnstile passing by
+/// itself while a warm browser pool avoids launching a new window per link.
+/// Opt into Chromium's windowless mode with `HAUL_BROWSER_MODE=headless`.
 pub(super) fn headless() -> bool {
-    cfg!(windows) && std::env::var("HAUL_BROWSER_MODE").as_deref() != Ok("offscreen")
+    cfg!(windows) && std::env::var("HAUL_BROWSER_MODE").as_deref() == Ok("headless")
 }
 
-/// Passes the page; blocks until it hands something back, says its file is
-/// gone, wants a person, or is stopped. The browser never comes on screen or
-/// onto the taskbar. Its profile (`p.profile`, one per site) is kept, so a
-/// check passed once (Cloudflare's clearance cookie) holds for the site's
-/// next pages.
-pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
-    let started = Instant::now();
+/// How long an idle warm browser stays parked for the next pass on the same
+/// site before being closed gently.
+const WARM_IDLE: Duration = Duration::from_secs(120);
+
+/// Maximum number of idle warm browsers kept parked across sites at once.
+const MAX_WARM_BROWSERS: usize = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PoolKey {
+    exe: PathBuf,
+    profile: PathBuf,
+    proxy: Option<SocketAddr>,
+    headless: bool,
+}
+
+struct WarmBrowser {
+    key: PoolKey,
+    browser: Browser,
+    port: u16,
+    /// Idle `about:blank` anchor tab kept open so closing a pass's tab does
+    /// not exit the browser process.
+    anchor: Option<String>,
+    hiding: Arc<AtomicBool>,
+    last_used: Instant,
+}
+
+impl WarmBrowser {
+    fn is_alive(&self) -> bool {
+        version_with_timeout(self.port, Duration::from_millis(150))
+            .as_ref()
+            .and_then(|v| v["webSocketDebuggerUrl"].as_str())
+            .is_some()
+    }
+
+    fn close(mut self, item: &str, url: &str) {
+        close_gently(&mut self.browser, self.port);
+        self.hiding.store(false, Ordering::Relaxed);
+        let handed_over = self.browser.child.try_wait().ok().flatten().is_some();
+        let profile = self.key.profile.clone();
+        drop(self.browser);
+        #[cfg(windows)]
+        if handed_over {
+            end_stray_profile(&profile, item, url, "after");
+        }
+        #[cfg(not(windows))]
+        let _ = (handed_over, profile, item, url);
+    }
+}
+
+struct Pool {
+    /// One mutex per profile path so two passes never open the same Chromium
+    /// `--user-data-dir` concurrently. Lock ordering: never acquire `slots`
+    /// while holding a per-profile mutex.
+    slots: Mutex<HashMap<PathBuf, Arc<Mutex<Option<WarmBrowser>>>>>,
+    reaper_started: AtomicBool,
+}
+
+impl Pool {
+    fn new() -> Self {
+        Self {
+            slots: Mutex::new(HashMap::new()),
+            reaper_started: AtomicBool::new(false),
+        }
+    }
+
+    fn slot(&self, profile: &Path) -> Arc<Mutex<Option<WarmBrowser>>> {
+        let mut slots = haul_core::lock::held(&self.slots);
+        slots
+            .entry(profile.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+
+    fn snapshot_slots(&self) -> Vec<(PathBuf, Arc<Mutex<Option<WarmBrowser>>>)> {
+        haul_core::lock::held(&self.slots)
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    fn ensure_reaper(&self) {
+        if self.reaper_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("haul-browser-reaper".into())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(Duration::from_secs(15));
+                    for (_, slot) in pool().snapshot_slots() {
+                        let expired = {
+                            let Ok(mut guard) = slot.try_lock() else {
+                                continue;
+                            };
+                            if guard
+                                .as_ref()
+                                .is_some_and(|w| w.last_used.elapsed() >= WARM_IDLE)
+                            {
+                                guard.take()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(warm) = expired {
+                            warm.close("reaper", "");
+                        }
+                    }
+                }
+            });
+    }
+
+    fn evict_excess(&self, keep_profile: &Path) {
+        let mut idle: Vec<(Instant, Arc<Mutex<Option<WarmBrowser>>>)> = Vec::new();
+        let mut total_idle = 1usize; // includes keep_profile
+        for (path, slot) in self.snapshot_slots() {
+            if path == keep_profile {
+                continue;
+            }
+            if let Ok(guard) = slot.try_lock()
+                && let Some(warm) = guard.as_ref()
+            {
+                total_idle += 1;
+                idle.push((warm.last_used, slot.clone()));
+            }
+        }
+        if total_idle <= MAX_WARM_BROWSERS {
+            return;
+        }
+        idle.sort_by_key(|(used, _)| *used);
+        let to_evict = total_idle - MAX_WARM_BROWSERS;
+        let mut evicted = Vec::new();
+        for (_, slot) in idle.into_iter().take(to_evict) {
+            if let Ok(mut guard) = slot.try_lock()
+                && let Some(warm) = guard.take()
+            {
+                evicted.push(warm);
+            }
+        }
+        if !evicted.is_empty() {
+            std::thread::spawn(move || {
+                for warm in evicted {
+                    warm.close("evict", "");
+                }
+            });
+        }
+    }
+}
+
+fn pool() -> &'static Pool {
+    static POOL: LazyLock<Pool> = LazyLock::new(Pool::new);
+    &POOL
+}
+
+/// Closes every parked warm browser cleanly (called when the desktop app
+/// exits or tests finish).
+pub fn shutdown_pool() {
+    let entries: Vec<Arc<Mutex<Option<WarmBrowser>>>> = {
+        let mut slots = haul_core::lock::held(&pool().slots);
+        slots.drain().map(|(_, v)| v).collect()
+    };
+    let mut parked = Vec::new();
+    for slot in entries {
+        if let Some(warm) = haul_core::lock::held(&slot).take() {
+            parked.push(warm);
+        }
+    }
+    std::thread::scope(|scope| {
+        for warm in parked {
+            scope.spawn(move || warm.close("shutdown", ""));
+        }
+    });
+}
+
+/// Number of idle warm browsers currently parked in the pool.
+pub fn warm_count() -> usize {
+    pool()
+        .snapshot_slots()
+        .into_iter()
+        .filter(|(_, slot)| slot.try_lock().is_ok_and(|g| g.is_some()))
+        .count()
+}
+
+fn should_keep_warm(result: &Result<Outcome, String>) -> bool {
+    result
+        .as_ref()
+        .is_ok_and(|out| !matches!(out, Outcome::Closed(how) if *how != Closed::Stopped))
+}
+
+fn launch_warm(p: &Pass<'_>, key: PoolKey) -> Result<WarmBrowser, String> {
     std::fs::create_dir_all(&p.profile).map_err(|e| format!("{}: {e}", p.profile.display()))?;
     mark_closed_cleanly(&p.profile);
     #[cfg(windows)]
-    end_stray(&p, "before");
+    end_stray_profile(&p.profile, p.item, p.url, "before");
     // A port of our own choosing: with `--remote-debugging-port=0` (the
     // browser picks one) Turnstile asked for its box every time, with a
     // port named it passed (docs/decisions.md).
@@ -277,31 +491,33 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
         format!("--user-data-dir={}", p.profile.display()),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
+        "--disable-search-engine-choice-screen".into(),
+        "--disable-blink-features=AutomationControlled".into(),
         "--window-position=-20000,-20000".into(),
         // Off screen, Windows counts the window as covered and Chrome hides
         // its page (`visibilityState` "hidden"): it stops drawing, mouse
         // input never reaches it, and checks see a page no person looks
         // at. These keep it a visible page.
         // Prerendering lets an ad's page be swapped in without a navigation
-        // the keep-to-site guard could refuse.
-        "--disable-features=CalculateNativeWinOcclusion,Prerender2,NoStatePrefetch".into(),
+        // the keep-to-site guard could refuse. Keep all disabled features in
+        // a single flag because Chromium ignores earlier duplicates.
+        "--disable-features=CalculateNativeWinOcclusion,Prerender2,NoStatePrefetch,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication".into(),
         "--disable-backgrounding-occluded-windows".into(),
         "--window-size=1100,800".into(),
         // A pass browser Haul had to end (an update, a crash) leaves no
         // "Restore pages" bubble behind for the next one.
         "--hide-crash-restore-bubble".into(),
     ];
-    let headless = !p.force_offscreen && headless();
-    if headless {
+    if key.headless {
         args.push("--headless=new".into());
     }
-    if let Some(addr) = p.proxy {
+    if let Some(addr) = key.proxy {
         args.push(format!("--proxy-server=socks5://{addr}"));
         // WebRTC could otherwise reveal the real address to the page.
         args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
     }
     args.push("about:blank".into());
-    let mut command = Command::new(p.exe);
+    let mut command = Command::new(&key.exe);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -314,52 +530,174 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|e| format!("{}: {e}", p.exe.display()))?;
-    let mut browser = Browser {
+        .map_err(|e| format!("{}: {e}", key.exe.display()))?;
+    let browser = Browser {
         #[cfg(windows)]
         _job: Job::holding(&child),
         hide: Arc::new(AtomicU32::new(child.id())),
         child,
     };
-    *haul_core::lock::held(&p.handle.info) = json!({
-        "url": p.url,
-        "profile": p.profile.display().to_string(),
-        "pid": browser.child.id(),
-        "started": haul_core::debug::now(),
-        "show_after_secs": p.show_after.as_secs(),
-    });
-    haul_core::debug::emit(
-        "pass",
-        json!({ "event": "start", "headless": headless, "id": p.item, "url": p.url, "profile": p.profile.display().to_string(), "pid": browser.child.id() }),
-    );
-    // Only the compatibility mode owns windows. Headless passes need
-    // neither the polling thread nor any changes to window styles.
-    let hiding = Arc::new(AtomicBool::new(!headless));
-    if !headless {
+    let hiding = Arc::new(AtomicBool::new(!key.headless));
+    if !key.headless {
         let (hiding, pid) = (hiding.clone(), browser.hide.clone());
         std::thread::spawn(move || {
+            let mut fast = 60u32;
             while hiding.load(Ordering::Relaxed) {
                 taskbar::hide(pid.load(Ordering::Relaxed));
-                std::thread::sleep(Duration::from_millis(50));
+                let pause = if fast > 0 {
+                    fast -= 1;
+                    Duration::from_millis(50)
+                } else {
+                    Duration::from_millis(500)
+                };
+                std::thread::sleep(pause);
             }
         });
     }
-    let result = drive(&mut browser, port, &p);
-    let closing = Instant::now();
-    // Closed as a person closes it, so the profile is left as closed
-    // cleanly; killed only if that does not end it.
-    close_gently(&mut browser, port);
-    hiding.store(false, Ordering::Relaxed);
-    // The process Haul started exited during the pass: the browser that
-    // answered for it may hold the profile outside Haul's job.
-    let handed_over = browser.child.try_wait().ok().flatten().is_some();
-    drop(browser);
-    #[cfg(windows)]
-    if handed_over {
-        end_stray(&p, "after");
+    Ok(WarmBrowser {
+        key,
+        browser,
+        port,
+        anchor: None,
+        hiding,
+        last_used: Instant::now(),
+    })
+}
+
+/// Closes the pass's tab on a warm browser while ensuring an `about:blank`
+/// anchor tab remains open so the browser process stays alive for the next
+/// pass. Returns `false` if DevTools no longer answers.
+fn finish_warm_tab(
+    cdp: Option<Cdp>,
+    port: u16,
+    tab_target: Option<&str>,
+    anchor: &mut Option<String>,
+) -> bool {
+    let mut cdp = match cdp {
+        Some(cdp) => cdp,
+        None => {
+            let Some(endpoint) = version_with_timeout(port, Duration::from_millis(300))
+                .as_ref()
+                .and_then(|v| v["webSocketDebuggerUrl"].as_str())
+                .map(str::to_string)
+            else {
+                return false;
+            };
+            let Ok(cdp) = Cdp::connect(&endpoint) else {
+                return false;
+            };
+            cdp
+        }
+    };
+    let Ok(targets) = cdp.call("Target.getTargets", json!({}), None) else {
+        return false;
+    };
+    let open = pages(&targets);
+    // Ensure we keep an anchor tab separate from `tab_target`.
+    let anchor_alive = anchor
+        .as_ref()
+        .is_some_and(|a| Some(a.as_str()) != tab_target && open.contains(a));
+    if !anchor_alive {
+        let created = cdp
+            .call("Target.createTarget", json!({ "url": "about:blank" }), None)
+            .ok()
+            .and_then(|v| v["targetId"].as_str().map(str::to_string));
+        match created {
+            Some(id) => *anchor = Some(id),
+            None => return false,
+        }
     }
-    #[cfg(not(windows))]
-    let _ = handed_over;
+    let Some(keep_anchor) = anchor.as_deref() else {
+        return false;
+    };
+    let mut ok = true;
+    for other in open.iter().filter(|t| t.as_str() != keep_anchor) {
+        if cdp
+            .call("Target.closeTarget", json!({ "targetId": other }), None)
+            .is_err()
+        {
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// Passes the page; blocks until it hands something back, says its file is
+/// gone, wants a person, or is stopped. The browser never comes on screen or
+/// onto the taskbar. Its profile (`p.profile`, one per site) is kept, and a
+/// healthy browser process stays warm in the pool for the site's next pass,
+/// so Cloudflare clearance cookies and the already-hidden browser window are
+/// reused with a fresh tab per pass.
+pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
+    let started = Instant::now();
+    let headless = !p.force_offscreen && headless();
+    let key = PoolKey {
+        exe: p.exe.to_path_buf(),
+        profile: p.profile.clone(),
+        proxy: p.proxy,
+        headless,
+    };
+    let slot = pool().slot(&p.profile);
+    let mut guard = haul_core::lock::held(&slot);
+    let mut warm_hit = false;
+    let mut warm = match guard.take() {
+        Some(existing) if existing.key == key && existing.is_alive() => {
+            warm_hit = true;
+            existing
+        }
+        Some(stale) => {
+            stale.close(p.item, p.url);
+            launch_warm(&p, key)?
+        }
+        None => launch_warm(&p, key)?,
+    };
+    *haul_core::lock::held(&p.handle.info) = json!({
+        "url": p.url,
+        "profile": p.profile.display().to_string(),
+        "pid": warm.browser.child.id(),
+        "started": haul_core::debug::now(),
+        "show_after_secs": p.show_after.as_secs(),
+        "warm": warm_hit,
+    });
+    haul_core::debug::emit(
+        "pass",
+        json!({ "event": "start", "headless": headless, "warm": warm_hit, "id": p.item, "url": p.url, "profile": p.profile.display().to_string(), "pid": warm.browser.child.id() }),
+    );
+    let mut anchor = warm.anchor.clone();
+    let (result, tab_target, cdp_after) = drive_tab(
+        &mut warm.browser,
+        warm.port,
+        &p,
+        true,
+        &mut anchor,
+        warm_hit,
+    );
+    warm.anchor = anchor;
+    let closing = Instant::now();
+    let handed_over = warm.browser.child.try_wait().ok().flatten().is_some();
+    let keep_warm = should_keep_warm(&result) && !handed_over && warm.anchor.is_some();
+    if keep_warm {
+        let closed_tab = finish_warm_tab(
+            cdp_after,
+            warm.port,
+            tab_target.as_deref(),
+            &mut warm.anchor,
+        );
+        if closed_tab {
+            warm.last_used = Instant::now();
+            *guard = Some(warm);
+            drop(guard);
+            pool().ensure_reaper();
+            pool().evict_excess(&p.profile);
+        } else {
+            drop(guard);
+            warm.close(p.item, p.url);
+        }
+    } else {
+        drop(cdp_after);
+        drop(guard);
+        warm.close(p.item, p.url);
+    }
     {
         // The outcome without the cookies a file carries: to the log too,
         // debug mode or not.
@@ -395,6 +733,7 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
             "pass",
             json!({
                 "event": "end", "id": p.item, "url": p.url, "outcome": outcome,
+                "warm": warm_hit,
                 "started": haul_core::lock::held(&p.handle.info).get("started").cloned(),
                 "elapsed_ms": started.elapsed().as_millis(),
                 "close_ms": closing.elapsed().as_millis(),
@@ -420,6 +759,11 @@ struct Browser {
 /// system does for a process that ended without closing it.
 #[cfg(windows)]
 struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: A Windows Job Object handle is an opaque kernel handle that may be
+// moved between threads and closed from any thread via `CloseHandle`.
+#[cfg(windows)]
+unsafe impl Send for Job {}
 
 #[cfg(windows)]
 impl Job {
@@ -483,7 +827,7 @@ impl Job {
 /// job: every browser on the pass's profile ends with the pass. Those in
 /// the job get [`STRAY_AFTER`] to go first, so none is told as left over.
 #[cfg(windows)]
-fn end_stray(p: &Pass<'_>, when: &str) {
+fn end_stray_profile(profile: &Path, item: &str, url: &str, when: &str) {
     use std::os::windows::ffi::OsStrExt;
 
     use windows_sys::Win32::{
@@ -497,7 +841,7 @@ fn end_stray(p: &Pass<'_>, when: &str) {
 
     let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
     let class = wide("Chrome_MessageWindow".as_ref());
-    let title = wide(p.profile.as_os_str());
+    let title = wide(profile.as_os_str());
     // SAFETY: both strings are NUL-terminated and outlive the call.
     let holder = || unsafe {
         FindWindowExW(
@@ -529,9 +873,9 @@ fn end_stray(p: &Pass<'_>, when: &str) {
         let process = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
         if pid == 0 || process.is_null() {
             tracing::warn!(
-                item = %p.item,
+                item = %item,
                 "a browser (pid {pid}) holds {}, and Haul cannot end it: {}",
-                p.profile.display(),
+                profile.display(),
                 std::io::Error::last_os_error()
             );
             return;
@@ -545,13 +889,13 @@ fn end_stray(p: &Pass<'_>, when: &str) {
             ended
         };
         tracing::warn!(
-            item = %p.item,
+            item = %item,
             "a browser left over (pid {pid}) held {} {when} the pass; ended: {ended}",
-            p.profile.display()
+            profile.display()
         );
         haul_core::debug::emit(
             "pass",
-            json!({ "event": "stray", "id": p.item, "url": p.url, "profile": p.profile.display().to_string(), "pid": pid, "ended": ended, "when": when }),
+            json!({ "event": "stray", "id": item, "url": url, "profile": profile.display().to_string(), "pid": pid, "ended": ended, "when": when }),
         );
         if !ended {
             return;
@@ -579,19 +923,39 @@ impl Drop for Browser {
     }
 }
 
+#[cfg(test)]
 fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, String> {
+    let mut anchor = None;
+    drive_tab(browser, port, p, false, &mut anchor, false).0
+}
+
+fn drive_tab(
+    browser: &mut Browser,
+    port: u16,
+    p: &Pass<'_>,
+    create_tab: bool,
+    anchor: &mut Option<String>,
+    warm_hit: bool,
+) -> (Result<Outcome, String>, Option<String>, Option<Cdp>) {
     let opening = Instant::now();
-    let endpoint = wait_for_endpoint(browser, port)?;
+    let endpoint = match wait_for_endpoint(browser, port) {
+        Ok(endpoint) => endpoint,
+        Err(e) => return (Err(e), None, None),
+    };
     let connected = Instant::now();
-    let (mut cdp, target, session) = match set_up(&endpoint, p) {
+    let (mut cdp, target, session) = match set_up(&endpoint, p, create_tab, anchor) {
         Ok(set) => set,
         // DevTools answered, then the browser went away or would not take
         // the page: a close like any other, tried again.
         Err(error) => {
-            return Ok(Outcome::Closed(Closed::SetUp {
-                error,
-                process: process(browser, port),
-            }));
+            return (
+                Ok(Outcome::Closed(Closed::SetUp {
+                    error,
+                    process: process(browser, port),
+                })),
+                None,
+                None,
+            );
         }
     };
     let s = Some(session.as_str());
@@ -599,16 +963,41 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
     haul_core::debug::emit(
         "pass",
         json!({
-            "event": "ready", "id": p.item, "url": p.url,
+            "event": "ready", "id": p.item, "url": p.url, "warm": warm_hit,
             "launch_ms": connected.duration_since(opening).as_millis(),
             "setup_ms": start.duration_since(connected).as_millis(),
         }),
     );
+    let outcome = drive_loop(
+        browser,
+        port,
+        p,
+        &mut cdp,
+        &target,
+        anchor.as_deref(),
+        s,
+        start,
+    );
+    (outcome, Some(target), Some(cdp))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_loop(
+    browser: &mut Browser,
+    port: u16,
+    p: &Pass<'_>,
+    cdp: &mut Cdp,
+    target: &str,
+    anchor: Option<&str>,
+    s: Option<&str>,
+    start: Instant,
+) -> Result<Outcome, String> {
     // The addresses the page last offered: a new page with as many (a
     // paste's list after its gate) is offered too.
     let mut offered = Shown::default();
     // Download buttons pressed, and those found to be ads'.
     let mut presser = Presser::default();
+    let mut last_pressed: Option<String> = None;
     // The CutCaptcha widget on the page, when it has one.
     let mut cut = cut::Widget::default();
     // Times the page was brought back from another site.
@@ -624,7 +1013,7 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
         }
         if !exited && let Some(status) = browser.child.try_wait().ok().flatten() {
             exited = true;
-            answered_for(&mut cdp, browser, port, p, &status);
+            answered_for(cdp, browser, port, p, &status);
         }
         // Waiting, but answering the page's paused navigations meanwhile.
         if !cdp.document_ready && cdp.download.is_none() && cdp.led_to.is_none() {
@@ -635,6 +1024,9 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
             return Ok(Outcome::LedTo(vec![to]));
         }
         if let Some(download) = cdp.download.take() {
+            if let Some(ref button) = last_pressed {
+                remember_winning_button(p.url, button);
+            }
             let agent = cdp
                 .call(
                     "Runtime.evaluate",
@@ -643,7 +1035,7 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
                 )
                 .ok()
                 .and_then(|a| a["result"]["value"].as_str().map(str::to_string));
-            let cookie = cookies_for(&mut cdp, &download.url, s);
+            let cookie = cookies_for(cdp, &download.url, s);
             return Ok(Outcome::Files {
                 files: vec![File {
                     url: download.url,
@@ -666,14 +1058,17 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
             .as_array()
             .into_iter()
             .flatten()
-            .find(|t| t["targetId"] == target.as_str())
+            .find(|t| t["targetId"] == target)
             .and_then(|t| t["url"].as_str())
             .map(str::to_string);
-        if !open.contains(&target) {
+        if !open.iter().any(|t| t == target) {
             return Ok(Outcome::Closed(Closed::PageGone(process(browser, port))));
         }
         let mut popped = false;
-        for other in open.iter().filter(|t| **t != target) {
+        for other in open
+            .iter()
+            .filter(|t| t.as_str() != target && Some(t.as_str()) != anchor)
+        {
             popped = true;
             let _ = cdp.call("Target.closeTarget", json!({ "targetId": other }), None);
         }
@@ -692,7 +1087,7 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
         let asks: Vec<Ask> = std::mem::take(&mut *haul_core::lock::held(&p.handle.asks));
         for ask in asks {
             let answer = match ask.what {
-                PageAsk::Click(selector) => click(&mut cdp, s, &selector),
+                PageAsk::Click(selector) => click(cdp, s, &selector),
                 PageAsk::Cookies => cdp.call("Network.getCookies", json!({}), s).and_then(|c| {
                     let agent = cdp.call(
                         "Runtime.evaluate",
@@ -703,7 +1098,7 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
                 }),
                 PageAsk::Look => {
                     use base64::Engine as _;
-                    let seen = look(&mut cdp, s);
+                    let seen = look(cdp, s);
                     Ok(json!({
                         "page": serde_json::from_str::<Value>(&seen.page).unwrap_or(Value::String(seen.page)),
                         "screenshot_png_base64": seen.shot.map(|png| base64::engine::general_purpose::STANDARD.encode(png)),
@@ -720,7 +1115,7 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
             let _ = ask.reply.send(answer);
         }
         if p.hand_clearance
-            && let Some(cookies) = clearance(&mut cdp, p.url, s)
+            && let Some(cookies) = clearance(cdp, p.url, s)
         {
             // Cloudflare lets the clearance through only with the user agent
             // it was given to.
@@ -747,7 +1142,7 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
                 .keep
                 .as_ref()
                 .map(|k| k.site.clone().unwrap_or_else(|| hosts::site_of(p.url)))
-            && let Some(href) = at.clone().or_else(|| current_address(&mut cdp, s))
+            && let Some(href) = at.clone().or_else(|| current_address(cdp, s))
             && href.starts_with("http")
             && hosts::site_of(&href) != home
             && !hosts::names_a_file(&href)
@@ -764,7 +1159,7 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
         }
         // A CutCaptcha widget that does not pass by itself is ticked, and
         // its jigsaw solved, here.
-        if let Some(did) = cut.step(&mut cdp, s) {
+        if let Some(did) = cut.step(cdp, s) {
             let mut signal =
                 json!({ "event": "gate", "id": p.item, "url": p.url, "gate": "CutCaptcha" });
             if let (Value::Object(signal), Value::Object(did)) = (&mut signal, did) {
@@ -781,18 +1176,21 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
             p.show_after + cut.takes()
         };
         if start.elapsed() >= limit {
-            return Ok(Outcome::WantsPerson(look(&mut cdp, s)));
+            return Ok(Outcome::WantsPerson(look(cdp, s)));
         }
         // A walk leaves the page alone while its widget is being answered.
         if p.walk
             && !cut.waits()
-            && let Some(over) = walk(&mut cdp, s, p)
+            && let Some(over) = walk(cdp, s, p)
         {
             return Ok(over);
         }
-        if p.press_download
-            && let Some(text) = press_download(&mut cdp, s, &mut presser)
+        if let Some(after) = p.press_download_after
+            && start.elapsed() >= after
+            && !cut.waits()
+            && let Some(text) = press_download(cdp, s, p.url, &mut presser)
         {
+            last_pressed = Some(text.clone());
             haul_core::debug::emit(
                 "pass",
                 json!({ "event": "press", "id": p.item, "url": p.url, "button": text }),
@@ -893,10 +1291,13 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
                     .filter(|n| !n.is_empty())
                     .map(str::to_string),
                 size: f["size"].as_u64(),
-                cookie: cookies_for(&mut cdp, url, s),
+                cookie: cookies_for(cdp, url, s),
             });
         }
         if !files.is_empty() {
+            if let Some(ref button) = last_pressed {
+                remember_winning_button(p.url, button);
+            }
             let agent = sent["agent"].as_str().map(str::to_string);
             let page = sent["page"]
                 .as_str()
@@ -907,16 +1308,44 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
     }
 }
 
-/// Connects to the browser's DevTools at `endpoint`, attaches to its page,
-/// adds the pass's scripts and sends the page to `p.url`: the connection,
-/// the page's target and its session.
-fn set_up(endpoint: &str, p: &Pass<'_>) -> Result<(Cdp, String, String), String> {
+/// Connects to the browser's DevTools at `endpoint`, attaches to a clean page
+/// target (creating a fresh tab when `create_tab` is true so warm browsers
+/// keep their idle `anchor` tab and never accumulate injected scripts), adds
+/// the pass's scripts and sends the page to `p.url`.
+fn set_up(
+    endpoint: &str,
+    p: &Pass<'_>,
+    create_tab: bool,
+    anchor: &mut Option<String>,
+) -> Result<(Cdp, String, String), String> {
     let mut cdp = Cdp::connect(endpoint)?;
-    let targets = cdp.call("Target.getTargets", json!({}), None)?;
-    let target = pages(&targets)
-        .first()
-        .cloned()
-        .ok_or("the browser opened no page")?;
+    let target = if create_tab {
+        let targets = cdp.call("Target.getTargets", json!({}), None)?;
+        let open = pages(&targets);
+        if !anchor.as_ref().is_some_and(|a| open.contains(a)) {
+            *anchor = open.first().cloned();
+        }
+        if anchor.is_some()
+            && let Some(created) = cdp
+                .call("Target.createTarget", json!({ "url": "about:blank" }), None)
+                .ok()
+                .and_then(|v| v["targetId"].as_str().map(str::to_string))
+        {
+            created
+        } else {
+            // Fall back to the initial tab (and disable warm reuse for this run).
+            anchor
+                .take()
+                .or_else(|| open.first().cloned())
+                .ok_or("the browser opened no page")?
+        }
+    } else {
+        let targets = cdp.call("Target.getTargets", json!({}), None)?;
+        pages(&targets)
+            .first()
+            .cloned()
+            .ok_or("the browser opened no page")?
+    };
     let attached = cdp.call(
         "Target.attachToTarget",
         json!({ "targetId": target, "flatten": true }),
@@ -928,6 +1357,7 @@ fn set_up(endpoint: &str, p: &Pass<'_>) -> Result<(Cdp, String, String), String>
         .to_string();
     let s = Some(session.as_str());
     cdp.frame = Some(target.clone());
+    cdp.page_url = p.url.to_string();
     // Scripts for new documents run only with the page domain on (unlike
     // the runtime domain, it tells no automation apart).
     cdp.call("Page.enable", json!({}), s)?;
@@ -935,6 +1365,13 @@ fn set_up(endpoint: &str, p: &Pass<'_>) -> Result<(Cdp, String, String), String>
     // on the visit ([`cut::Heard`]); a browser that will not tell passes
     // its page all the same.
     let _ = cdp.call("Network.enable", json!({}), s);
+    // Drop well-known ad, pop-under, and tracker networks directly inside
+    // Chromium's network stack (zero DevTools round-trips).
+    let _ = cdp.call(
+        "Network.setBlockedURLs",
+        json!({ "urls": haul_core::adblock::BLOCKED_URL_PATTERNS }),
+        s,
+    );
     cdp.call(
         "Page.addScriptToEvaluateOnNewDocument",
         json!({ "source": "window.__haulDevTools = true;" }),
@@ -947,13 +1384,26 @@ fn set_up(endpoint: &str, p: &Pass<'_>) -> Result<(Cdp, String, String), String>
             s,
         )?;
     }
-    // A walk decides where the page may go, which takes its navigations.
-    if p.keep_to_site || p.walk {
+    // A walk decides where the page may go, which takes its navigations;
+    // when the EasyList/EasyPrivacy filter engine is loaded, Fetch also
+    // filters third-party ad/pop-under subresources before they execute.
+    let keep_docs = p.keep_to_site || p.walk;
+    let block_subresources = haul_core::adblock::is_loaded();
+    if keep_docs {
         // A wrapper's or a paste's page belongs to its own site from the
         // start; another page may first move to its real site, which then
         // becomes its home.
         let home = (hosts::wraps(p.url) || hosts::is_paste(p.url)).then(|| hosts::site_of(p.url));
-        cdp.keep_to_site(p.item, &target, home, s)?;
+        cdp.keep = Some(Keep {
+            item: p.item.to_string(),
+            frame: target.clone(),
+            last: home.clone(),
+            owns: home.is_some(),
+            site: home,
+        });
+    }
+    if keep_docs || block_subresources {
+        cdp.enable_fetch(keep_docs, block_subresources, s)?;
     }
     if p.walk {
         cdp.walk = Some(Walker::new(Instant::now()));
@@ -1298,6 +1748,8 @@ struct Cdp {
     /// The page's main frame (its target's id), and Haul's own world in its
     /// document once made ([`Cdp::evaluate_apart`]).
     frame: Option<String>,
+    /// The top-level URL of this pass, for first-party subresource adblock checks.
+    page_url: String,
     world: Option<i64>,
     /// What a CutCaptcha widget's service said of the page's visit.
     heard: cut::Heard,
@@ -1365,6 +1817,7 @@ impl Cdp {
             walk_phase: None,
             led_to: None,
             frame: None,
+            page_url: String::new(),
             world: None,
             heard: cut::Heard::default(),
         })
@@ -1383,37 +1836,30 @@ impl Cdp {
         .map(|_| ())
     }
 
-    /// Keeps page `frame` (of `session`) on the site its first page lands
-    /// on: a page that sends the whole tab to an ad's site (filecrypt.cc
-    /// does, half a second after it shows) is refused that navigation, as
-    /// Haul's own window refuses it. Frames inside the page (a check's) and
-    /// the way to the first page go as they will.
-    fn keep_to_site(
+    /// Enables `Fetch.enable` for top-level document navigation guarding
+    /// (`keep_docs`) and/or third-party ad/pop-under subresource filtering
+    /// (`block_subresources`).
+    fn enable_fetch(
         &mut self,
-        item: &str,
-        frame: &str,
-        home: Option<String>,
+        keep_docs: bool,
+        block_subresources: bool,
         session: Option<&str>,
     ) -> Result<(), String> {
-        // Home is the page's own site from the start: an ad that moves the
-        // page before its first load ends would otherwise become it.
-        self.keep = Some(Keep {
-            item: item.to_string(),
-            frame: frame.to_string(),
-            last: home.clone(),
-            owns: home.is_some(),
-            site: home,
-        });
-        self.call(
-            "Fetch.enable",
-            json!({ "patterns": [{ "resourceType": "Document", "requestStage": "Request" }] }),
-            session,
-        )
-        .map(|_| ())
+        let mut patterns = Vec::new();
+        if keep_docs {
+            patterns.push(json!({ "resourceType": "Document", "requestStage": "Request" }));
+        }
+        if block_subresources {
+            for rtype in ["Script", "Subdocument", "XHR", "Fetch", "Ping"] {
+                patterns.push(json!({ "resourceType": rtype, "requestStage": "Request" }));
+            }
+        }
+        self.call("Fetch.enable", json!({ "patterns": patterns }), session)
+            .map(|_| ())
     }
 
-    /// Answers an event that waits for one: a paused navigation, let go or
-    /// refused ([`Cdp::keep_to_site`]); and notes the first page's load.
+    /// Answers an event that waits for one: a paused navigation or
+    /// subresource request, let go or refused; and notes the first page's load.
     fn on_event(&mut self, event: &Value) {
         if event["method"] == "Page.domContentEventFired" {
             self.document_ready = true;
@@ -1469,6 +1915,51 @@ impl Cdp {
             tracing::info!(url = %download.url, "the page's site answered with a file");
             self.download = Some(download);
             return;
+        }
+        if event["method"].as_str() == Some("Fetch.requestPaused") {
+            let p = &event["params"];
+            let rtype = p["resourceType"].as_str().unwrap_or("Document");
+            if rtype != "Document" {
+                let url = p["request"]["url"].as_str().unwrap_or_default();
+                let req_method = p["request"]["method"].as_str().unwrap_or("GET");
+                let blocked = haul_core::adblock::should_block_subresource(
+                    url,
+                    &self.page_url,
+                    rtype,
+                    req_method,
+                );
+                let (method, params) = if blocked {
+                    (
+                        "Fetch.failRequest",
+                        json!({ "requestId": p["requestId"], "errorReason": "BlockedByClient" }),
+                    )
+                } else {
+                    (
+                        "Fetch.continueRequest",
+                        json!({ "requestId": p["requestId"] }),
+                    )
+                };
+                self.next += 1;
+                let mut message = json!({ "id": self.next, "method": method, "params": params });
+                if let Some(session) = event["sessionId"].as_str() {
+                    message["sessionId"] = json!(session);
+                }
+                let _ = self.ws.send(Message::text(message.to_string()));
+                return;
+            }
+            if self.keep.is_none() {
+                self.next += 1;
+                let mut message = json!({
+                    "id": self.next,
+                    "method": "Fetch.continueRequest",
+                    "params": { "requestId": p["requestId"] },
+                });
+                if let Some(session) = event["sessionId"].as_str() {
+                    message["sessionId"] = json!(session);
+                }
+                let _ = self.ws.send(Message::text(message.to_string()));
+                return;
+            }
         }
         let Some(keep) = self.keep.as_mut() else {
             return;
@@ -1783,86 +2274,193 @@ const LOOK: &str = r#"JSON.stringify({
 })"#;
 
 /// Lists the buttons a person might press to download the file on a host's
-/// page Haul has no recipe for, in the page's order: shown, enabled, saying
-/// "download" (but not a paid tier's, an app's or a countdown's), in the page
-/// itself rather than a layer an ad floats over it, and leading nowhere off
-/// the site (an ad's link does). Each is keyed by its place among the
-/// page's buttons and its words; Rust picks one ([`Presser`]).
+/// page, in the page's order (walking the main document, open Shadow DOMs,
+/// and same-origin iframes): shown, enabled, no captcha waiting, saying
+/// "download" (or an equivalent in other languages, excluding paid tiers,
+/// apps, and countdowns), in the page itself rather than a floating ad layer.
+/// Evaluated in Haul's isolated world so Cloudflare cannot observe the DOM
+/// query; Rust filters off-site `href`s ([`download_href_allowed`]) and picks
+/// one ([`Presser`]).
 const LIST_DOWNLOADS: &str = r#"(() => {
   if (document.readyState === 'loading') return null;
-  const site = (host) => host.split('.').slice(-2).join('.');
-  const here = site(location.hostname);
-  const says = /download/i;
+  const collect = (root, out) => {
+    const sel = 'a, button, input[type=submit], input[type=button], [role=button]';
+    for (const el of root.querySelectorAll(sel)) out.push({ el, root });
+    for (const host of root.querySelectorAll('*')) {
+      if (host.shadowRoot) collect(host.shadowRoot, out);
+      if (host.tagName === 'IFRAME') {
+        try {
+          if (host.contentDocument) collect(host.contentDocument, out);
+        } catch {}
+      }
+    }
+  };
+  for (const field of document.querySelectorAll('[name=cf-turnstile-response], [name=g-recaptcha-response], [name=h-captcha-response], [name=cutcaptcha-response]')) {
+    if (!field.value) return [];
+  }
+  const says = /\b(download|get\s*(the\s*|your\s*)?(link|file)|t[ée]l[ée]charger|herunterladen|descargar|scarica(re)?|baixar)\b|скачать|下载|ダウンロード/i;
   const not = /premium|fast(er)?\s*download|\bvip\b|install|extension|\bapp\b|torrent|manager|browser|register|sign\s*up|log\s*in|creating|generating|please\s+wait|\bwait\b/i;
   const floats = (el) => {
-    for (let e = el; e && e !== document.body; e = e.parentElement) {
+    for (let e = el; e && e.nodeType === 1 && e !== e.ownerDocument.body; e = e.parentElement) {
       if (getComputedStyle(e).position === 'fixed') return true;
     }
     return false;
   };
-  const offSite = (el) => {
+  const visible = (el) => {
+    if (typeof el.checkVisibility === 'function') {
+      if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+    } else if (!el.offsetParent) {
+      return false;
+    }
+    const box = el.getBoundingClientRect();
+    return box.width > 0 && box.height > 0;
+  };
+  const resolveHref = (el) => {
     const href = el.getAttribute('href');
-    if (!href || href.startsWith('#') || href.startsWith('javascript:')) return false;
-    try { return site(new URL(href, location.href).hostname) !== here; } catch { return true; }
+    if (!href || href.startsWith('#') || /^javascript:/i.test(href)) return null;
+    try {
+      const to = new URL(href, el.ownerDocument.location.href);
+      return /^https?:$/.test(to.protocol) ? to.href : 'invalid:';
+    } catch {
+      return 'invalid:';
+    }
   };
   const words = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').trim();
-  const all = [...document.querySelectorAll('a, button, input[type=submit], input[type=button]')];
-  return all.flatMap((el, at) => {
+  const all = [];
+  collect(document, all);
+  return all.flatMap(({ el }, at) => {
     const text = words(el);
     if (!says.test(text) || not.test(text) || text.length > 60) return [];
     if (el.closest('[rel~="sponsored" i]')) return [];
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return [];
-    if (!el.offsetParent || floats(el) || offSite(el)) return [];
-    const box = el.getBoundingClientRect();
-    if (box.width <= 0 || box.height <= 0) return [];
-    return [{ key: `${at} ${text.slice(0, 40)}`, text: text.slice(0, 40) }];
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true' || /\b(disabled|dk-btn-disabled|dk-btn-blocked)\b/i.test(String(el.className || ''))) return [];
+    if (!visible(el) || floats(el)) return [];
+    const href = resolveHref(el);
+    if (href === 'invalid:') return [];
+    return [{ key: `${at} ${text.slice(0, 40)}`, text: text.slice(0, 40), href, download: el.hasAttribute('download') }];
   });
 })()"#;
 
-/// Brings the button keyed `KEY` ([`LIST_DOWNLOADS`]) into view and gives
-/// its middle; `null` when the page changed under it.
+/// Brings the button keyed `KEY` ([`LIST_DOWNLOADS`]) into view (including
+/// inside open Shadow DOM or same-origin iframes), pierces transparent/iframe
+/// ad overlays covering its center via `elementFromPoint`, and returns its
+/// top-level viewport coordinates; `null` when the page changed under it.
 const BUTTON_AT: &str = r#"((key) => {
   const at = parseInt(key, 10);
-  const el = document.querySelectorAll('a, button, input[type=submit], input[type=button]')[at];
+  const all = [];
+  const collect = (root) => {
+    const sel = 'a, button, input[type=submit], input[type=button], [role=button]';
+    for (const el of root.querySelectorAll(sel)) all.push(el);
+    for (const host of root.querySelectorAll('*')) {
+      if (host.shadowRoot) collect(host.shadowRoot);
+      if (host.tagName === 'IFRAME') {
+        try {
+          if (host.contentDocument) collect(host.contentDocument);
+        } catch {}
+      }
+    }
+  };
+  collect(document);
+  const el = all[at];
   const text = el && (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 40);
   if (!el || `${at} ${text}` !== key) return null;
-  el.scrollIntoView({ block: 'center' });
+  const link = el.closest('a[target]');
+  if (link) link.target = '_self';
+  el.scrollIntoView({ block: 'center', behavior: 'instant' });
   const box = el.getBoundingClientRect();
-  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  let x = box.x + box.width / 2;
+  let y = box.y + box.height / 2;
+  // Translate nested same-origin iframe coordinates into top-level viewport coordinates.
+  let win = el.ownerDocument.defaultView;
+  while (win && win !== window && win.frameElement) {
+    const f = win.frameElement;
+    const fr = f.getBoundingClientRect();
+    const cs = win.parent.getComputedStyle(f);
+    x += fr.x + f.clientLeft + (parseFloat(cs.paddingLeft) || 0);
+    y += fr.y + f.clientTop + (parseFloat(cs.paddingTop) || 0);
+    win = win.parent;
+  }
+  // Pierce transparent or iframe clickjacking overlays covering the button.
+  if (el.ownerDocument === document) {
+    for (let k = 0; k < 8; k++) {
+      const over = document.elementFromPoint(x, y);
+      if (!over || over === el || el.contains(over) || over.contains(el)) break;
+      const said = (over.innerText || '').trim();
+      if (said && over.tagName !== 'IFRAME') break;
+      over.style.setProperty('pointer-events', 'none', 'important');
+    }
+  }
+  return { x, y };
 })(KEY)"#;
+
+/// Remembers the normalized label of the last download button that produced a
+/// file per site, so subsequent passes on the same host click the proven
+/// button first instead of probing decoy buttons.
+fn winning_buttons() -> &'static Mutex<HashMap<String, String>> {
+    static MAP: LazyLock<Mutex<HashMap<String, String>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    &MAP
+}
+
+fn remember_winning_button(page_url: &str, text: &str) {
+    let site = hosts::site_of(&hosts::real(page_url));
+    let label = text.trim().to_ascii_lowercase();
+    if !site.is_empty() && !label.is_empty() {
+        haul_core::lock::held(winning_buttons()).insert(site, label);
+    }
+}
+
+fn prioritize_winning_button(page_url: &str, listed: &mut [Candidate]) {
+    let site = hosts::site_of(&hosts::real(page_url));
+    let Some(winner) = haul_core::lock::held(winning_buttons()).get(&site).cloned() else {
+        return;
+    };
+    listed.sort_by_key(|c| usize::from(c.text.trim().to_ascii_lowercase() != winner));
+}
+
+/// Whether a download button's `href` is safe to click from `page_url`:
+/// buttons with no external URL, links on the same site, links on another
+/// domain of the same known host (e.g. `vik1ngf1le.online` -> `vikingfile.com`),
+/// or links explicitly marked `download` pointing at a file name.
+fn download_href_allowed(page_url: &str, href: Option<&str>, has_download_attr: bool) -> bool {
+    let Some(href) = href else {
+        return true;
+    };
+    let real_page = hosts::real(page_url);
+    let real_href = hosts::real(href);
+    hosts::site_of(&real_href) == hosts::site_of(&real_page)
+        || hosts::same_known_host(&real_page, &real_href)
+        || (has_download_attr && hosts::names_a_file(&real_href))
+}
 
 /// Presses the download button [`Presser`] picks among those the page
 /// lists ([`LIST_DOWNLOADS`]), as a person would; the button's words, when
 /// one was pressed.
-fn press_download(cdp: &mut Cdp, s: Option<&str>, presser: &mut Presser) -> Option<String> {
-    let listed = cdp
-        .call(
-            "Runtime.evaluate",
-            json!({ "expression": LIST_DOWNLOADS, "returnByValue": true }),
-            s,
-        )
-        .ok()?["result"]["value"]
-        .clone();
-    let listed: Vec<Candidate> = listed
+fn press_download(
+    cdp: &mut Cdp,
+    s: Option<&str>,
+    page_url: &str,
+    presser: &mut Presser,
+) -> Option<String> {
+    let listed = cdp.evaluate_apart(LIST_DOWNLOADS, s).ok()?;
+    let mut listed: Vec<Candidate> = listed
         .as_array()?
         .iter()
         .filter_map(|c| {
+            let href = c["href"].as_str();
+            let dl = c["download"].as_bool().unwrap_or(false);
+            if !download_href_allowed(page_url, href, dl) {
+                return None;
+            }
             Some(Candidate {
                 key: c["key"].as_str()?.to_string(),
                 text: c["text"].as_str().unwrap_or_default().to_string(),
             })
         })
         .collect();
+    prioritize_winning_button(page_url, &mut listed);
     let next = presser.pick(&listed, Instant::now())?;
     let find = BUTTON_AT.replace("KEY", &serde_json::to_string(&next.key).ok()?);
-    let at = cdp
-        .call(
-            "Runtime.evaluate",
-            json!({ "expression": find, "returnByValue": true }),
-            s,
-        )
-        .ok()?["result"]["value"]
-        .clone();
+    let at = cdp.evaluate_apart(&find, s).ok()?;
     let (Some(x), Some(y)) = (at["x"].as_f64(), at["y"].as_f64()) else {
         return None;
     };
@@ -2293,6 +2891,52 @@ mod download_tests {
         let other = json!({ "method": "Page.loadEventFired", "params": {} });
         assert_eq!(download_in(&other), None);
     }
+
+    #[test]
+    fn download_href_filter_allows_same_site_and_known_host_aliases_only() {
+        assert!(download_href_allowed(
+            "https://site.example/f/abc123",
+            None,
+            false
+        ));
+        assert!(download_href_allowed(
+            "https://site.example/f/abc123",
+            Some("https://cdn.site.example/d/archive.part1.rar"),
+            false
+        ));
+        assert!(download_href_allowed(
+            "https://vik1ngf1le.online/f/abc123",
+            Some("https://vikingfile.com/d/abc123"),
+            false
+        ));
+        assert!(!download_href_allowed(
+            "https://vik1ngf1le.online/f/abc123",
+            Some("https://ads.example/offer"),
+            false
+        ));
+        assert!(download_href_allowed(
+            "https://site.example/f/abc123",
+            Some("https://files.example/archive.part1.rar"),
+            true
+        ));
+    }
+
+    #[test]
+    fn bundled_browser_is_discovered_beside_executable() {
+        let dir = std::env::temp_dir().join(format!("haul-bundled-{}", std::process::id()));
+        let rel = if cfg!(windows) {
+            r"browser\chrome.exe"
+        } else {
+            "browser/chrome"
+        };
+        let exe = dir.join(rel);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"stub").unwrap();
+        let found = bundled_browser_in(&dir).expect("bundled browser found");
+        assert_eq!(found.name, "Bundled");
+        assert_eq!(found.exe, exe);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[path = "cut.rs"]
@@ -2325,26 +2969,43 @@ mod drive_tests {
         GoesAtSetUp,
         /// Its page is closed.
         ClosesPage,
+        /// Supports warm-tab creation with an ad popup alongside the anchor tab.
+        WarmTabWithPopup,
     }
 
     /// A stand-in for a browser's DevTools on a port of its own: `/json/version`
     /// and a WebSocket answering what a pass asks. Its calls are counted.
     fn devtools(acts: Acts) -> (u16, Arc<AtomicUsize>) {
+        let (port, calls, _) = devtools_tracking(acts);
+        (port, calls)
+    }
+
+    fn devtools_tracking(acts: Acts) -> (u16, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
         let born = Instant::now();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let calls = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(Mutex::new(Vec::new()));
         let counted = calls.clone();
+        let tracked = closed.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let calls = counted.clone();
-                std::thread::spawn(move || serve(stream, port, acts, born, &calls));
+                let closed = tracked.clone();
+                std::thread::spawn(move || serve(stream, port, acts, born, &calls, &closed));
             }
         });
-        (port, calls)
+        (port, calls, closed)
     }
 
-    fn serve(mut stream: TcpStream, port: u16, acts: Acts, born: Instant, calls: &AtomicUsize) {
+    fn serve(
+        mut stream: TcpStream,
+        port: u16,
+        acts: Acts,
+        born: Instant,
+        calls: &AtomicUsize,
+        closed: &Mutex<Vec<String>>,
+    ) {
         let mut head = [0u8; 2048];
         let upgrade = loop {
             let Ok(n) = stream.peek(&mut head) else {
@@ -2387,8 +3048,28 @@ mod drive_tests {
                 "Target.getTargets" if acts == Acts::ClosesPage && n >= 12 => {
                     json!({ "targetInfos": [] })
                 }
+                "Target.getTargets" if acts == Acts::WarmTabWithPopup => {
+                    let closed_list = haul_core::lock::held(closed);
+                    let mut infos = vec![json!({ "type": "page", "targetId": "ANCHOR1" })];
+                    if n > 0 && !closed_list.iter().any(|id| id == "TAB2") {
+                        infos.push(json!({ "type": "page", "targetId": "TAB2" }));
+                    }
+                    if n > 0 && !closed_list.iter().any(|id| id == "ADPOPUP") {
+                        infos.push(json!({ "type": "page", "targetId": "ADPOPUP" }));
+                    }
+                    json!({ "targetInfos": infos })
+                }
                 "Target.getTargets" => {
                     json!({ "targetInfos": [{ "type": "page", "targetId": "PAGE1" }] })
+                }
+                "Target.createTarget" if acts == Acts::WarmTabWithPopup => {
+                    json!({ "targetId": "TAB2" })
+                }
+                "Target.closeTarget" => {
+                    if let Some(id) = call["params"]["targetId"].as_str() {
+                        haul_core::lock::held(closed).push(id.to_string());
+                    }
+                    json!({ "success": true })
                 }
                 "Target.attachToTarget" => json!({ "sessionId": "SESSION1" }),
                 "Network.getCookies" => json!({ "cookies": [] }),
@@ -2397,6 +3078,7 @@ mod drive_tests {
                 }
                 "Runtime.evaluate"
                     if (acts == Acts::HandsFile
+                        || acts == Acts::WarmTabWithPopup
                         || acts == Acts::HandsFileLate
                             && born.elapsed() > Duration::from_secs(2))
                         && call["params"]["expression"]
@@ -2503,7 +3185,7 @@ mod drive_tests {
             handle,
             take_links: None,
             ends_settled: false,
-            press_download: false,
+            press_download_after: None,
             keep_to_site: false,
             hand_clearance: false,
             walk: false,
@@ -2632,5 +3314,45 @@ mod drive_tests {
             panic!("expected a close while setting up, got {outcome:?}");
         };
         assert!(process.exited.is_some(), "{process:?}");
+    }
+
+    #[test]
+    fn warm_tab_pass_closes_popups_and_its_own_tab_while_keeping_anchor() {
+        let (port, _, closed) = devtools_tracking(Acts::WarmTabWithPopup);
+        let exe = std::env::current_exe().unwrap();
+        let mut b = browser(exits_at_once());
+        let mut anchor = None;
+        let (outcome, target, cdp) = drive_tab(
+            &mut b,
+            port,
+            &pass_of(&exe, Handle::default()),
+            true,
+            &mut anchor,
+            false,
+        );
+        let Ok(Outcome::Files { files, .. }) = outcome else {
+            panic!("expected file from warm tab, got {outcome:?}");
+        };
+        assert_eq!(
+            files[0].url,
+            "https://files.example/abc123/archive.part1.rar"
+        );
+        assert_eq!(anchor.as_deref(), Some("ANCHOR1"));
+        assert_eq!(target.as_deref(), Some("TAB2"));
+        assert!(finish_warm_tab(cdp, port, target.as_deref(), &mut anchor));
+        assert_eq!(anchor.as_deref(), Some("ANCHOR1"));
+        let closed = haul_core::lock::held(&closed);
+        assert!(
+            closed.iter().any(|id| id == "ADPOPUP"),
+            "ad popup should be closed: {closed:?}"
+        );
+        assert!(
+            closed.iter().any(|id| id == "TAB2"),
+            "pass tab should be closed: {closed:?}"
+        );
+        assert!(
+            !closed.iter().any(|id| id == "ANCHOR1"),
+            "anchor tab must stay open: {closed:?}"
+        );
     }
 }
