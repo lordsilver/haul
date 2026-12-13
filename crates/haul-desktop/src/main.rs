@@ -83,10 +83,11 @@ fn main() {
         .build(context)
         .expect("building the app");
     app.run(|app, event| {
-        if let RunEvent::Exit = event
-            && let Some(engine) = app.try_state::<Engine>()
-        {
-            tauri::async_runtime::block_on(engine.shutdown());
+        if let RunEvent::Exit = event {
+            chromium::shutdown_pool();
+            if let Some(engine) = app.try_state::<Engine>() {
+                tauri::async_runtime::block_on(engine.shutdown());
+            }
         }
     });
 }
@@ -102,6 +103,7 @@ async fn start(app: &AppHandle, data_dir: PathBuf) -> Result<(), String> {
     .map_err(|e| e.to_string())?;
     // This app passes hosts' pages out of sight (see passing.rs).
     engine.set_pages_pass(true);
+    haul_core::adblock::spawn_init(engine.data_dir().to_path_buf());
     let port = std::env::var("HAUL_PORT")
         .ok()
         .and_then(|p| p.parse().ok())

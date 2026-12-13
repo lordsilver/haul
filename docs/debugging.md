@@ -8,7 +8,7 @@ It is off unless asked for, because it shows page contents and links and can run
 
 Background Edge and Chrome passes start headless by default. The `pass` start event includes `headless`. A quiet fallback WebView starts hidden too. Use **Open here** to interact with a page that needs a person.
 
-If a site behaves differently in headless mode, launch Haul with `HAUL_BROWSER_MODE=offscreen` for the older browser mode. That mode can briefly show taskbar icons. Set `HAUL_START_IN_TRAY=1` to start Haul itself in the tray during a desktop test. Both options apply to the new process. Quit an existing copy first.
+On Windows, Haul ships a pinned `ungoogled-chromium` build beside `Haul.exe` (`browser/chrome.exe`, falling back to Edge or Chrome if needed), runs background browser passes in off-screen mode with a persistent warm browser pool per site (one hidden window per site reused across passes via fresh tabs), and blocks third-party ad/pop-under/tracker networks using `Network.setBlockedURLs` plus a cached EasyList/EasyPrivacy filter engine (`adblock/engine.dat`). Launch Haul with `HAUL_BROWSER_MODE=headless` to opt into Chromium's windowless mode instead (if Turnstile stalls headless, Haul automatically retries off-screen), or set `HAUL_CHROMIUM` to point at any Chromium binary. Set `HAUL_START_IN_TRAY=1` to start Haul itself in the tray during a desktop test. These options apply to the new process; quit an existing copy first.
 
 ## Turning it on
 
