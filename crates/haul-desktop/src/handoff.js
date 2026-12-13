@@ -108,14 +108,27 @@
       // answer is read as it arrives. Subfolders are left to their own links.
       site: /(^|\.)gofile\.io$/,
       watch() {
-        // The site can rate-limit the page itself, before any API call.
-        // Its plain error document has no folder script to wait for.
+        // The site can rate-limit or serve an empty document before any API
+        // call. Its plain error or empty document has no folder script to wait for.
+        let emptySince = 0;
         const checkPage = () => {
           if (handed || document.readyState === "loading") return;
           const http = performance.getEntriesByType("navigation")[0]?.responseStatus;
           const text = document.body?.innerText.trim() ?? "";
           if (http === 429 || /^too many requests\.?$/i.test(text)) return answered(429, "");
           if (/^Gofile servers are temporarily unreachable$/im.test(text)) return later("gofile: servers temporarily unreachable");
+          const empty =
+            document.readyState === "complete" &&
+            !text &&
+            document.scripts.length === 0 &&
+            document.links.length === 0 &&
+            document.querySelectorAll("iframe").length === 0;
+          if (empty) {
+            if (!emptySince) emptySince = Date.now();
+            if (Date.now() - emptySince > 6000) return later("gofile: empty page");
+          } else {
+            emptySince = 0;
+          }
         };
         document.addEventListener("DOMContentLoaded", checkPage);
         setInterval(checkPage, 1000);

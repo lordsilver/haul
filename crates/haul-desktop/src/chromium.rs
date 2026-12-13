@@ -1596,7 +1596,12 @@ impl Cdp {
         self.ws
             .send(Message::text(message.to_string()))
             .map_err(|e| format!("DevTools: {e}"))?;
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let timeout = if method == "Page.navigate" {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(15)
+        };
+        let deadline = Instant::now() + timeout;
         loop {
             if Instant::now() > deadline {
                 return Err(format!("DevTools: no answer to {method}"));

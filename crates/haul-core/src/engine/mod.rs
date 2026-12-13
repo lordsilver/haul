@@ -2176,33 +2176,48 @@ impl Engine {
             }
             return;
         }
-        let (batch, others): (Vec<_>, Vec<_>) = {
+        let (onefichier, vikingfile, others) = {
             let st = self.lock();
-            ids.into_iter().partition(|id| {
-                st.items
-                    .get(id)
-                    .filter(|it| {
-                        !it.wrapper && it.mirrors.iter().any(|m| m.host.as_ref() == "1fichier.com")
-                    })
-                    .and_then(|it| self.probe_url(it))
-                    .is_some_and(|m| m.host.as_ref() == "1fichier.com")
-            })
+            let mut onefichier = Vec::new();
+            let mut vikingfile = Vec::new();
+            let mut others = Vec::new();
+            for id in ids {
+                let host = st
+                    .items
+                    .get(&id)
+                    .filter(|it| !it.wrapper)
+                    .and_then(|it| self.probe_url(it));
+                match host.as_ref().map(|m| m.host.as_ref()) {
+                    Some("1fichier.com") => onefichier.push(id),
+                    Some("vikingfile.com") => vikingfile.push(id),
+                    _ => others.push(id),
+                }
+            }
+            (onefichier, vikingfile, others)
         };
         for id in others {
             self.spawn_probe(id);
         }
-        for group in batch.chunks(budget::start("1fichier.com").burst as usize) {
-            if group.len() == 1 {
-                self.spawn_probe(group[0].clone());
-            } else {
-                tokio::spawn(self.clone().probe_group(group.to_vec()));
+        for (host, batch, chunk) in [
+            (
+                "1fichier.com",
+                onefichier,
+                budget::start("1fichier.com").burst as usize,
+            ),
+            ("vikingfile.com", vikingfile, hosts::VIKINGFILE_BATCH_LIMIT),
+        ] {
+            for group in batch.chunks(chunk) {
+                if group.len() == 1 {
+                    self.spawn_probe(group[0].clone());
+                } else {
+                    tokio::spawn(self.clone().probe_group(host, group.to_vec()));
+                }
             }
         }
     }
 
-    async fn probe_group(self, ids: Vec<String>) {
+    async fn probe_group(self, host: &'static str, ids: Vec<String>) {
         let started = Instant::now();
-        let host = "1fichier.com";
         let wait = self.lock().budgets.of(host, started).take(started);
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
@@ -2232,10 +2247,18 @@ impl Engine {
         let cfg = self.cfg();
         let cx = self.cx(&http, &cfg, &keys);
         let requested = Instant::now();
-        let answers =
-            tokio::time::timeout(Duration::from_secs(25), hosts::check_onefichier(&cx, &urls))
-                .await
-                .unwrap_or_else(|_| vec![Some(hosts::Look::Unknown); urls.len()]);
+        let answers = match host {
+            "1fichier.com" => {
+                tokio::time::timeout(Duration::from_secs(25), hosts::check_onefichier(&cx, &urls))
+                    .await
+            }
+            "vikingfile.com" => {
+                tokio::time::timeout(Duration::from_secs(25), hosts::check_vikingfile(&cx, &urls))
+                    .await
+            }
+            _ => Ok(vec![None; urls.len()]),
+        }
+        .unwrap_or_else(|_| vec![Some(hosts::Look::Unknown); urls.len()]);
         drop(permit);
         tracing::debug!(
             host,

@@ -1421,6 +1421,53 @@ async fn vikingfile_checks_the_file_then_wants_a_person() {
 }
 
 #[tokio::test]
+async fn vikingfile_batches_lookups_by_hash() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let app = Router::new().route(
+        "/api/check-file",
+        post(move |body: String| {
+            c.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert!(body.contains("hash%5B%5D=HashOne111"), "{body}");
+                assert!(body.contains("hash%5B%5D=HashTwo222"), "{body}");
+                assert!(body.contains("hash%5B%5D=HashMiss33"), "{body}");
+                // Returned out of order with HashMiss33 omitted.
+                Json(json!([
+                    { "hash": "HashTwo222", "exist": false },
+                    { "hash": "HashOne111", "exist": true, "name": "Example.part1.rar", "size": 5000 }
+                ]))
+            }
+        }),
+    );
+    let base = serve(app).await;
+    let cfg = config(&base);
+    let (http, tokens) = (http(), Tokens::default());
+    let cx = context(&http, &cfg, &tokens);
+
+    let got = vikingfile::look_batch(
+        &cx,
+        &[
+            "https://vikingfile.com/f/HashOne111",
+            "https://vik1ngf1le.online/f/HashTwo222",
+            "https://vikingfile.com/f/HashMiss33",
+        ],
+    )
+    .await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        got[0],
+        Some(Look::Found(Probed {
+            name: "Example.part1.rar".into(),
+            size: Some(5000),
+            checksum: None,
+        }))
+    );
+    assert!(matches!(got[1], Some(Look::Gone(_))));
+    assert_eq!(got[2], None);
+}
+
+#[tokio::test]
 async fn mirrored_lists_one_file_on_every_host_that_took_it() {
     let app = Router::new()
         .route(
