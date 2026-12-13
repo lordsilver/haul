@@ -1067,6 +1067,7 @@ fn drive_tab(
             "event": "ready", "id": p.item, "url": p.url, "warm": warm_hit,
             "launch_ms": connected.duration_since(opening).as_millis(),
             "setup_ms": start.duration_since(connected).as_millis(),
+            "slow_calls": std::mem::take(&mut cdp.slow),
         }),
     );
     let outcome = drive_loop(
@@ -1516,6 +1517,10 @@ fn set_up(
     Ok((cdp, target, session))
 }
 
+/// A DevTools call this long (ms) or longer is told in the pass's `ready`
+/// signal.
+const SLOW_CALL_MS: u128 = 250;
+
 /// The kinds of requests ad blocking pauses besides pages, in DevTools'
 /// names (`Network.ResourceType`).
 const BLOCKED_TYPES: [&str; 4] = ["Script", "XHR", "Fetch", "Ping"];
@@ -1861,6 +1866,9 @@ struct Cdp {
     frame: Option<String>,
     /// The top-level URL of this pass, for first-party subresource adblock checks.
     page_url: String,
+    /// DevTools calls that took a while, and how long (ms), for the pass's
+    /// `ready` signal: what a slow setup waited on.
+    slow: Vec<(String, u128)>,
     world: Option<i64>,
     /// What a CutCaptcha widget's service said of the page's visit.
     heard: cut::Heard,
@@ -1946,6 +1954,7 @@ impl Cdp {
             led_to: None,
             frame: None,
             page_url: String::new(),
+            slow: Vec::new(),
             world: None,
             heard: cut::Heard::default(),
         })
@@ -2222,6 +2231,21 @@ impl Cdp {
     /// Calls `method` (on the page when `session` names it) and waits for
     /// its answer, passing over the events that come meanwhile.
     fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<Value, String> {
+        let began = Instant::now();
+        let answer = self.call_timed(method, params, session);
+        let took = began.elapsed().as_millis();
+        if took >= SLOW_CALL_MS && self.slow.len() < 32 {
+            self.slow.push((method.to_string(), took));
+        }
+        answer
+    }
+
+    fn call_timed(
         &mut self,
         method: &str,
         params: Value,
