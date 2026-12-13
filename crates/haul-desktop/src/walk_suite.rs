@@ -1039,6 +1039,10 @@ fn every_scenario_is_walked_to_where_it_leads() {
     let only = std::env::var("HAUL_WALK_ONLY").ok();
     // The passes' signals are kept, to tell what a failed scenario did.
     haul_core::debug::enable(&profiles);
+    // Passes run with ad blocking on, as the app's do once its lists are
+    // in: every request a page makes is then paused and let go or refused
+    // (a filter DevTools refused once failed every pass, 0.12.12's tag).
+    haul_core::adblock::load_rules("||ads.example^$third-party\n");
     // What this machine's browser takes to start, show a page and close:
     // the scenario with nothing to walk, alone. A walk's own time is told
     // without it, so the scorecard compares across machines.

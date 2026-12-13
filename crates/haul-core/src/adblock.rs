@@ -191,6 +191,12 @@ async fn refresh_lists(cache: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Puts an engine made of `rules` (filter list lines) in effect, as a test
+/// does to pass pages with blocking on.
+pub fn load_rules(rules: &str) {
+    *crate::lock::write(&ENGINE) = Some(Arc::new(AdblockEngine::new_with_list_text(rules)));
+}
+
 /// Whether the EasyList + EasyPrivacy engine is loaded and ready for
 /// subresource filtering.
 pub fn is_loaded() -> bool {
@@ -198,7 +204,8 @@ pub fn is_loaded() -> bool {
 }
 
 /// Maps a CDP `Network.ResourceType` string to the type name `adblock-rust`
-/// expects.
+/// expects. DevTools calls a frame's page a `Document` like the main one:
+/// the caller names a frame's `Subdocument`.
 fn cdp_resource_type(cdp_type: &str) -> &'static str {
     match cdp_type {
         "Script" => "script",

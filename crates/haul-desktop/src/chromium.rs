@@ -1516,6 +1516,10 @@ fn set_up(
     Ok((cdp, target, session))
 }
 
+/// The kinds of requests ad blocking pauses besides pages, in DevTools'
+/// names (`Network.ResourceType`).
+const BLOCKED_TYPES: [&str; 4] = ["Script", "XHR", "Fetch", "Ping"];
+
 /// How long DevTools' port is still watched after the process Haul started
 /// exited before it opened: a starter, or a browser handing over to another,
 /// exits while the browser it started opens DevTools (Edge takes about half
@@ -1974,7 +1978,13 @@ impl Cdp {
             patterns.push(json!({ "resourceType": "Document", "requestStage": "Request" }));
         }
         if block_subresources {
-            for rtype in ["Script", "Subdocument", "XHR", "Fetch", "Ping"] {
+            // DevTools' own type names (`Network.ResourceType`): it refuses
+            // the whole list for one it does not know. A frame's page is a
+            // `Document`, told apart from the main one by its frame.
+            if !keep_docs {
+                patterns.push(json!({ "resourceType": "Document", "requestStage": "Request" }));
+            }
+            for rtype in BLOCKED_TYPES {
                 patterns.push(json!({ "resourceType": rtype, "requestStage": "Request" }));
             }
         }
@@ -2042,7 +2052,15 @@ impl Cdp {
         }
         if event["method"].as_str() == Some("Fetch.requestPaused") {
             let p = &event["params"];
-            let rtype = p["resourceType"].as_str().unwrap_or("Document");
+            let mut rtype = p["resourceType"].as_str().unwrap_or("Document");
+            if rtype == "Document"
+                && haul_core::adblock::is_loaded()
+                && p["frameId"]
+                    .as_str()
+                    .is_some_and(|f| Some(f) != self.frame.as_deref())
+            {
+                rtype = "Subdocument";
+            }
             if rtype != "Document" {
                 let url = p["request"]["url"].as_str().unwrap_or_default();
                 let req_method = p["request"]["method"].as_str().unwrap_or("GET");
