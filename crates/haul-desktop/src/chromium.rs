@@ -1469,11 +1469,13 @@ fn set_up(
     let _ = cdp.call("Network.enable", json!({}), s);
     // Drop well-known ad, pop-under, and tracker networks directly inside
     // Chromium's network stack (zero DevTools round-trips).
-    let _ = cdp.call(
-        "Network.setBlockedURLs",
-        json!({ "urls": haul_core::adblock::BLOCKED_URL_PATTERNS }),
-        s,
-    );
+    if haul_core::adblock::enabled() {
+        let _ = cdp.call(
+            "Network.setBlockedURLs",
+            json!({ "urls": haul_core::adblock::BLOCKED_URL_PATTERNS }),
+            s,
+        );
+    }
     cdp.call(
         "Page.addScriptToEvaluateOnNewDocument",
         json!({ "source": "window.__haulDevTools = true;" }),

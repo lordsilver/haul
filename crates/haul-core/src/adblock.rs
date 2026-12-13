@@ -94,6 +94,10 @@ fn cache_path(data_dir: &Path) -> PathBuf {
 /// or older than [`REFRESH_AFTER`], refreshes EasyList + EasyPrivacy in the
 /// background without blocking startup.
 pub fn spawn_init(data_dir: PathBuf) {
+    if !enabled() {
+        tracing::info!("ad blocking is off (HAUL_ADBLOCK=off)");
+        return;
+    }
     let path = cache_path(&data_dir);
     tokio::spawn(async move {
         let load_path = path.clone();
@@ -189,6 +193,12 @@ async fn refresh_lists(cache: &Path) -> Result<(), String> {
         "updated adblock filter engine cache"
     );
     Ok(())
+}
+
+/// Whether passes block ads at all: `HAUL_ADBLOCK=off` turns it off, to
+/// tell what blocking does to a site.
+pub fn enabled() -> bool {
+    std::env::var("HAUL_ADBLOCK").as_deref() != Ok("off")
 }
 
 /// Puts an engine made of `rules` (filter list lines) in effect, as a test
