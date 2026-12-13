@@ -1,0 +1,204 @@
+diff --git a/crates/haul-desktop/src/chromium.rs b/crates/haul-desktop/src/chromium.rs
+index fdab47a..b5fcef5 100644
+--- a/crates/haul-desktop/src/chromium.rs
++++ b/crates/haul-desktop/src/chromium.rs
+@@ -299,4 +299,16 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
+     }
+     args.push("about:blank".into());
++    #[cfg(test)]
++    if p.exe.ends_with("obscura.exe") {
++        assert!(p.url.starts_with("http://127.0.0.1:") || p.url.starts_with("http://localhost:"));
++        args = vec![
++            "serve".into(),
++            "--host".into(),
++            "127.0.0.1".into(),
++            "--port".into(),
++            port.to_string(),
++            "--allow-private-network".into(),
++        ];
++    }
+     let mut command = Command::new(p.exe);
+     #[cfg(windows)]
+@@ -346,5 +358,7 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
+     // Closed as a person closes it, so the profile is left as closed
+     // cleanly; killed only if that does not end it.
+-    close_gently(&mut browser, port);
++    if !cfg!(test) || !p.exe.ends_with("obscura.exe") {
++        close_gently(&mut browser, port);
++    }
+     hiding.store(false, Ordering::Relaxed);
+     // The process Haul started exited during the pass: the browser that
+@@ -617,4 +631,8 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
+     let mut exited = false;
+     loop {
++        if cfg!(test) && p.exe.ends_with("obscura.exe") && start.elapsed() > Duration::from_secs(16)
++        {
++            return Err("trial budget".into());
++        }
+         if p.handle.stop.load(Ordering::Relaxed) {
+             return Ok(Outcome::Closed(Closed::Stopped));
+@@ -911,8 +929,15 @@ fn set_up(endpoint: &str, p: &Pass<'_>) -> Result<(Cdp, String, String), String>
+     let mut cdp = Cdp::connect(endpoint)?;
+     let targets = cdp.call("Target.getTargets", json!({}), None)?;
+-    let target = pages(&targets)
+-        .first()
+-        .cloned()
+-        .ok_or("the browser opened no page")?;
++    let target = if cfg!(test) && p.exe.ends_with("obscura.exe") {
++        cdp.call("Target.createTarget", json!({"url":"about:blank"}), None)?["targetId"]
++            .as_str()
++            .ok_or("target missing")?
++            .to_owned()
++    } else {
++        pages(&targets)
++            .first()
++            .cloned()
++            .ok_or("the browser opened no page")?
++    };
+     let attached = cdp.call(
+         "Target.attachToTarget",
+@@ -1413,4 +1438,24 @@ impl Cdp {
+     /// refused ([`Cdp::keep_to_site`]); and notes the first page's load.
+     fn on_event(&mut self, event: &Value) {
++        let p = &event["params"];
++        if cfg!(test)
++            && std::env::var_os("HAUL_TRIAL_OBS").is_some()
++            && event["method"] == "Network.responseReceived"
++            && p["type"] == "Document"
++            && p["frameId"].as_str() == self.frame.as_deref()
++            && p["response"]["status"] == 200
++            && p["response"]["mimeType"] == "application/octet-stream"
++            && p["response"]["headers"]["content-disposition"]
++                .as_str()
++                .is_some_and(|s| s.starts_with("attachment;"))
++            && let Some(url) = p["response"]["url"].as_str()
++            && hosts::names_a_file(url)
++        {
++            self.download = Some(Download {
++                url: url.to_owned(),
++                name: hosts::guess_name(url),
++            });
++            return;
++        }
+         if event["method"] == "Page.domContentEventFired" {
+             self.document_ready = true;
+@@ -1517,22 +1562,28 @@ impl Cdp {
+                     });
+                 }
+-                let (method, params) = if refuse {
+-                    self.refused += 1;
+-                    haul_core::debug::emit(
+-                        "pass",
+-                        json!({ "event": "refused", "id": keep.item, "url": url }),
+-                    );
+-                    (
+-                        // A navigation answered with no content goes nowhere:
+-                        // the page stays (failing it shows an error page).
+-                        "Fetch.fulfillRequest",
+-                        json!({ "requestId": p["requestId"], "responseCode": 204 }),
+-                    )
+-                } else {
+-                    (
+-                        "Fetch.continueRequest",
+-                        json!({ "requestId": p["requestId"] }),
+-                    )
+-                };
++                let (method, params) =
++                    if refuse && cfg!(test) && std::env::var_os("HAUL_TRIAL_OBS").is_some() {
++                        (
++                            "Fetch.failRequest",
++                            json!({"requestId":p["requestId"],"errorReason":"Aborted"}),
++                        )
++                    } else if refuse {
++                        self.refused += 1;
++                        haul_core::debug::emit(
++                            "pass",
++                            json!({ "event": "refused", "id": keep.item, "url": url }),
++                        );
++                        (
++                            // A navigation answered with no content goes nowhere:
++                            // the page stays (failing it shows an error page).
++                            "Fetch.fulfillRequest",
++                            json!({ "requestId": p["requestId"], "responseCode": 204 }),
++                        )
++                    } else {
++                        (
++                            "Fetch.continueRequest",
++                            json!({ "requestId": p["requestId"] }),
++                        )
++                    };
+                 self.next += 1;
+                 let mut message = json!({ "id": self.next, "method": method, "params": params });
+diff --git a/crates/haul-desktop/src/walk_suite.rs b/crates/haul-desktop/src/walk_suite.rs
+index ba150bb..c9e3e63 100644
+--- a/crates/haul-desktop/src/walk_suite.rs
++++ b/crates/haul-desktop/src/walk_suite.rs
+@@ -874,8 +874,28 @@ fn answer(
+         0
+     };
++    if site == "127.0.0.1" {
++        site = match path {
++            "/batches" | "/late-section" | "/stale" => "index.localhost",
++            "/f/abc123" => "files.localhost",
++            "/premium" | "/pop" | "/under" => "ads.localhost",
++            "/consent" => "articles.localhost",
++            _ => "short.localhost",
++        }
++        .into();
++    }
++    if site == "localhost" {
++        site = if path.starts_with("/get/") {
++            "cdn.localhost"
++        } else {
++            "articles.localhost"
++        }
++        .into();
++    }
+     let mut response = page(&site, &method, path, &String::from_utf8_lossy(&body), visit);
+     let port = port.to_string();
+     for (_, value) in &mut response.headers {
+-        *value = value.replace("{P}", &port);
++        *value = value
++            .replace("{P}", &port)
++            .replace("articles.localhost:", "localhost:");
+     }
+     if response
+@@ -886,4 +906,8 @@ fn answer(
+         response.body = String::from_utf8_lossy(&response.body)
+             .replace("{P}", &port)
++            .replace("articles.localhost:", "localhost:")
++            .replace("cdn.localhost:", "localhost:")
++            .replace("ads.localhost:", "127.0.0.1:")
++            .replace("short.localhost:", "127.0.0.1:")
+             .into_bytes();
+     }
+@@ -921,4 +945,9 @@ fn walk_one(
+         scenario.start.replacen('/', &format!(":{port}/"), 1)
+     );
++    let url = url
++        .replace("short.localhost:", "127.0.0.1:")
++        .replace("index.localhost:", "127.0.0.1:")
++        .replace("files.localhost:", "127.0.0.1:")
++        .replace("articles.localhost:", "127.0.0.1:");
+     let taken: Mutex<Vec<String>> = Mutex::default();
+     // As the engine takes a page's links: those on sites Haul knows.
+@@ -1061,4 +1090,19 @@ fn every_scenario_is_walked_to_where_it_leads() {
+                         return;
+                     };
++                    if !matches!(
++                        scenario.start.split_once('/').unwrap().1,
++                        "anchor"
++                            | "icon"
++                            | "icon-popup"
++                            | "late-section"
++                            | "stale"
++                            | "batches"
++                            | "plain"
++                            | "adlayer"
++                            | "consent"
++                            | "f/abc123"
++                    ) {
++                        continue;
++                    }
+                     if only.as_ref().is_some_and(|o| !scenario.name.contains(o)) {
+                         continue;

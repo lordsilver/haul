@@ -1862,9 +1862,7 @@ impl Engine {
             }
             self.touch(&mut st);
         }
-        for id in probe {
-            self.spawn_probe(id);
-        }
+        self.spawn_probes(probe);
         self.0.wake.notify_one();
         added
     }
@@ -1894,6 +1892,7 @@ impl Engine {
     /// Learns the name and size up front, so the same file on several hosts
     /// is merged before anything downloads.
     async fn probe(self, id: String) {
+        let started = Instant::now();
         if self.lock().items.get(&id).is_some_and(|it| it.wrapper) {
             return self.unwrap_now(id).await;
         }
@@ -1936,12 +1935,103 @@ impl Engine {
         };
         let cfg = self.cfg();
         let cx = self.cx(&http, &cfg, &key_service);
-        let looked = match &url {
-            Some(url) => tokio::time::timeout(Duration::from_secs(25), hosts::look(&cx, url))
-                .await
-                .unwrap_or(hosts::Look::Unknown),
-            None => hosts::Look::Unknown,
+        let requested = Instant::now();
+        let (mut looked, prepared) = match &url {
+            Some(url) => {
+                tokio::time::timeout(Duration::from_secs(25), hosts::look_for_start(&cx, url))
+                    .await
+                    .unwrap_or((hosts::Look::Unknown, None))
+            }
+            None => (hosts::Look::Unknown, None),
         };
+        drop(permit);
+        // A live browser can finish an explicitly incomplete listing.
+        // Leave the static result intact for the server and paused rows.
+        if self.pages_pass()
+            && let hosts::Look::Page {
+                loading: true,
+                password: None,
+                gate: None | Some(hosts::gates::PageGate::Unconfirmed),
+                ..
+            } = &looked
+            && url
+                .as_deref()
+                .is_some_and(|page| self.page_lists(&id, page))
+            && self
+                .lock()
+                .items
+                .get(&id)
+                .is_some_and(|it| !it.unstarted && !it.tentative)
+        {
+            tracing::debug!(item = %id, "download section still loading");
+            looked = hosts::Look::Loading;
+        }
+        // Keep the scheduler's normal turn, route and pause semantics.
+        // On the direct route the same page needn't be fetched twice more
+        // just to confirm the check its initial lookup has already seen.
+        if !http.via_proxy
+            && let Some(m) = &url
+        {
+            let gate = match &looked {
+                hosts::Look::Loading => Some(ResolveError::NeedsUser(
+                    Need::Page,
+                    "The download section is still loading".into(),
+                )),
+                hosts::Look::Guarded(reason) => {
+                    Some(ResolveError::NeedsUser(Need::Check, reason.clone()))
+                }
+                hosts::Look::Page {
+                    links,
+                    gate: Some(gate),
+                    ..
+                } if links.is_empty() => Some(hosts::gated_page(m, Some(*gate))),
+                _ => None,
+            };
+            if let Some(result) = prepared.or_else(|| gate.map(Err))
+                && let Some(it) = self.lock().items.get_mut(&id)
+                && !it.unstarted
+                && !it.tentative
+                && it.mirrors.len() == 1
+            {
+                it.recent_resolution = Some((Instant::now(), m.url.clone(), Box::new(result)));
+            }
+        }
+        self.finish_probe(id, url, looked, started, requested).await;
+    }
+
+    async fn finish_probe(
+        &self,
+        id: String,
+        url: Option<Mirror>,
+        looked: hosts::Look,
+        started: Instant,
+        requested: Instant,
+    ) {
+        tracing::debug!(item = %id, host = url.as_ref().map(|m| m.host.as_ref()),
+            queued_ms = requested.duration_since(started).as_millis() as u64,
+            elapsed_ms = requested.elapsed().as_millis() as u64,
+            result = match &looked {
+                hosts::Look::Found(_) => "file",
+                hosts::Look::Page { .. } => "page",
+                hosts::Look::Gone(_) => "gone",
+                hosts::Look::Guarded(_) => "guarded",
+                hosts::Look::Loading => "loading",
+                hosts::Look::Unknown => "unknown",
+            }, "lookup finished");
+        if let (hosts::Look::Found(info), Some(url)) = (&looked, &url) {
+            let conflict = self
+                .lock()
+                .items
+                .get(&id)
+                .filter(|it| it.named)
+                .and_then(|it| it.part_conflict(&info.name));
+            if let Some(reason) = conflict {
+                tracing::warn!(item = %id, "{reason}");
+                self.fail_unstarted(&id, url, reason, false);
+                self.0.wake.notify_one();
+                return;
+            }
+        }
         if let Some(url) = &url
             && matches!(looked, hosts::Look::Found(_) | hosts::Look::Gone(_))
         {
@@ -1952,7 +2042,6 @@ impl Engine {
         // next of its links is looked up in turn, so a file gone everywhere
         // is found so before anyone starts it.
         if let (hosts::Look::Gone(message), Some(url)) = (&looked, &url) {
-            drop(permit);
             let next = self.fail_looked_up(&id, url, message.clone());
             if next {
                 self.spawn_probe(id);
@@ -1972,12 +2061,9 @@ impl Engine {
                 password,
                 ..
             } if !links.is_empty() => (None, Some((title, links, password)), false),
-            hosts::Look::Guarded => (None, None, self.pages_pass()),
+            hosts::Look::Guarded(_) | hosts::Look::Loading => (None, None, self.pages_pass()),
             looked => (looked.found(), None, false),
         };
-        // The slot is for asking hosts; comparing with a file on disk waits
-        // for its own turn below, so other links keep being looked up.
-        drop(permit);
         // A page that lists links is a wrapper of them: its links join the
         // queue under it, not started, as a wrapper's files do.
         if let (Some((title, links, password)), Some(url)) = (listed, &url) {
@@ -2081,6 +2167,98 @@ impl Engine {
         self.0.wake.notify_one();
     }
 
+    /// One paste or listing can contain a whole set of 1fichier parts.
+    /// Batch within that listing, without holding other hosts for a timer.
+    fn spawn_probes(&self, ids: Vec<String>) {
+        if ids.len() < 2 || hosts::generic_only() {
+            for id in ids {
+                self.spawn_probe(id);
+            }
+            return;
+        }
+        let (batch, others): (Vec<_>, Vec<_>) = {
+            let st = self.lock();
+            ids.into_iter().partition(|id| {
+                st.items
+                    .get(id)
+                    .filter(|it| {
+                        !it.wrapper && it.mirrors.iter().any(|m| m.host.as_ref() == "1fichier.com")
+                    })
+                    .and_then(|it| self.probe_url(it))
+                    .is_some_and(|m| m.host.as_ref() == "1fichier.com")
+            })
+        };
+        for id in others {
+            self.spawn_probe(id);
+        }
+        for group in batch.chunks(budget::start("1fichier.com").burst as usize) {
+            if group.len() == 1 {
+                self.spawn_probe(group[0].clone());
+            } else {
+                tokio::spawn(self.clone().probe_group(group.to_vec()));
+            }
+        }
+    }
+
+    async fn probe_group(self, ids: Vec<String>) {
+        let started = Instant::now();
+        let host = "1fichier.com";
+        let wait = self.lock().budgets.of(host, started).take(started);
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        let Ok(permit) = self.0.probes.acquire().await else {
+            return;
+        };
+        let (rows, http, keys) = {
+            let st = self.lock();
+            let mut rows = Vec::new();
+            for id in ids {
+                let Some(it) = st.items.get(&id) else {
+                    continue;
+                };
+                match self.probe_url(it) {
+                    Some(m) if !it.wrapper && m.host.as_ref() == host => rows.push((id, m)),
+                    _ => self.spawn_probe(id),
+                }
+            }
+            if rows.is_empty() {
+                return;
+            }
+            (rows, self.http_for(host, &st), self.key_service(&st))
+        };
+        let urls: Vec<_> = rows.iter().map(|(_, m)| m.as_str()).collect();
+        let http = http.for_page(urls[0]);
+        let cfg = self.cfg();
+        let cx = self.cx(&http, &cfg, &keys);
+        let requested = Instant::now();
+        let answers =
+            tokio::time::timeout(Duration::from_secs(25), hosts::check_onefichier(&cx, &urls))
+                .await
+                .unwrap_or_else(|_| vec![Some(hosts::Look::Unknown); urls.len()]);
+        drop(permit);
+        tracing::debug!(
+            host,
+            links = urls.len(),
+            missing = answers.iter().filter(|a| a.is_none()).count(),
+            elapsed_ms = requested.elapsed().as_millis() as u64,
+            "batch lookup finished"
+        );
+        for ((id, url), answer) in rows.into_iter().zip(answers) {
+            // A partial reply only leaves the omitted IDs to check singly.
+            if let Some(looked) = answer {
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    engine
+                        .finish_probe(id, Some(url), looked, started, requested)
+                        .await;
+                });
+            } else {
+                self.spawn_probe(id);
+            }
+        }
+    }
+
     /// Looks a new row up in a task of its own: a wrapper is unwrapped, a
     /// file's name and size are probed.
     fn spawn_probe(&self, id: String) {
@@ -2121,6 +2299,7 @@ impl Engine {
             }
             held
         };
+        let started = Instant::now();
         let found = if held {
             Ok(Err(ResolveError::NeedsUser(
                 hosts::Need::Check,
@@ -2132,6 +2311,14 @@ impl Engine {
         } else {
             tokio::time::timeout(Duration::from_secs(60), hosts::unwrap(&cx, &url)).await
         };
+        tracing::debug!(item = %id, host = %url.host, held,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            result = match &found {
+                Ok(Ok(_)) => "listing",
+                Ok(Err(ResolveError::NeedsUser(..))) => "gate",
+                Ok(Err(_)) => "error",
+                Err(_) => "timeout",
+            }, "wrapper lookup finished");
         match found {
             Ok(Ok(found)) => self.take_unwrapped(&id, &url, found),
             // A gate for a person (filecrypt.cc's) says so at once, even
@@ -2422,7 +2609,10 @@ impl Engine {
             } else {
                 package.clone()
             };
-            let nested = hosts::lists(&e.url);
+            // A download section on a web page may list shorteners. Read
+            // them as sources now, leaving the resulting files unstarted.
+            let nested = hosts::lists(&e.url)
+                || (hosts::walks(url) && hosts::walks(&e.url) && !hosts::names_a_file(&e.url));
             seen.links += 1 + e.mirrors.len();
             for u in std::iter::once(&e.url).chain(&e.mirrors) {
                 let host = hosts::host_of(u);
@@ -2571,9 +2761,7 @@ impl Engine {
         crate::debug::emit("listing", listing(id, url, &found));
         let probe = self.unwrapped(id, url, found);
         self.settle_parts();
-        for id in probe {
-            self.spawn_probe(id);
-        }
+        self.spawn_probes(probe);
     }
 
     /// Folds other rows for the same file into `id`. Returns true when `id`
@@ -2627,8 +2815,21 @@ impl Engine {
                     it.checksum.clone(),
                 )
             };
+            // A lookup just identified two entries of the same listing as
+            // mirrors. Count one file, keeping the original link count.
+            if let Some(wrapper) = source.as_deref()
+                && st.items[&other].listed_by(wrapper)
+                && let Some(found) = st.items.get_mut(wrapper).and_then(|w| w.found.as_mut())
+            {
+                found.files = found.files.saturating_sub(1);
+            }
             let o = st.items.get_mut(&other).expect("listed above");
             o.mirrors.extend(extra);
+            if o.unstarted {
+                let cfg = self.cfg();
+                o.mirrors
+                    .sort_by_key(|m| cfg.preference(&m.host).unwrap_or(usize::MAX));
+            }
             o.merge_wrappers(source.as_ref(), &also);
             if o.extract_password.is_none() {
                 o.extract_password = password;

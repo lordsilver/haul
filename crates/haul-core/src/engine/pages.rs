@@ -209,6 +209,15 @@ impl Engine {
             0 => Err("the page handed back no file".into()),
             1 => {
                 let file = files.into_iter().next().expect("one");
+                let conflict = self
+                    .lock()
+                    .items
+                    .get(id)
+                    .and_then(|it| it.part_conflict(&file.file_name()?));
+                if let Some(reason) = conflict {
+                    self.page_failed(id, &reason);
+                    return Ok(());
+                }
                 self.set_direct(id, &file.url, file.headers, file.name)
             }
             _ => {
@@ -598,6 +607,7 @@ impl Engine {
         id: &str,
         links: &[String],
         shown: &[String],
+        downloads: &[String],
         title: Option<&str>,
     ) -> usize {
         let Some(page) = self.page_for(id) else {
@@ -606,7 +616,7 @@ impl Engine {
         if !self.page_lists(id, &page) {
             return 0;
         }
-        let mut known = hosts::listed_links(&links.join("\n"), &page);
+        let mut known = hosts::listed_links(&links.join("\n"), &page, downloads);
         for link in hosts::pasted_links(shown, &page) {
             if !known.contains(&link) {
                 known.push(link);
@@ -651,7 +661,7 @@ impl Engine {
             .lock()
             .items
             .get(id)
-            .is_some_and(|it| !it.unstarted && it.status != Status::Paused);
+            .is_some_and(|it| !it.wrapper && !it.unstarted && it.status != Status::Paused);
         self.take_unwrapped(id, &page, hosts::listed(None, links));
         self.fold_redirect(id, &page, started);
         true

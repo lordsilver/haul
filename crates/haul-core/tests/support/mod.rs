@@ -737,14 +737,19 @@ pub(super) async fn start_server() -> (Server, u16) {
         .route(
             "/check_links.pl",
             // 1fichier's link checker: a link with "gone" in it was deleted.
-            post(|body: String| async move {
-                let link = body.split('=').nth(1).unwrap_or_default().to_string();
-                let link = percent_encoding::percent_decode_str(&link).decode_utf8_lossy().into_owned();
-                if link.contains("gone") {
-                    format!("{link};;;NOT FOUND\n")
-                } else {
-                    String::new()
+            post(|State(s): State<Server>, headers: HeaderMap, body: String| async move {
+                log(&s, "/check_links.pl", &headers);
+                let links:Vec<_> = url::form_urlencoded::parse(body.as_bytes())
+                    .filter(|(k,_)| k=="links[]").map(|(_,v)|v).collect();
+                let mut lines=String::new();
+                for link in links.iter().rev(){
+                    if link.contains("gone") {lines.push_str(&format!("{link};;;NOT FOUND\n"));}
+                    else if let Some((_,n)) = link.split_once("?part")
+                        && (n!="03" || links.len()==1) {
+                        lines.push_str(&format!("{link};Example.part{n}.rar;1234\n"));
+                    }
                 }
+                lines
             }),
         )
         .route(
@@ -892,8 +897,8 @@ pub(super) async fn start_server() -> (Server, u16) {
                             format!(
                                 r#"<div class="folder-title"><h1>Example R</h1></div>
                                    <div class="link-group" data-host="pixeldrain.com">
-                                     <a class="target-link" href="https://pixeldrain.com/u/p1">1</a>
-                                     <a class="target-link" href="https://pixeldrain.com/u/p2">2</a>
+                                     <a class="target-link" href="https://pixeldrain.com/u/vol2">1</a>
+                                     <a class="target-link" href="https://pixeldrain.com/u/vol1">2</a>
                                    </div>
                                    <div class="link-group" data-host="example.com">
                                      <a class="target-link" href="http://{host}/files/r.part1.rar">1</a>
@@ -1206,7 +1211,12 @@ pub(super) async fn start_server() -> (Server, u16) {
                     let of = if id.starts_with("badhash") { "another" } else { id.as_str() };
                     sha256_hex(&content(of, SIZE))
                 });
-                Json(json!({"name": format!("{id}.bin"), "size": SIZE, "hash_sha256": hash}))
+                let name = match id.as_str() {
+                    "vol1" => "r.part1.rar".to_string(),
+                    "vol2" => "r.part2.rar".to_string(),
+                    _ => format!("{id}.bin"),
+                };
+                Json(json!({"name": name, "size": SIZE, "hash_sha256": hash}))
             }),
         )
         .route(
@@ -1234,6 +1244,10 @@ pub(super) async fn start_server() -> (Server, u16) {
                     .into_response();
                 }
                 let body = match post.as_str() {
+                    "shared-script" => r#"<script src="https://js.hcaptcha.com/1/api.js"></script>
+                        <script>window.showDownload = true</script><button>Download</button>"#,
+                    "pending" => r#"<div class="download-links" aria-busy="true">
+                        <a href="https://pixeldrain.com/u/postone">Part 1</a></div>"#,
                     // An address that reads like a file's name.
                     "links" | "Example.Set.v1.25.html" => r#"<html><head><title>Example R</title></head><body>
                         <a href="/blog/other">Older post</a>

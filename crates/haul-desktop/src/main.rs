@@ -156,6 +156,7 @@ fn main_window(app: &AppHandle, port: u16, theme: Theme, data_dir: &Path) -> tau
         WebviewUrl::External(home.parse().expect("valid URL")),
     )
     .title("Haul")
+    .visible(std::env::var("HAUL_START_IN_TRAY").as_deref() != Ok("1"))
     .theme(window_theme(theme))
     .inner_size(1180.0, 820.0)
     .min_inner_size(640.0, 480.0)

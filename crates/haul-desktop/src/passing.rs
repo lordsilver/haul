@@ -25,19 +25,27 @@ pub fn spawn(engine: Engine, browser: Arc<Browser>) {
             }
             // A pass that cannot start asks the person rather than leaving
             // the row passing for good.
-            if let Some((id, page)) = plan.start
-                && let Err(e) = browser.pass(&id, &page)
-            {
-                tracing::warn!(item = %id, "opening {page}: {e}");
-                engine.page_not_passed(&id, &e);
+            if let Some((id, page)) = plan.start {
+                if let Err(e) = browser.pass(&id, &page) {
+                    tracing::warn!(item = %id, "opening {page}: {e}");
+                    engine.page_not_passed(&id, &e);
+                }
+                // The browser registers its handle synchronously. Fill
+                // another free site's slot without waiting for a change.
+                continue;
             }
-            // A closed window changes nothing in the engine: look again
-            // now and then too.
+            // A closed window or a lookup budget becoming ready changes
+            // nothing in the engine. Recheck while work is waiting.
+            let check_after = if plan.waiting_on_budget {
+                Duration::from_millis(250)
+            } else {
+                Duration::from_secs(5)
+            };
             tokio::select! {
                 changed = changes.changed() => if changed.is_err() { return },
-                () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                () = tokio::time::sleep(check_after) => {}
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(75)).await;
         }
     });
 }

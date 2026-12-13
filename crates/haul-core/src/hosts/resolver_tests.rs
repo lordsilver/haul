@@ -577,6 +577,17 @@ async fn nitroflare_premium_link() {
 async fn generic_links_and_probes() {
     let app = Router::new()
         .route(
+            "/post.html",
+            get(|headers: HeaderMap| async move {
+                assert!(!headers.contains_key("range"));
+                let body = format!(
+                    "{}<a href='https://pixeldrain.com/u/abc'>file</a>",
+                    " ".repeat(70_000)
+                );
+                ([("content-type", "text/html")], body)
+            }),
+        )
+        .route(
             "/file/data.bin",
             get(|| async {
                 (
@@ -588,7 +599,10 @@ async fn generic_links_and_probes() {
         .route(
             "/nohead/data.bin",
             get(|headers: HeaderMap| async move {
-                assert_eq!(headers.get("range").unwrap(), "bytes=0-0");
+                // Resolving after a rejected HEAD asks for one byte. A
+                // general lookup starts with a 64 KiB range instead.
+                let range = headers.get("range").unwrap();
+                assert!(range == "bytes=0-0" || range == "bytes=0-65535");
                 (
                     StatusCode::PARTIAL_CONTENT,
                     [("content-range", "bytes 0-0/999")],
@@ -646,6 +660,8 @@ async fn generic_links_and_probes() {
     let (http, tokens) = (http(), Tokens::default());
     let cx = context(&http, &cfg, &tokens);
 
+    let page = generic::look(&cx, &format!("{base}/post.html")).await;
+    assert!(matches!(page,Look::Page{links,..} if links==["https://pixeldrain.com/u/abc"]));
     let e = generic::resolve(&cx, &format!("{base}/file/data.bin"))
         .await
         .unwrap();
@@ -709,9 +725,12 @@ async fn generic_links_and_probes() {
         generic::look(&cx, &format!("{base}/missing")).await,
         Look::Gone(_)
     ));
-    assert!(!matches!(
+    assert!(matches!(
         generic::look(&cx, &format!("{base}/nohead/data.bin")).await,
-        Look::Gone(_)
+        Look::Found(Probed {
+            size: Some(999),
+            ..
+        })
     ));
 }
 

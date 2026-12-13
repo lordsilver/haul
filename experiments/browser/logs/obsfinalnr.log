@@ -1,0 +1,22 @@
+   Compiling haul-desktop v0.12.10 (haul\crates\haul-desktop)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.56s
+     Running unittests src\main.rs (target\debug\build\haul-desktop/d8326b2d6c718c7b\out\haul_desktop-d8326b2d6c718c7b.exe)
+
+running 1 test
+
+walk suite, in HAUL_CHROMIUM, 3 s in all; the browser's start and stop 0.1 s; 4.6 s the walks' own:
+        ok    1.3 s   1 s its pages    0.2 s the walk  (limit  5 s and the browser)  a listing delivered in batches beside a sponsored file address
+        ok    2.7 s   0 s its pages    2.7 s the walk  (limit  5 s and the browser)  a listing delivered in batches with a stale busy flag
+        ok    0.4 s   0 s its pages    0.3 s the walk  (limit 15 s and the browser)  two sites, a press each
+        ok    0.4 s   0 s its pages    0.3 s the walk  (limit 15 s and the browser)  an ad's layer over the button, and a pop-under on every click
+        ok    0.1 s   0 s its pages    0.0 s the walk  (limit 15 s and the browser)  a cookie dialog that swallows clicks outside it
+        ok    0.1 s   0 s its pages    0.0 s the walk  (limit 10 s and the browser)  a last page that links where it leads
+        ok    3.5 s   3 s its pages    0.4 s the walk  (limit 15 s and the browser)  a file's page on a host Haul has no code for
+        ok    0.1 s   0 s its pages    0.0 s the walk  (limit 10 s and the browser)  a step that is only a picture
+        ok    0.1 s   0 s its pages    0.0 s the walk  (limit 10 s and the browser)  a picture ad beside a download opening a new tab
+        ok    0.7 s   0 s its pages    0.6 s the walk  (limit 10 s and the browser)  a download section populated after page load
+
+test chromium::walk_suite::every_scenario_is_walked_to_where_it_leads ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 4.08s
+

@@ -112,6 +112,7 @@ macro_rules! looks {
     };
 }
 
+looks!(Drive, drive);
 looks!(Vikingfile, vikingfile);
 looks!(Rootz, rootz);
 looks!(Ddownload, ddownload);

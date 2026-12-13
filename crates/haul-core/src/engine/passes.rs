@@ -29,6 +29,8 @@ pub struct PassPlan {
     pub abandon: Vec<String>,
     /// The row whose page to pass next, and the page.
     pub start: Option<(String, String)>,
+    /// A slot is free but a lookup is waiting for its host's budget.
+    pub waiting_on_budget: bool,
 }
 
 /// A page passed during its row's current wait, and whether the pass was to
@@ -108,15 +110,22 @@ impl Engine {
         // A page opened only to look a file up waits for its host's turn
         // (plan LOOK-01).
         let due = |w: &Waiting| !w.lookup || st.budgets.ready(&crate::hosts::host_of(&w.page), now);
+        let mut waiting_on_budget = false;
         let next = (!busy)
             .then(|| {
-                waiting.iter().find(|w| {
-                    w.turn
-                        && !st.tried.contains(&key(w))
-                        && !with_person.contains(&w.id.as_str())
-                        && !sites.contains(&crate::hosts::site_of(&w.page))
-                        && due(w)
-                })
+                waiting
+                    .iter()
+                    .filter(|w| {
+                        w.turn
+                            && !st.tried.contains(&key(w))
+                            && !with_person.contains(&w.id.as_str())
+                            && !sites.contains(&crate::hosts::site_of(&w.page))
+                    })
+                    .find(|w| {
+                        let ready = due(w);
+                        waiting_on_budget |= !ready;
+                        ready
+                    })
             })
             .flatten();
         let start = next.map(|w| {
@@ -138,7 +147,11 @@ impl Engine {
         if changed {
             self.touch(&mut st);
         }
-        PassPlan { abandon, start }
+        PassPlan {
+            abandon,
+            start,
+            waiting_on_budget,
+        }
     }
 
     /// The downloads, then the wrappers, waiting for a person: those under
@@ -174,7 +187,7 @@ impl Engine {
             let rows = waiting_on.get(page).into_iter().flatten().copied();
             self.passes_now_among(st, page, now, rows)
         };
-        let waiting = st
+        let mut waiting: Vec<_> = st
             .items
             .values()
             .filter(|it| it.status == Status::Captcha)
@@ -191,7 +204,20 @@ impl Engine {
                     clearance: takes_clearance(st, page),
                     lookup: false,
                 })
-            });
+            })
+            .collect();
+        // A slow site can have many mirrors queued for the first release.
+        // Give releases still missing files a turn before extra copies.
+        // A started file always keeps its place ahead of optional mirrors.
+        let mut optional = HashMap::new();
+        waiting.sort_by_cached_key(|w| {
+            let it = &st.items[&w.id];
+            it.wrapper
+                && it.source.is_some()
+                && *optional
+                    .entry(super::friction::release_of(&st.items, &w.id))
+                    .or_insert_with(|| !self.release_needs(st, &w.id))
+        });
         // Lookups by need (plan LOOK-05): first those of releases with a
         // part no live link serves, then the rest.
         let mut plans: HashMap<String, bool> = HashMap::new();
@@ -222,7 +248,7 @@ impl Engine {
             .collect();
         looked_up.sort_by_key(|(needed, _)| !*needed);
         let looked_up = looked_up.into_iter().map(|(_, w)| w);
-        waiting.chain(looked_up).collect()
+        waiting.into_iter().chain(looked_up).collect()
     }
 }
 
@@ -263,10 +289,12 @@ fn tell_queue(
                 json!({ "event": "queued", "id": id, "url": url, "place": 1, "of": of + 1 }),
             );
         }
-        let waited = was(id).map_or(0, |since| now.duration_since(since).as_secs());
+        let waited = was(id)
+            .map(|since| now.duration_since(since))
+            .unwrap_or_default();
         crate::debug::emit(
             "pass_queue",
-            json!({ "event": "started", "id": id, "url": url, "waited_secs": waited, "behind": of }),
+            json!({ "event": "started", "id": id, "url": url, "waited_secs": waited.as_secs(), "waited_ms": waited.as_millis(), "behind": of }),
         );
     }
     for (id, url, _) in queue.iter() {

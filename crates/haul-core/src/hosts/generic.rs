@@ -13,7 +13,7 @@ use reqwest::header::{ACCEPT_ENCODING, RANGE};
 use super::{
     Cx, Entry, FILE_EXTENSIONS, Look, Need, Probed, ResolveError, content_length, content_range,
     disposition_name, gates, gone_or_broken, guess_name, header_checksum, host_of, is_html_type,
-    is_text_html, known, rate_limited, real, site_of, wraps,
+    is_text_html, rate_limited, real, site_of, wraps,
 };
 
 pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, ResolveError> {
@@ -21,13 +21,17 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
     // that never answers it (transfer.it stalls HEAD), gets one byte through
     // a ranged GET instead.
     // Sizes as stored: a compressed answer would report another length.
-    let head = cx
-        .http
-        .client
-        .head(url)
-        .header(ACCEPT_ENCODING, "identity")
-        .send()
-        .await;
+    // A non-responsive HEAD otherwise holds the resolver until its full
+    // read timeout. The ranged GET keeps the normal network timeout.
+    let head = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        cx.http
+            .client
+            .head(url)
+            .header(ACCEPT_ENCODING, "identity")
+            .send(),
+    )
+    .await;
     let get = || {
         cx.http
             .client
@@ -37,7 +41,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             .send()
     };
     let (r, headed) = match head {
-        Ok(r) if !matches!(r.status().as_u16(), 405 | 501) => (r, true),
+        Ok(Ok(r)) if !matches!(r.status().as_u16(), 405 | 501) => (r, true),
         _ => (get().await?, false),
     };
     let status = r.status().as_u16();
@@ -89,7 +93,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         .await
     {
         Ok(mut page) if is_html(&page) => {
-            gates::detect(&String::from_utf8_lossy(&read(&mut page, PEEK).await))
+            gates::on_page(&String::from_utf8_lossy(&read(&mut page, PEEK).await))
         }
         _ => None,
     };
@@ -101,9 +105,16 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
 /// browser gets past with nobody asked, or none, is passed out of sight by
 /// the desktop app, which looks for the page's download there
 /// ([`Need::Page`]); one that needs a person goes to them.
-fn gated_page(url: &str, gate: Option<gates::Gate>) -> ResolveError {
+pub(crate) fn gated_page(url: &str, gate: Option<gates::PageGate>) -> ResolveError {
     match gate {
-        Some(gate) if gate.passes_in_browser() => ResolveError::NeedsUser(
+        Some(gates::PageGate::Unconfirmed) => ResolveError::NeedsUser(
+            Need::Page,
+            format!(
+                "{} mentions a captcha but the download may be available",
+                host_of(url)
+            ),
+        ),
+        Some(gates::PageGate::Known(gate)) if gate.passes_in_browser() => ResolveError::NeedsUser(
             Need::Page,
             format!(
                 "{} shows {}, which Haul's browser gets past with nobody asked",
@@ -111,7 +122,7 @@ fn gated_page(url: &str, gate: Option<gates::Gate>) -> ResolveError {
                 gate.name()
             ),
         ),
-        Some(gate) => ResolveError::person(format!(
+        Some(gates::PageGate::Known(gate)) => ResolveError::person(format!(
             "{} shows {}: it wants a person",
             host_of(url),
             gate.name()
@@ -144,17 +155,20 @@ fn answered_at(r: &reqwest::Response) -> url::Url {
     url::Url::parse(&real(r.url().as_str())).unwrap_or_else(|_| r.url().clone())
 }
 
-pub(super) async fn guarded_by(url: &str, mut r: reqwest::Response) -> ResolveError {
-    let page = read(&mut r, PEEK).await;
+pub(super) async fn guarded_by(url: &str, r: reqwest::Response) -> ResolveError {
+    ResolveError::NeedsUser(Need::Check, check_reason(url, r).await)
+}
+
+async fn check_reason(url: &str, mut r: reqwest::Response) -> String {
+    let page = tokio::time::timeout(std::time::Duration::from_secs(1), read(&mut r, PEEK))
+        .await
+        .unwrap_or_default();
     let kind = challenge_kind(&String::from_utf8_lossy(&page))
         .map(|k| format!(", {k}"))
         .unwrap_or_default();
-    ResolveError::NeedsUser(
-        Need::Check,
-        format!(
-            "{} is behind a browser check (Cloudflare's{kind})",
-            host_of(url)
-        ),
+    format!(
+        "{} is behind a browser check (Cloudflare's{kind})",
+        host_of(url)
     )
 }
 
@@ -283,11 +297,31 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         }
         .send()
     };
-    let Ok(mut r) = peek(true).await else {
+    // A release post often exceeds the file probe's first 64 KiB.
+    // Request HTML once, allowing compression. Keep the small byte range
+    // on ambiguous paths and query links which could hold a file.
+    let post = url::Url::parse(url).is_ok_and(|u| {
+        u.query().is_none()
+            && (u.path().ends_with('/')
+                || u.path().rsplit('.').next().is_some_and(|ext| {
+                    ["html", "htm", "shtml", "xhtml"]
+                        .iter()
+                        .any(|e| ext.eq_ignore_ascii_case(e))
+                }))
+    });
+    let response = if post {
+        cx.http.client.get(url).send().await
+    } else {
+        peek(true).await
+    };
+    let Ok(mut r) = response else {
         return Look::Unknown;
     };
+    if r.status().as_u16() == 429 {
+        return Look::Unknown;
+    }
     if challenged(r.headers()) {
-        return Look::Guarded;
+        return Look::Guarded(check_reason(url, r).await);
     }
     // Not found, or gone for good: the host says the file is no more.
     let status = r.status().as_u16();
@@ -298,7 +332,8 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         return file_probed(&r).into();
     }
     let mut page = read(&mut r, PAGE).await;
-    let more = r.status().as_u16() == 206
+    let more = page.len() < PAGE
+        && r.status().as_u16() == 206
         && content_range(r.headers())
             .is_none_or(|(_, total)| total.is_none_or(|total| total > page.len() as u64));
     if more {
@@ -315,8 +350,9 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         title: page_title(&page),
         named: named_in_title(&page),
         links: links_in(&page, &answered_at(&r), url),
+        loading: super::html_links::loading(&page),
         password: password_in(&page),
-        gate: gates::detect(&page),
+        gate: gates::on_page(&page),
     }
 }
 
@@ -352,6 +388,16 @@ pub(super) async fn page(
 ) -> Result<(Option<String>, Vec<String>, Option<String>), ResolveError> {
     let mut r = cx.http.client.get(url).send().await?;
     let status = r.status().as_u16();
+    let base = answered_at(&r);
+    // A shortener can redirect straight to a known container or host.
+    // Keep that URL even if its own page is a gate, so its resolver (and
+    // any browser pass) starts at the destination with the right profile.
+    if super::walks(url)
+        && super::walk_ends_at(base.as_str())
+        && (base.path().len() > 1 || base.query().is_some())
+    {
+        return Ok((None, vec![base.to_string()], None));
+    }
     if status == 429 {
         rate_limited(&r)?;
     }
@@ -365,7 +411,6 @@ pub(super) async fn page(
     if !is_html_type(r.headers()) {
         return Err(ResolveError::failed("not a web page"));
     }
-    let base = answered_at(&r);
     let page = read(&mut r, PAGE).await;
     let page = String::from_utf8_lossy(&page);
     let mut urls = links_in(&page, &base, url);
@@ -382,7 +427,7 @@ pub(super) async fn page(
         }
     }
     if urls.is_empty() {
-        return Err(match gates::detect(&page) {
+        return Err(match gates::on_page(&page) {
             Some(gate) => gated_page(url, Some(gate)),
             None => ResolveError::NeedsUser(
                 Need::Page,
@@ -547,13 +592,28 @@ static FILE_EXTENSION: LazyLock<Regex> =
 /// `?url=https%3A…`, or in base64). What the page embeds ([`EMBEDDED`]) is
 /// left out.
 pub(super) fn links_in(page: &str, base: &url::Url, own: &str) -> Vec<String> {
+    let page = super::html_links::without_ads(page);
+    merge_links(&page, base, own, &super::html_links::downloads(&page))
+}
+
+/// The HTTP parser and browser both know which links were in the
+/// download section. A short link outside it has no such evidence.
+pub(super) fn merge_links(
+    page: &str,
+    base: &url::Url,
+    own: &str,
+    downloads: &[String],
+) -> Vec<String> {
     let page = &EMBEDDED.replace_all(page, " ");
-    let plain = super::decode_entities(
-        &page
-            .replace("\\/", "/")
-            .replace("\\u002F", "/")
-            .replace("\\u002f", "/"),
-    );
+    let mut plain = std::borrow::Cow::Borrowed(page.as_ref());
+    for escape in ["\\/", "\\u002F", "\\u002f"] {
+        if plain.contains(escape) {
+            plain = std::borrow::Cow::Owned(plain.replace(escape, "/"));
+        }
+    }
+    if plain.contains('&') {
+        plain = std::borrow::Cow::Owned(super::decode_entities(&plain));
+    }
     let in_page = |page: &str| -> Vec<String> {
         HREF.captures_iter(page)
             .map(|c| c[1].to_string())
@@ -563,11 +623,24 @@ pub(super) fn links_in(page: &str, base: &url::Url, own: &str) -> Vec<String> {
     };
     // The plain copy first, for the page's order; then whatever decoding
     // may have cut short in the page as written.
-    let found = in_page(&plain).into_iter().chain(in_page(page));
+    let mut found = downloads.to_vec();
+    found.extend(in_page(&plain));
+    if plain != page.as_ref() {
+        found.extend(in_page(page));
+    }
     let own_site = host_of(own);
     let own_site_of = site_of(own);
+    let download_links: std::collections::HashSet<_> = downloads
+        .iter()
+        .filter_map(|raw| base.join(raw).ok())
+        .filter(|u| site_of(u.as_str()) != own_site_of && carried(u).is_empty())
+        .map(String::from)
+        .collect();
     let mut seen = std::collections::HashSet::new();
+    let mut raw_seen = std::collections::HashSet::new();
     found
+        .iter()
+        .filter(|raw| raw_seen.insert(raw.as_str()))
         .filter_map(|raw| base.join(&raw.replace("&amp;", "&")).ok())
         .flat_map(|u| {
             let carried = carried(&u);
@@ -590,7 +663,8 @@ pub(super) fn links_in(page: &str, base: &url::Url, own: &str) -> Vec<String> {
             }
             let u = u.to_string();
             (wraps(&u)
-                || known(&host).is_some_and(|k| !k.wraps())
+                || super::known_of(&u).is_some_and(|k| !k.wraps())
+                || download_links.contains(&u)
                 || (site_of(&u) != own_site_of && names_file(&u)))
             .then_some(u)
         })
@@ -811,6 +885,54 @@ https://unknown.example/f/x?y=1&amp;z=2</pre></body></html>"#;
         let ads = r#"<a href="https://anon.example/?https://casino.example/win">Win</a>
             <a href="https://go.example/go?u=aHR0cHM6Ly9jYXNpbm8uZXhhbXBsZS93aW4=">Win</a>"#;
         assert!(find(ads).is_empty(), "{:?}", find(ads));
+    }
+
+    #[test]
+    fn download_items_list_short_links_without_the_surrounding_ads() {
+        let base = url::Url::parse("https://blog.example/post").unwrap();
+        let page = r#"<a href="https://ads.example/banner">Ad</a>
+          <div class="dl-wraps-item">
+            <a href="https://short.example/abc">Mirror A</a>
+            <a target="_blank" href='//other.example/def'>Mirror B</a>
+            <a href="/help">Help</a>
+            <a href="https://short.example/abc">Again</a>
+            <a href="/out?url=https%3A%2F%2Fpixeldrain.com%2Fu%2Fabc">Direct</a>
+          </div><a href="https://ads.example/other">More</a>"#;
+        assert_eq!(
+            links_in(page, &base, base.as_str()),
+            [
+                "https://short.example/abc",
+                "https://other.example/def",
+                "https://pixeldrain.com/u/abc"
+            ]
+        );
+    }
+
+    #[test]
+    fn structured_mirrors_survive_nested_markup_and_unquoted_attributes() {
+        let base = url::Url::parse("https://blog.example/post").unwrap();
+        let html = r#"<div class="dl-wraps-item">
+            <div><a href='https://one.example/abc'>one</a></div>
+            <a href=https://two.example/abc>two</a>
+            <button data-url='//three.example/abc?a=1&amp;b=2'>three</button>
+            <a href='https://ads.example/banner' rel="nofollow sponsored">ad</a>
+            <a rel='SPONSORED' href='https://ads.example/banner.zip'>install</a>
+            <a rel='sponsored nofollow' href='https://pixeldrain.com/u/decoy001'>Download</a>
+            <!-- <a href='https://stale.example/link'>old</a> -->
+            <script>let template = "<a href='https://stale.example/template'>";</script>
+            </div><button data-url='https://ads.example/outside'>More</button>
+            <div class='download-links'><a data-href="//one.example/abc">same</a></div>"#;
+        let expected = [
+            "https://one.example/abc",
+            "https://two.example/abc",
+            "https://three.example/abc?a=1&b=2",
+        ];
+        assert_eq!(links_in(html, &base, base.as_str()), expected);
+        let rendered = expected.map(str::to_string);
+        assert_eq!(
+            super::super::listed_links("https://ads.example/outside", base.as_str(), &rendered),
+            expected
+        );
     }
 
     #[test]

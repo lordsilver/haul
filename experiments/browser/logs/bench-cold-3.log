@@ -1,0 +1,10 @@
+
+running 1 test
+
+walk suite, in Edge, 0 s in all; the browser's start and stop 0.6 s; 0.0 s the walks' own:
+        ok    0.6 s   0 s its pages    0.0 s the walk  (limit 10 s and the browser)  a last page that links where it leads
+
+test chromium::walk_suite::every_scenario_is_walked_to_where_it_leads ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 1.34s
+

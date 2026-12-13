@@ -22,6 +22,7 @@ pub fn main_name(host: &str) -> String {
 /// settings, limits and speed are the host's, whichever domain a link is on.
 pub(super) const ALIASES: &[(&str, &str)] = &[
     ("vik1ngfile.site", "vikingfile.com"),
+    ("vik1ngf1le.online", "vikingfile.com"),
     ("ddl.to", "ddownload.com"),
     ("mega.co.nz", "mega.nz"),
     ("rentry.org", "rentry.co"),

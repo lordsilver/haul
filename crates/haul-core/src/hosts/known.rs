@@ -178,6 +178,12 @@ pub(super) const fn field(key: &'static str, label: &'static str, secret: bool) 
 /// `/api/misc/rate_limits`.
 pub(super) static KNOWN: &[Known] = &[
     Known {
+        names: &["drive.google.com"],
+        site: &sites::Drive,
+        tells_size: true,
+        ..HOST
+    },
+    Known {
         names: &["pixeldrain.com"],
         site: &sites::Pixeldrain,
         accounts: &[field("pixeldrain_key", "API key", true)],
@@ -298,7 +304,7 @@ pub(super) static KNOWN: &[Known] = &[
         ..HOST
     },
     Known {
-        names: &["vikingfile.com", "vik1ngfile.site"],
+        names: &["vikingfile.com", "vik1ngfile.site", "vik1ngf1le.online"],
         site: &sites::Vikingfile,
         page_passes: true,
         free_asks: Asks::OnItsPage,
@@ -456,7 +462,13 @@ pub fn asks_a_person_host(name: &str, cfg: &Config, pages: bool) -> bool {
 
 /// The known site a link is on.
 pub(super) fn known_of(url: &str) -> Option<&'static Known> {
-    known(&host_of(url))
+    let host = host_of(url);
+    // Folders, document editors and other Drive URLs still use their
+    // normal page handling. Only a file viewer has this metadata.
+    if host == "drive.google.com" && super::drive::id(url).is_none() {
+        return None;
+    }
+    known(&host)
 }
 
 /// What an address may still fetch at full speed today, as a host that

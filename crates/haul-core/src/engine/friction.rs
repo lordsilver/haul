@@ -108,14 +108,16 @@ impl Engine {
                 continue;
             }
             let plan = super::release_plan(st, &cfg, &root);
+            let (summary, _, only_off) = super::snapshot::card_of_release(st, &cfg, &root, &plan);
             let main = plan.main.map_or(plan.sets.first(), |m| plan.sets.get(m));
             let count = match main {
                 Some(set) => format!("{} parts", set.parts),
-                None => format!("{files} files"),
+                // A failed lookup can leave a dead row for every deleted
+                // mirror. Match the files actually present on the card.
+                None => format!("{} files", summary.as_ref().map_or(files, |s| s.files)),
             };
             // As its card counts them: hosts switched on with a link not
             // found gone.
-            let (summary, _, only_off) = super::snapshot::card_of_release(st, &cfg, &root, &plan);
             let mut body = match summary.map_or(0, |s| s.hosts) {
                 0 if only_off => format!("{count}: only switched-off hosts have them."),
                 0 => format!("{count}: every link on the hosts switched on is gone."),

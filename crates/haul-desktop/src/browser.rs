@@ -150,12 +150,19 @@ impl Browser {
             if let Some(window) = app.get_webview_window(&label) {
                 tracing::info!("{host} wants a person for its check");
                 if engine.page_wants_person(&id) {
-                    bring_forward(&window);
+                    if chromium::headless() {
+                        // Only "Open here" should create a taskbar button.
+                        if off_screen(&window) {
+                            let _ = window.close();
+                        }
+                    } else {
+                        bring_forward(&window);
+                    }
                     crate::notify_waiting(
                         &app,
                         std::slice::from_ref(&id),
                         &format!("{host} wants you"),
-                        "Its check did not pass by itself: tick the box on its page and the download starts.",
+                        "Choose Open here in Haul to continue the check.",
                     );
                 } else if off_screen(&window) {
                     // A copied page went instead, and its window with it, or
@@ -192,7 +199,7 @@ impl Browser {
             // starting their lookups) needs.
             let take = |s: &chromium::Shown| {
                 tauri::async_runtime::block_on(async {
-                    engine.page_listed(&id, &s.links, &s.text, s.title.as_deref()) > 0
+                    engine.page_listed(&id, &s.links, &s.text, &s.downloads, s.title.as_deref()) > 0
                 })
             };
             let names: Vec<&str> = browsers.iter().map(|b| b.name).collect();
@@ -467,9 +474,10 @@ impl Browser {
                 }
             });
         if quiet {
-            // Drawn and running as any window, so the page's check sees a
-            // visible page, but off every screen and out of the taskbar.
+            // Start the fallback WebView hidden on Windows too. An explicit
+            // Open here still brings it forward or creates a normal window.
             builder = builder
+                .visible(!chromium::headless())
                 .position(-20000.0, -20000.0)
                 .skip_taskbar(true)
                 .focused(false);
@@ -945,6 +953,7 @@ fn said(url: &Url) -> Option<Said> {
         "/links" => Some(Said::Links(chromium::Shown {
             links: list("links"),
             text: list("shown"),
+            downloads: list("downloads"),
             title: pair("title"),
         })),
         _ => None,
@@ -1103,10 +1112,13 @@ impl Capture {
         // this runs on the window's own thread, which has none.
         tauri::async_runtime::spawn(async move {
             let s = shown;
-            if this
-                .engine
-                .page_listed(&this.id, &s.links, &s.text, s.title.as_deref())
-                == 0
+            if this.engine.page_listed(
+                &this.id,
+                &s.links,
+                &s.text,
+                &s.downloads,
+                s.title.as_deref(),
+            ) == 0
             {
                 return;
             }
@@ -1200,6 +1212,83 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_recognizes_the_download_and_page_level_limits() {
+        let script = r#"
+          const assert = require('node:assert/strict');
+          const vm = require('node:vm');
+          const source = require('node:fs').readFileSync('src/handoff.js', 'utf8');
+          function run(href, status, text) {
+            const window = { __haulDevTools: true };
+            window.top = window;
+            const document = {
+              readyState: 'complete', body: {innerText: text},
+              addEventListener(event, callback) { if (event === 'DOMContentLoaded') callback() },
+              getElementById(id) {
+                if (id === 'download-link') return { getAttribute: () => 'https://vikingfile.com/d/abc/Example.rar' };
+                if (id === 'filename') return { textContent: 'Example.rar' };
+              },
+            };
+            class MutationObserver {
+              constructor(fn) { this.fn = fn }
+              observe() { this.fn() }
+            }
+            vm.runInNewContext(source, {
+              window, document, MutationObserver, URL, URLSearchParams, location: {href},
+              navigator: {userAgent: 'test'}, setInterval() {},
+              performance: {getEntriesByType: () => [{responseStatus: status}]},
+            });
+            return window.__haulHandoff;
+          }
+          const file = run('https://vik1ngf1le.online/f/abc', 200, '').files[0];
+          assert.equal(file.name, 'Example.rar');
+          assert.equal(file.url, 'https://vikingfile.com/d/abc/Example.rar');
+          const folder = 'https://gofile.io/d/abc';
+          assert.equal(run(folder, 429, '').answered.http, 429);
+          assert.equal(run(folder, 200, 'Too many requests').answered.http, 429);
+          assert.match(run(folder, 200, 'Home\nGofile servers are temporarily unreachable').later, /unreachable/);
+          assert.equal(run(folder, 200, 'Example.rar'), undefined);
+
+          // A page whose unrelated counter changes every 80 ms must
+          // still give up its links in bounded time.
+          const window = { __haulDevTools: true, __haulLists: true };
+          window.top = window;
+          let now = 0, seq = 0, change;
+          const jobs = new Map();
+          const document = {
+            readyState: 'complete', title: 'Example', body: { innerText: '' },
+            addEventListener() {},
+            querySelectorAll: (selector) => selector === 'a[href]:not([rel~="sponsored" i])' ? [{ href: 'https://files.example/part1.rar' }] : [],
+          };
+          vm.runInNewContext(source, {
+            window, document, URL, URLSearchParams, location:{href:'https://post.example/page'},
+            MutationObserver: class { constructor(f){ change=f } observe(){} },
+            setInterval(){},
+            setTimeout(fn,delay){ jobs.set(++seq,{fn,at:now+delay}); return seq },
+            clearTimeout(id){ jobs.delete(id) },
+          });
+          for (now=0; now<=700; now+=10) {
+            if (now%80===0) change();
+            for (const [id,job] of jobs) if (job.at<=now) { jobs.delete(id); job.fn() }
+          }
+          assert.equal(window.__haulHandoff.links[0], 'https://files.example/part1.rar');
+          assert.equal(jobs.size,0);
+        "#;
+        let Ok(out) = std::process::Command::new("node")
+            .args(["-e", script])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .output()
+        else {
+            eprintln!("no node here: skipped");
+            return;
+        };
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     /// `handoff.js`'s `real` gives a stand-in's address in its real form,
     /// as `hosts::real` does, and leaves every other address alone. Run in

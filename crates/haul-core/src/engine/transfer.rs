@@ -168,10 +168,20 @@ impl Engine {
             let mut st = self.lock();
             let it = st.items.get_mut(id).ok_or(Fail::Cancelled)?;
             it.attempt_from = it.done;
-            let pre = it
+            let mut pre = it
                 .pre
                 .clone()
                 .filter(|_| it.pre_for.as_deref().is_none_or(|p| p == url));
+            if let Some((at, checked, result)) = it.recent_resolution.take()
+                && pre.is_none()
+                && exit == 0
+                && url == checked
+                && at.elapsed() < Duration::from_secs(5)
+                && !cancel.is_cancelled()
+            {
+                tracing::debug!(item = %id,host,"reused page check");
+                pre = Some((*result)?);
+            }
             let name = it.name.clone();
             (
                 pre,
@@ -218,6 +228,9 @@ impl Engine {
         {
             let mut st = self.lock();
             let it = st.items.get_mut(id).ok_or(Fail::Cancelled)?;
+            if let Some(reason) = entry.name.as_deref().and_then(|n| it.part_conflict(n)) {
+                return Err(Fail::Error(reason));
+            }
             it.learn(
                 entry.name.as_deref(),
                 false,
@@ -696,6 +709,16 @@ impl Engine {
                 ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
             })
         });
+        if host == "drive.google.com"
+            && hosts::is_text_html(resp.headers())
+            && hosts::disposition_name(resp.headers()).is_none()
+        {
+            return Err(Fail::NeedsUser(
+                Need::Person,
+                "Google Drive returned a confirmation or access page. Open the viewer to continue."
+                    .into(),
+            ));
+        }
         if hosts::is_text_html(resp.headers()) && !wants_a_page {
             return Err(Fail::NeedsUser(
                 Need::Person,
@@ -735,9 +758,13 @@ impl Engine {
         let named_now = {
             let mut st = self.lock();
             let it = st.items.get_mut(id).ok_or(Fail::Cancelled)?;
+            let disposition = hosts::disposition_name(resp.headers());
+            if let Some(reason) = disposition.as_deref().and_then(|n| it.part_conflict(n)) {
+                return Err(Fail::Error(reason));
+            }
             let unnamed = it.name.is_none();
             if unnamed {
-                it.name = hosts::disposition_name(resp.headers()).map(|n| hosts::tidy_name(&n));
+                it.name = disposition.map(|n| hosts::tidy_name(&n));
             }
             let named_now = unnamed && it.name.is_some();
             if !checking {

@@ -4,7 +4,8 @@
 //! in Edge, Chrome and WebKitGTK alike (docs/decisions.md has the
 //! measurements), so Windows passes such pages here; Linux keeps its webview.
 //!
-//! The browser runs off screen with a profile of its own, one per site, kept.
+//! On Windows background passes run headless by default. Each site keeps
+//! its own browser profile.
 //! Haul only adds its two page scripts (`overlays.js`, `handoff.js`), reads
 //! what the hand-off leaves in the page and closes the tabs ads open; a page
 //! that still wants a person after its time ends the pass, and the person
@@ -238,8 +239,16 @@ pub type TakeLinks<'a> = &'a dyn Fn(&Shown) -> bool;
 #[derive(Debug, Default, PartialEq)]
 pub struct Shown {
     pub links: Vec<String>,
+    pub downloads: Vec<String>,
     pub text: Vec<String>,
     pub title: Option<String>,
+}
+
+/// Off-screen windows can appear on the taskbar before Windows applies
+/// their tool-window style. Use Chromium's windowless mode on Windows.
+/// Keep the old mode available for sites that need it.
+pub(super) fn headless() -> bool {
+    cfg!(windows) && std::env::var("HAUL_BROWSER_MODE").as_deref() != Ok("offscreen")
 }
 
 /// Passes the page; blocks until it hands something back, says its file is
@@ -248,6 +257,7 @@ pub struct Shown {
 /// check passed once (Cloudflare's clearance cookie) holds for the site's
 /// next pages.
 pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
+    let started = Instant::now();
     std::fs::create_dir_all(&p.profile).map_err(|e| format!("{}: {e}", p.profile.display()))?;
     mark_closed_cleanly(&p.profile);
     #[cfg(windows)]
@@ -278,13 +288,24 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
         // "Restore pages" bubble behind for the next one.
         "--hide-crash-restore-bubble".into(),
     ];
+    let headless = headless();
+    if headless {
+        args.push("--headless=new".into());
+    }
     if let Some(addr) = p.proxy {
         args.push(format!("--proxy-server=socks5://{addr}"));
         // WebRTC could otherwise reveal the real address to the page.
         args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into());
     }
     args.push("about:blank".into());
-    let child = Command::new(p.exe)
+    let mut command = Command::new(p.exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let child = command
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -306,12 +327,12 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
     });
     haul_core::debug::emit(
         "pass",
-        json!({ "event": "start", "id": p.item, "url": p.url, "profile": p.profile.display().to_string(), "pid": browser.child.id() }),
+        json!({ "event": "start", "headless": headless, "id": p.item, "url": p.url, "profile": p.profile.display().to_string(), "pid": browser.child.id() }),
     );
-    // Its windows stay off the taskbar from the first moment, not only once
-    // the page is driven.
-    let hiding = Arc::new(AtomicBool::new(true));
-    {
+    // Only the compatibility mode owns windows. Headless passes need
+    // neither the polling thread nor any changes to window styles.
+    let hiding = Arc::new(AtomicBool::new(!headless));
+    if !headless {
         let (hiding, pid) = (hiding.clone(), browser.hide.clone());
         std::thread::spawn(move || {
             while hiding.load(Ordering::Relaxed) {
@@ -321,6 +342,7 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
         });
     }
     let result = drive(&mut browser, port, &p);
+    let closing = Instant::now();
     // Closed as a person closes it, so the profile is left as closed
     // cleanly; killed only if that does not end it.
     close_gently(&mut browser, port);
@@ -368,7 +390,12 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
         };
         haul_core::debug::emit(
             "pass",
-            json!({ "event": "end", "id": p.item, "url": p.url, "outcome": outcome, "started": haul_core::lock::held(&p.handle.info).get("started").cloned() }),
+            json!({
+                "event": "end", "id": p.item, "url": p.url, "outcome": outcome,
+                "started": haul_core::lock::held(&p.handle.info).get("started").cloned(),
+                "elapsed_ms": started.elapsed().as_millis(),
+                "close_ms": closing.elapsed().as_millis(),
+            }),
         );
     }
     result
@@ -550,7 +577,9 @@ impl Drop for Browser {
 }
 
 fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, String> {
+    let opening = Instant::now();
     let endpoint = wait_for_endpoint(browser, port)?;
+    let connected = Instant::now();
     let (mut cdp, target, session) = match set_up(&endpoint, p) {
         Ok(set) => set,
         // DevTools answered, then the browser went away or would not take
@@ -564,9 +593,17 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
     };
     let s = Some(session.as_str());
     let start = Instant::now();
+    haul_core::debug::emit(
+        "pass",
+        json!({
+            "event": "ready", "id": p.item, "url": p.url,
+            "launch_ms": connected.duration_since(opening).as_millis(),
+            "setup_ms": start.duration_since(connected).as_millis(),
+        }),
+    );
     // The addresses the page last offered: a new page with as many (a
     // paste's list after its gate) is offered too.
-    let mut offered: Vec<String> = Vec::new();
+    let mut offered = Shown::default();
     // Download buttons pressed, and those found to be ads'.
     let mut presser = Presser::default();
     // The CutCaptcha widget on the page, when it has one.
@@ -587,7 +624,10 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
             answered_for(&mut cdp, browser, port, p, &status);
         }
         // Waiting, but answering the page's paused navigations meanwhile.
-        cdp.pump(Duration::from_millis(500));
+        if !cdp.document_ready && cdp.download.is_none() && cdp.led_to.is_none() {
+            cdp.pump(Duration::from_millis(200));
+        }
+        cdp.document_ready = false;
         if let Some(to) = cdp.led_to.take() {
             return Ok(Outcome::LedTo(vec![to]));
         }
@@ -813,15 +853,15 @@ fn drive(browser: &mut Browser, port: u16, p: &Pass<'_>) -> Result<Outcome, Stri
                     .filter_map(|l| l.as_str().map(str::to_string))
                     .collect()
             };
-            let links = strings("links");
-            if links != offered {
-                offered.clone_from(&links);
-                let shown = Shown {
-                    links,
-                    text: strings("shown"),
-                    title: sent["title"].as_str().map(str::to_string),
-                };
-                if take(&shown) {
+            let shown = Shown {
+                links: strings("links"),
+                downloads: strings("downloads"),
+                text: strings("shown"),
+                title: sent["title"].as_str().map(str::to_string),
+            };
+            if shown != offered {
+                offered = shown;
+                if take(&offered) {
                     return Ok(Outcome::Listed);
                 }
             }
@@ -997,7 +1037,8 @@ pub(crate) fn mark_closed_cleanly(profile: &std::path::Path) {
 }
 
 fn wait_for_endpoint(browser: &mut Browser, port: u16) -> Result<String, String> {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(20);
     let mut exited = None;
     while Instant::now() < deadline {
         if exited.is_none()
@@ -1005,7 +1046,10 @@ fn wait_for_endpoint(browser: &mut Browser, port: u16) -> Result<String, String>
         {
             exited = Some((status, Instant::now()));
         }
-        if let Some(url) = version(port)
+        // A blocking connect made just before the local listener opens
+        // can take half a second on Windows. Retry only the initial local
+        // connection promptly. Keep normal reads and the overall deadline.
+        if let Some(url) = version_with_timeout(port, Duration::from_millis(40))
             .as_ref()
             .and_then(|v| v["webSocketDebuggerUrl"].as_str())
         {
@@ -1018,7 +1062,12 @@ fn wait_for_endpoint(browser: &mut Browser, port: u16) -> Result<String, String>
                 "the browser exited at start ({status}), and nothing opened DevTools on its port"
             ));
         }
-        std::thread::sleep(Duration::from_millis(150));
+        let pause = if started.elapsed() < Duration::from_secs(1) {
+            20
+        } else {
+            150
+        };
+        std::thread::sleep(Duration::from_millis(pause));
     }
     Err("the browser did not open DevTools in time".into())
 }
@@ -1094,8 +1143,13 @@ fn answered_for(
 /// `GET /json/version`, in plain HTTP/1.1: the browser's name
 /// (`Browser`) and its `webSocketDebuggerUrl`.
 fn version(port: u16) -> Option<Value> {
+    version_with_timeout(port, Duration::from_secs(2))
+}
+
+fn version_with_timeout(port: u16, timeout: Duration) -> Option<Value> {
     use std::io::{Read, Write};
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
     stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
     write!(
         stream,
@@ -1222,6 +1276,8 @@ fn clearance(cdp: &mut Cdp, url: &str, session: Option<&str>) -> Option<Vec<Stri
 struct Cdp {
     ws: WebSocket<MaybeTlsStream<TcpStream>>,
     next: u64,
+    /// A newly parsed document may already have handed off its links.
+    document_ready: bool,
     /// Keeps the page on its site ([`Cdp::keep_to_site`]).
     keep: Option<Keep>,
     /// The file the page's site answered with instead of a page, which the
@@ -1232,6 +1288,7 @@ struct Cdp {
     /// The walk of a page on a site Haul has no code for ([`Pass::walk`]),
     /// which decides where its main frame may go.
     walk: Option<Walker>,
+    walk_phase: Option<&'static str>,
     /// Where the walked page went on a site Haul has code for, refused so
     /// Haul goes on from there itself ([`Outcome::LedTo`]).
     led_to: Option<String>,
@@ -1292,15 +1349,17 @@ impl Cdp {
     fn connect(endpoint: &str) -> Result<Self, String> {
         let (ws, _) = tungstenite::connect(endpoint).map_err(|e| format!("DevTools: {e}"))?;
         if let MaybeTlsStream::Plain(stream) = ws.get_ref() {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
         }
         Ok(Self {
             ws,
             next: 0,
+            document_ready: false,
             keep: None,
             download: None,
             refused: 0,
             walk: None,
+            walk_phase: None,
             led_to: None,
             frame: None,
             world: None,
@@ -1353,6 +1412,10 @@ impl Cdp {
     /// Answers an event that waits for one: a paused navigation, let go or
     /// refused ([`Cdp::keep_to_site`]); and notes the first page's load.
     fn on_event(&mut self, event: &Value) {
+        if event["method"] == "Page.domContentEventFired" {
+            self.document_ready = true;
+            return;
+        }
         // A dialog a page's script opens (an advert's alert, an "are you
         // sure" on leaving) freezes the page until it is answered, and every
         // question to the page with it: answered at once.
@@ -1425,12 +1488,16 @@ impl Cdp {
                     // Haul goes on itself.
                     Some(walk) if elsewhere => {
                         let real = hosts::real(url);
-                        if hosts::walk_ends_at(&real) && !hosts::names_a_file(url) {
+                        if !walk.may_leave(Instant::now()) {
+                            // A late unsolicited navigation is still an ad
+                            // candidate if it imitates a file or a known host.
+                            true
+                        } else if hosts::walk_ends_at(&real) && !hosts::names_a_file(url) {
                             tracing::info!(item = %keep.item, url = %real, "the walked page leads to a site Haul knows");
                             self.led_to = Some(real.into_owned());
                             true
                         } else {
-                            !walk.may_leave(Instant::now())
+                            false
                         }
                     }
                     Some(_) => false,
@@ -1442,7 +1509,7 @@ impl Cdp {
                 // Going to another site for a file (a host's download server,
                 // a CDN) is the file, whichever site the page is on: Haul
                 // takes it, and the page stays where it is.
-                if refuse && hosts::names_a_file(url) {
+                if refuse && self.walk.is_none() && hosts::names_a_file(url) {
                     tracing::info!(url, "the page went on to a file on another site");
                     self.download = Some(Download {
                         url: url.to_string(),
@@ -1487,6 +1554,12 @@ impl Cdp {
                     if let Ok(event) = serde_json::from_str::<Value>(text.as_str()) {
                         if event.get("method").is_some() {
                             self.on_event(&event);
+                            if self.document_ready
+                                || self.download.is_some()
+                                || self.led_to.is_some()
+                            {
+                                return;
+                            }
                         } else {
                             self.heard.answer(&event);
                         }
@@ -1729,6 +1802,7 @@ const LIST_DOWNLOADS: &str = r#"(() => {
   return all.flatMap((el, at) => {
     const text = words(el);
     if (!says.test(text) || not.test(text) || text.length > 60) return [];
+    if (el.closest('[rel~="sponsored" i]')) return [];
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') return [];
     if (!el.offsetParent || floats(el) || offSite(el)) return [];
     const box = el.getBoundingClientRect();
@@ -1811,6 +1885,14 @@ fn click_at(cdp: &mut Cdp, s: Option<&str>, x: f64, y: f64) -> Result<(), String
 /// another site. `null` while the page loads.
 const WALK_STEPS: &str = r#"(() => {
   if (document.readyState === 'loading') return null;
+  // Do not immediately click the first button of an unfinished listing.
+  // This world belongs to the pass and is reset on navigation.
+  if (document.querySelector('.dl-wraps-item[aria-busy="true" i], .download-links[aria-busy="true" i]')) {
+    globalThis.listingStarted ??= performance.now();
+    if (performance.now() - globalThis.listingStarted < 2400) return null;
+  } else {
+    delete globalThis.listingStarted;
+  }
   const GO = /\b(continue|get\s*(the\s*|your\s*)?link|go\s*to\s*(the\s*|your\s*)?(link|url|download)|skip\s*ad|verify|proceed|click\s*here|unlock|open\s*link|i'?m?\s*(am\s*)?not\s*a\s*robot|generate|show\s*link|visit\s*link|get\s*url|download|weiter|fortfahren|continuer|suivant|continuar|siguiente|continua|avanti|prosegui|t[ée]l[ée]charger|herunterladen|descargar|scarica(re)?|baixar)\b|далее|продолжить|скачать|继续|下一步|下载|ダウンロード/i;
   // Words that are a step only as the whole label.
   const ALONE = /^\W*(go|next|link|skip|human|start)\W*$/i;
@@ -1837,11 +1919,35 @@ const WALK_STEPS: &str = r#"(() => {
     });
   };
   const all = [...document.querySelectorAll('button, input[type=submit], input[type=button], a, [role=button], [onclick]')];
+  // A comment form can have a permanently empty response even when a
+  // separate form is ready to download. Only trust an explicit download
+  // submitter with a distinct native form owner, including form="...".
+  // A page-wide challenge or an ambiguous button still has to wait.
+  const pending = new Set();
+  for (const field of document.querySelectorAll('[name=cf-turnstile-response], [name=g-recaptcha-response], [name=h-captcha-response], [name=cutcaptcha-response]')) {
+    if (!field.value) pending.add(field.form || null);
+  }
+  const targets = new Set();
+  const published = new Set();
   const steps = all.flatMap((el, at) => {
+    const passive = pending.size && el.tagName === 'A';
+    if (pending.size && !passive && (pending.has(null) || !el.form || pending.has(el.form) || el.type !== 'submit')) return [];
     const text = words(el).slice(0, 50);
-    if (!text || text.length > 40 || text.split(' ').length > 6 || AD.test(text) || !shown(el)) return [];
-    if (!GO.test(text) && !ALONE.test(text)) return [];
-    if (el.disabled || el.getAttribute('aria-disabled') === 'true' || /\bdisabled\b/.test(el.className)) return [];
+    if (text.length > 40 || text.split(' ').length > 6 || AD.test(text)) return [];
+    if (pending.size && !passive && !/^(?:download(?: file)?|get (?:the |your )?link|scarica(?: file)?)$/i.test(text)) return [];
+    if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true' || /\bdisabled\b/.test(el.className)) return [];
+    if (el.closest('[rel~="sponsored" i]')) return [];
+    const named = GO.test(text) || ALONE.test(text);
+    const icon = !text && el.matches('button, [role=button]') && el.querySelector('svg, img');
+    if ((!named && !icon) || !shown(el)) return [];
+    // Read a single literal destination, without executing the handler.
+    // Extra statements, concatenation and unrelated picture buttons give
+    // no evidence. Rust checks the destination host before taking it.
+    const handler = el.getAttribute('onclick') || '';
+    const target = handler.match(/^\s*(?:window\.)?location(?:\.href)?\s*=\s*(['"])(https?:\/\/[^'"\\\s]+)\1\s*;?\s*$/i)
+      || handler.match(/^\s*(?:window\.)?(?:open|location\.assign)\(\s*(['"])(https?:\/\/[^'"\\\s]+)\1\s*(?:,\s*['"]_blank['"]\s*)?\)\s*;?\s*$/i);
+    if (target && !passive) targets.add(target[2]);
+    if (!named) return [];
     let leads = null;
     const href = el.tagName === 'A' ? el.getAttribute('href') || '' : '';
     if (href && !/^(#|javascript:)/i.test(href)) {
@@ -1849,6 +1955,12 @@ const WALK_STEPS: &str = r#"(() => {
         const to = new URL(href, location.href);
         if (/^https?:$/.test(to.protocol) && site(to.hostname) !== site(location.hostname)) leads = to.href;
       } catch {}
+    }
+    // Keep an already published destination readable without making
+    // the anchor a click candidate while a challenge is pending.
+    if (passive) {
+      if (leads) published.add(leads);
+      return [];
     }
     // A link in the page's text that goes to another page is the page's
     // own (an article's title, "Continue reading"), whatever its words.
@@ -1858,8 +1970,10 @@ const WALK_STEPS: &str = r#"(() => {
     return [{ key: `${at} ${text}`, text, leads, rank, plain }];
   });
   steps.sort((a, b) => a.rank - b.rank);
-  const waits = [...document.querySelectorAll('[name=cf-turnstile-response], [name=g-recaptcha-response], [name=h-captcha-response], [name=cutcaptcha-response]')].some((e) => !e.value);
-  return { url: location.href, waits, steps };
+  const waits = pending.size > 0 && !steps.length;
+  const pageWide = pending.has(null);
+  return { url: location.href, waits, steps, targets: [...targets], published: [...published],
+    pendingForms: pending.size - Number(pageWide), pageWide };
 })()"#;
 
 /// Brings the step keyed `KEY` ([`WALK_STEPS`]) into view, keeps what it
@@ -1873,7 +1987,7 @@ const WALK_STEP_AT: &str = r#"((key) => {
   const el = document.querySelectorAll('button, input[type=submit], input[type=button], a, [role=button], [onclick]')[at];
   const words = (e) => (e.innerText || e.value || e.getAttribute('aria-label') || e.title || '').trim().replace(/\s+/g, ' ');
   if (!el || `${at} ${words(el).slice(0, 50)}` !== key) return null;
-  const form = el.closest('form');
+  const form = el.form || el.closest('form');
   if (form && form.target && form.target !== '_self') form.target = '_self';
   const link = el.closest('a[target]');
   if (link) link.target = '_self';
@@ -1940,12 +2054,40 @@ fn walk(cdp: &mut Cdp, s: Option<&str>, p: &Pass<'_>) -> Option<Outcome> {
     // host and any of them may be gone. A page read for its links hands
     // over every link it shows instead ([`Pass::take_links`]).
     let mut known: Vec<String> = Vec::new();
-    for to in steps.iter().filter_map(|s| s.leads.as_ref()) {
-        if hosts::walk_ends_at(to) && !known.contains(to) {
-            known.push(to.clone());
+    if !waits {
+        for raw in seen["targets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            let target = hosts::real(raw);
+            if hosts::walk_ends_at(&target)
+                && tauri::Url::parse(&target)
+                    .is_ok_and(|u| u.path().len() > 1 || u.query().is_some())
+                && !known.iter().any(|k| k == target.as_ref())
+            {
+                known.push(target.into_owned());
+            }
         }
     }
-    if !known.is_empty() && p.take_links.is_none() {
+    let explicit = !known.is_empty();
+    let published = seen["published"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    for raw in steps
+        .iter()
+        .filter_map(|s| s.leads.as_deref())
+        .chain(published)
+    {
+        let to = hosts::real(raw);
+        if hosts::walk_ends_at(&to) && !known.iter().any(|k| k == to.as_ref()) {
+            known.push(to.into_owned());
+        }
+    }
+    if !known.is_empty() && (p.take_links.is_none() || explicit) {
         return Some(Outcome::LedTo(known));
     }
     let next = cdp
@@ -1959,6 +2101,21 @@ fn walk(cdp: &mut Cdp, s: Option<&str>, p: &Pass<'_>) -> Option<Outcome> {
         }
         haul_core::debug::emit("pass", signal);
     };
+    // Emit transitions only. The interval until the next event is an
+    // estimate from browser observations, not a site's advertised timer.
+    let phase = match next {
+        Next::Wait if waits => "captcha",
+        Next::Wait if steps.is_empty() => "no_step",
+        Next::Wait => "step_visible",
+        Next::Press(_) => "press",
+        Next::Reload => "reload",
+        Next::Over => "over",
+    };
+    if cdp.walk_phase.replace(phase) != Some(phase) {
+        let pending_forms = seen["pendingForms"].as_u64().unwrap_or_default();
+        let page_wide = seen["pageWide"].as_bool().unwrap_or_default();
+        tracing::debug!(item = %p.item, phase, choices = steps.len(), pending_forms, page_wide, "walk phase");
+    }
     match next {
         Next::Wait => None,
         Next::Over => {
