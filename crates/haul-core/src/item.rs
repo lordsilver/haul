@@ -276,6 +276,10 @@ pub(crate) struct Item {
     /// Mirrors that need a person before they can be used.
     #[serde(skip)]
     pub manual_urls: BTreeSet<String>,
+    /// Mirrors in `manual_urls` whose out-of-sight browser pass already wanted
+    /// a person during this round, so other passable mirrors still get a turn.
+    #[serde(skip)]
+    pub page_tried: BTreeSet<String>,
     /// Pages the desktop app opened out of sight only to learn what this
     /// file, not started, is ([`crate::Engine::looks_up`]), which told
     /// nothing: not opened for that again until a restart.

@@ -229,6 +229,9 @@ pub struct Pass<'a> {
     /// let to another site only as a press's doing, until it shows links
     /// Haul takes, hands over a file or reaches a site Haul knows.
     pub walk: bool,
+    /// Force the off-screen window mode even when headless mode is default
+    /// (used to retry a Cloudflare Turnstile page that stalled headless).
+    pub force_offscreen: bool,
 }
 
 /// Offered a page's addresses; true once it took some.
@@ -288,7 +291,7 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
         // "Restore pages" bubble behind for the next one.
         "--hide-crash-restore-bubble".into(),
     ];
-    let headless = headless();
+    let headless = !p.force_offscreen && headless();
     if headless {
         args.push("--headless=new".into());
     }
@@ -2499,6 +2502,7 @@ mod drive_tests {
             keep_to_site: false,
             hand_clearance: false,
             walk: false,
+            force_offscreen: false,
         }
     }
 

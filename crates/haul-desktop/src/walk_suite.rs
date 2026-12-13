@@ -948,6 +948,7 @@ fn walk_one(
         keep_to_site: true,
         hand_clearance: false,
         walk: true,
+        force_offscreen: false,
     });
     let took = started.elapsed().as_secs_f32();
     let taken = haul_core::lock::held(&taken).clone();

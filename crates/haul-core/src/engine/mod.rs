@@ -2993,6 +2993,7 @@ impl Engine {
             ItemAction::RetryManual => {
                 it.queue_if_idle();
                 it.manual_urls.clear();
+                it.page_tried.clear();
                 it.page = PageTurn::InTurn;
                 it.told_person = false;
                 it.unread = false;
@@ -3349,6 +3350,7 @@ impl Engine {
                 it.told_person = false;
                 it.page = PageTurn::InTurn;
                 it.manual_urls.clear();
+                it.page_tried.clear();
                 it.reset_retries();
                 it.failed.clear();
                 it.not_before = None;
@@ -3768,6 +3770,7 @@ fn mark_unwrapped(
     row.pre_for = None;
     row.manual = false;
     row.manual_urls.clear();
+    row.page_tried.clear();
     row.failed.clear();
     row.not_before = None;
 }

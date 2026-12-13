@@ -192,11 +192,14 @@ impl Engine {
             .values()
             .filter(|it| it.status == Status::Captcha)
             .filter_map(|it| {
-                let page = it
+                let mut passable = it
                     .mirrors
                     .iter()
-                    .filter(|m| it.manual_urls.contains(m.as_str()))
-                    .find(|m| passes_now(m))?;
+                    .filter(|m| it.manual_urls.contains(m.as_str()) && passes_now(m));
+                let page = passable
+                    .clone()
+                    .find(|m| !it.page_tried.contains(m.as_str()))
+                    .or_else(|| passable.next())?;
                 Some(Waiting {
                     id: it.id.clone(),
                     page: page.url.clone(),

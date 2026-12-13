@@ -343,9 +343,16 @@ impl Engine {
                     if !(self.pages_pass() && st.passes(url)) {
                         drop_tentative_row(&mut st, id, "wants a person");
                     }
+                    let passes = self.pages_pass() && st.passes(url);
                     if let Some(it) = st.items.get_mut(id) {
                         drop_used_pre(it, url);
                         it.manual_urls.insert(url.to_string());
+                        if passes
+                            && !it.page_tried.contains(url)
+                            && it.page == crate::item::PageTurn::WithPerson
+                        {
+                            it.page = crate::item::PageTurn::InTurn;
+                        }
                         it.set_error(message, Trouble::Needs(need));
                         it.status = Status::Queued;
                     }

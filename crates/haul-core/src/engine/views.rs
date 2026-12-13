@@ -282,7 +282,7 @@ pub(super) fn items(
             None if says => it.error_shown.clone(),
             None => String::new(),
         };
-        it.again = if it.status == RowState::Captcha {
+        it.again = if matches!(it.status, RowState::Captcha | RowState::Waiting) {
             it.retry_in
         } else {
             0
