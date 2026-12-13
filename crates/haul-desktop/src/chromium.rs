@@ -1469,7 +1469,7 @@ fn set_up(
     let _ = cdp.call("Network.enable", json!({}), s);
     // Drop well-known ad, pop-under, and tracker networks directly inside
     // Chromium's network stack (zero DevTools round-trips).
-    if haul_core::adblock::enabled() {
+    if haul_core::adblock::enabled() && !haul_core::adblock::quiet() {
         let _ = cdp.call(
             "Network.setBlockedURLs",
             json!({ "urls": haul_core::adblock::BLOCKED_URL_PATTERNS }),
@@ -2081,7 +2081,27 @@ impl Cdp {
                     rtype,
                     req_method,
                 );
-                let (method, params) = if blocked {
+                let (method, params) = if blocked && haul_core::adblock::quiet() {
+                    // Answered, empty, rather than failed: a page that
+                    // checks whether its ads loaded finds they did.
+                    let kind = match rtype {
+                        "Script" => "application/javascript",
+                        "Subdocument" => "text/html",
+                        _ => "text/plain",
+                    };
+                    (
+                        "Fetch.fulfillRequest",
+                        json!({
+                            "requestId": p["requestId"],
+                            "responseCode": 200,
+                            "responseHeaders": [
+                                { "name": "Content-Type", "value": kind },
+                                { "name": "Access-Control-Allow-Origin", "value": "*" },
+                            ],
+                            "body": "",
+                        }),
+                    )
+                } else if blocked {
                     (
                         "Fetch.failRequest",
                         json!({ "requestId": p["requestId"], "errorReason": "BlockedByClient" }),

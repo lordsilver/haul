@@ -201,6 +201,13 @@ pub fn enabled() -> bool {
     std::env::var("HAUL_ADBLOCK").as_deref() != Ok("off")
 }
 
+/// Whether an ad's request is answered empty instead of failed
+/// (`HAUL_ADBLOCK=quiet`), and no address is refused outright, so a page
+/// checking that its ads loaded finds they did.
+pub fn quiet() -> bool {
+    std::env::var("HAUL_ADBLOCK").as_deref() == Ok("quiet")
+}
+
 /// Puts an engine made of `rules` (filter list lines) in effect, as a test
 /// does to pass pages with blocking on.
 pub fn load_rules(rules: &str) {
