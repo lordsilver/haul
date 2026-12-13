@@ -40,7 +40,10 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         )
         .await
         {
-            Some(imp) if !super::generic::challenged(&imp.headers) => (imp.status, imp.headers),
+            Some(imp) if !super::generic::challenged(&imp.headers) => {
+                cx.http.gates_on_handshake(&endpoint);
+                (imp.status, imp.headers)
+            }
             _ => return Err(super::generic::guarded_by(url, r).await),
         }
     } else {

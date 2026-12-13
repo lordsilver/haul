@@ -18,6 +18,58 @@ pub struct Http {
     /// check a browser passed: Cloudflare's clearance holds only with the user
     /// agent it was given to. Applied per request on the shared client pools.
     pub(super) as_browser: Arc<Mutex<HashMap<String, (String, reqwest::header::HeaderValue)>>>,
+    /// Sites (by [`site_of`]) that turned these clients' TLS handshake away
+    /// with Cloudflare's check and let a browser's through: their files are
+    /// asked for with a browser's handshake first ([`Http::send_file`]).
+    pub(super) gated: Arc<Mutex<HashSet<String>>>,
+}
+
+impl Http {
+    /// Notes that `url`'s site let a browser's handshake through where it
+    /// turned these clients away: its files are asked for so.
+    pub(super) fn gates_on_handshake(&self, url: &str) {
+        crate::lock::held(&self.gated).insert(site_of(url));
+    }
+
+    /// Sends `request`, built on [`Http::client`], for a file. A site that
+    /// turns this client away with Cloudflare's check (by its TLS handshake:
+    /// it holds no clearance a browser handed over) is asked again with a
+    /// browser's handshake, and from then on with that first. The answer is
+    /// the browser handshake's when it got past the check, else this one's.
+    pub async fn send_file(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> reqwest::Result<reqwest::Response> {
+        let (client, request) = request.build_split();
+        let request = request?;
+        let site = site_of(request.url().as_str());
+        let cleared = crate::lock::held(&self.as_browser).contains_key(&site);
+        let gated = !cleared && crate::lock::held(&self.gated).contains(&site);
+        if gated
+            && let Some(answer) = super::impersonate::send(self.proxy.as_deref(), &request).await
+        {
+            return Ok(answer);
+        }
+        let again = request.try_clone();
+        let answer = client.execute(request).await?;
+        if cleared || gated || !super::generic::challenged(answer.headers()) {
+            return Ok(answer);
+        }
+        let Some(again) = again else {
+            return Ok(answer);
+        };
+        match super::impersonate::send(self.proxy.as_deref(), &again).await {
+            Some(other) if !super::generic::challenged(other.headers()) => {
+                tracing::info!(
+                    site,
+                    "the site lets a browser's handshake through: files from it are asked for so"
+                );
+                crate::lock::held(&self.gated).insert(site);
+                Ok(other)
+            }
+            _ => Ok(answer),
+        }
+    }
 }
 
 impl Http {
@@ -38,6 +90,7 @@ impl Http {
             jar,
             proxy: proxy.map(str::to_string),
             as_browser: Arc::default(),
+            gated: Arc::default(),
         })
     }
 

@@ -579,7 +579,7 @@ impl Engine {
         let (request, ask) = self.ask(id, entry, host, http, have)?;
         // Counted from the request to the end of the transfer.
         let _serving = Serving::start(self, host, exit);
-        let resp = or_cancel(cancel, request.send()).await??;
+        let resp = or_cancel(cancel, http.send_file(request)).await??;
         let hashing = match self
             .answer(id, (host, exit), http, &part, &ask, resp)
             .await?
