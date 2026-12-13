@@ -1,0 +1,35 @@
+   Compiling haul-desktop v0.12.10 (haul\crates\haul-desktop)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.11s
+     Running unittests src\main.rs (target\debug\build\haul-desktop/d8326b2d6c718c7b\out\haul_desktop-d8326b2d6c718c7b.exe)
+
+running 1 test
+
+walk suite, in HAUL_CHROMIUM, 33 s in all; the browser's start and stop 0.4 s; 43.1 s the walks' own:
+        ok    1.9 s   1 s its pages    0.5 s the walk  (limit  5 s and the browser)  a listing delivered in batches beside a sponsored file address
+        ok    3.8 s   0 s its pages    3.4 s the walk  (limit  5 s and the browser)  a listing delivered in batches with a stale busy flag
+        ok    2.6 s   0 s its pages    2.2 s the walk  (limit  6 s and the browser)  four successive buttons on the same page
+        ok    0.9 s   0 s its pages    0.5 s the walk  (limit 15 s and the browser)  two sites, a press each
+        ok    0.6 s   0 s its pages    0.2 s the walk  (limit 15 s and the browser)  an ad's layer over the button, and a pop-under on every click
+        ok    0.5 s   0 s its pages    0.1 s the walk  (limit 15 s and the browser)  a cookie dialog that swallows clicks outside it
+        ok   10.3 s   8 s its pages    1.9 s the walk  (limit 25 s and the browser)  countdowns, and a step at the foot of a long page
+        ok    6.8 s   5 s its pages    1.4 s the walk  (limit 20 s and the browser)  a step whose script loads late, in a link around a block
+        ok    3.8 s   3 s its pages    0.4 s the walk  (limit 18 s and the browser)  a captcha that answers itself, needed by the next page
+        ok   21.8 s   1 s its pages   20.4 s the walk  (limit 40 s and the browser)  a captcha that stalls until its page is loaded again
+        ok   21.8 s  21 s its pages    0.4 s the walk  (limit 35 s and the browser)  an ad that sends the tab away during a countdown
+        ok    7.0 s   6 s its pages    0.6 s the walk  (limit 20 s and the browser)  an article's own links that read like steps
+        ok    0.4 s   0 s its pages    0.0 s the walk  (limit 15 s and the browser)  an advert's dialog that freezes the page
+        ok    1.5 s   0 s its pages    1.1 s the walk  (limit 15 s and the browser)  steps in other languages
+        ok    0.6 s   0 s its pages    0.2 s the walk  (limit 12 s and the browser)  a mirror index whose list opens in a new tab, from a release
+        ok    0.8 s   0 s its pages    0.4 s the walk  (limit 12 s and the browser)  a mirror index whose list opens in a new tab, added on its own
+        ok    0.4 s   0 s its pages    0.0 s the walk  (limit 10 s and the browser)  a last page that links where it leads
+        ok    3.7 s   3 s its pages    0.3 s the walk  (limit 15 s and the browser)  a file's page on a host Haul has no code for
+        ok   14.6 s   6 s its pages    8.2 s the walk  (limit 30 s and the browser)  a checkbox under an advert's frame, then a jigsaw
+        ok    0.4 s   0 s its pages    0.0 s the walk  (limit 10 s and the browser)  a step that is only a picture
+        ok    0.4 s   0 s its pages    0.0 s the walk  (limit 10 s and the browser)  a picture ad beside a download opening a new tab
+        ok    1.0 s   0 s its pages    0.6 s the walk  (limit 10 s and the browser)  a download section populated after page load
+        ok    3.5 s   3 s its pages    0.1 s the walk  (limit 20 s and the browser)  a check page that starts over when its fields are looked up
+
+test chromium::walk_suite::every_scenario_is_walked_to_where_it_leads ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 25 filtered out; finished in 33.69s
+

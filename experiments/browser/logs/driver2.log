@@ -1,0 +1,4 @@
+{"name":"Playwright Edge","cold":[460,457,442,432,480],"warm":[105,93,102,89,85],"checks":{"icon-popup":89,"late-section":622,"batches":1151},"version":"159.0.4402.55","medianCold":457,"medianWarm":93}
+{"name":"Puppeteer Chrome","cold":[334,343,321,329,317],"warm":[63,61,75,77,67],"checks":{"icon-popup":66,"late-section":607,"batches":1130},"version":"Chrome/158.0.8127.108","medianCold":329,"medianWarm":67}
+{"name":"Playwright Firefox","cold":[1291,1043,1035,1023,1039],"warm":[553,177,130,139,149],"checks":{"icon-popup":140,"late-section":655,"batches":1188},"version":"162.0","medianCold":1039,"medianWarm":149}
+{"name":"Playwright Chrome","cold":[299,302,299,303,289],"warm":[123,85,127,79,77],"checks":{"icon-popup":80,"late-section":628,"batches":1149},"version":"158.0.8127.108","medianCold":299,"medianWarm":85}

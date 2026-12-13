@@ -93,6 +93,57 @@ pub fn detect(page: &str) -> Option<Gate> {
     first_marked(&markup(&page)).or_else(|| first_marked(&page))
 }
 
+/// What a generic page tells us before a browser has rendered it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageGate {
+    Known(Gate),
+    /// The page mentions a provider but may have an independent download.
+    Unconfirmed,
+}
+
+/// A site-wide script, example in a comment or compatibility field alone
+/// does not establish that the download needs a person. With several forms
+/// the browser can establish which controls actually belong together.
+pub(super) fn on_page(page: &str) -> Option<PageGate> {
+    use lol_html::{HtmlRewriter, Settings, element};
+    let gate = detect(page)?;
+    if !matches!(gate, Gate::Recaptcha | Gate::Hcaptcha) {
+        return Some(PageGate::Known(gate));
+    }
+    let mut forms = 0;
+    let mut google = false;
+    let mut hcaptcha = false;
+    let settings = Settings::new()
+        .append_element_content_handler(element!("form", |_| {
+            forms += 1;
+            Ok(())
+        }))
+        .append_element_content_handler(element!(
+            ".g-recaptcha, iframe[src*='/recaptcha/']",
+            |_| {
+                google = true;
+                Ok(())
+            }
+        ))
+        .append_element_content_handler(element!(
+            ".h-captcha, iframe[src*='hcaptcha.com/']",
+            |_| {
+                hcaptcha = true;
+                Ok(())
+            }
+        ));
+    let mut reader = HtmlRewriter::new(settings, |_: &[u8]| {});
+    let parsed = reader
+        .write(page.as_bytes())
+        .and_then(|_| reader.end())
+        .is_ok();
+    Some(match (parsed && forms <= 1, google, hcaptcha) {
+        (true, true, false) => PageGate::Known(Gate::Recaptcha),
+        (true, false, true) => PageGate::Known(Gate::Hcaptcha),
+        _ => PageGate::Unconfirmed,
+    })
+}
+
 /// [`detect`] for a page Haul read itself, not in a browser: the gate only
 /// when one gate alone is marked (in its markup, else anywhere in it). A
 /// page that marks several is "a gate" until a browser says which it shows,
@@ -171,6 +222,28 @@ fn markup(page: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generic_pages_distinguish_widgets_from_shared_scripts_and_other_forms() {
+        for page in [
+            "<!-- <div class='g-recaptcha'></div> -->",
+            "<script>if (window.grecaptcha) showDownload()</script>",
+            "<script src='https://js.hcaptcha.com/1/api.js'></script>",
+            "<form><div class='h-captcha'></div></form><form><button>Download</button></form>",
+        ] {
+            assert_eq!(on_page(page), Some(PageGate::Unconfirmed), "{page}");
+        }
+        assert_eq!(
+            on_page(
+                "<div class='h-captcha'></div><textarea name='g-recaptcha-response'></textarea>"
+            ),
+            Some(PageGate::Known(Gate::Hcaptcha))
+        );
+        assert_eq!(
+            on_page("<iframe src='https://www.google.com/recaptcha/api2/anchor'></iframe>"),
+            Some(PageGate::Known(Gate::Recaptcha))
+        );
+    }
 
     #[test]
     fn each_gate_is_known_by_its_own_marks() {

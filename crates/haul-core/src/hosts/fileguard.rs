@@ -30,13 +30,10 @@ static CSRF: LazyLock<Regex> =
 /// Where the page's widget fetches its challenge.
 static CHALLENGE_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)<altcha-widget\s[^>]*challengeurl="([^"]+)""#).unwrap());
-static ANCHOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)<a\s[^>]*>"#).unwrap());
 /// The vault's name, above its links.
 static TITLE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)class="folder-title"[^>]*>\s*<h1[^>]*>(.*?)</h1>"#).unwrap()
 });
-static HREF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\shref="([^"]+)""#).unwrap());
-
 /// The proof-of-work challenge, as the page's `altcha_challenge.php` sends it.
 #[derive(Deserialize)]
 struct Challenge {
@@ -101,15 +98,19 @@ fn unhex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// The links on the solved page: every anchor marked as a target.
+/// The links on the solved page, in order, without the site's navigation.
 fn target_links(html: &str) -> Vec<String> {
     let mut seen = HashSet::new();
-    ANCHOR
-        .find_iter(html)
-        .filter(|tag| tag.as_str().contains("target-link"))
-        .filter_map(|tag| HREF.captures(tag.as_str()))
-        .map(|href| href[1].replace("&amp;", "&"))
-        .filter(|url| url.starts_with("http") && seen.insert(url.clone()))
+    super::html_links::vault(html)
+        .into_iter()
+        .map(|link| {
+            if link.starts_with("//") {
+                format!("https:{link}")
+            } else {
+                link
+            }
+        })
+        .filter(|url| super::is_http(url) && seen.insert(url.clone()))
         .collect()
 }
 
@@ -315,6 +316,35 @@ mod tests {
             Some("Other.Set & more")
         );
         assert_eq!(title("<h1>Elsewhere</h1>"), None);
+    }
+
+    #[test]
+    fn plain_list_items_are_targets_too() {
+        let html = r#"<a href="https://ads.example/banner">Ad</a>
+            <ul class="list-group">
+              <li class="list-group-item"> <a href="https://1fichier.com/?abc&amp;af=12">1</a></li>
+              <li class="list-group-item"><a href='https://1fichier.com/?def'>2</a></li>
+              <li class="list-group-item"><a href="/login">Login</a></li>
+            </ul>"#;
+        assert_eq!(
+            target_links(html),
+            [
+                "https://1fichier.com/?abc&af=12",
+                "https://1fichier.com/?def"
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_vault_links_keep_order_and_ignore_commented_entries() {
+        let html = r#"<li class='list-group-item'><span>
+            <a href=//files.example/one>first</a></span></li>
+            <!-- <a class='target-link' href='https://stale.example/old'>old</a> -->
+            <a class='target-link' data-url="https://files.example/two">second</a>"#;
+        assert_eq!(
+            target_links(html),
+            ["https://files.example/one", "https://files.example/two"]
+        );
     }
 
     #[test]

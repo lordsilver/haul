@@ -56,6 +56,37 @@ struct Scenario {
 
 const SCENARIOS: &[Scenario] = &[
     Scenario {
+        name: "a listing delivered in batches beside a sponsored file address",
+        start: "index.localhost/batches",
+        lists: true,
+        expect: Expect::Listed(&[
+            "https://short.example/first",
+            "https://short.example/second",
+            "https://short.example/third",
+        ]),
+        floor: 1,
+        within: 5,
+        gap: false,
+    },
+    Scenario {
+        name: "a listing delivered in batches with a stale busy flag",
+        start: "index.localhost/stale",
+        lists: true,
+        expect: Expect::Listed(&["https://short.example/first"]),
+        floor: 0,
+        within: 5,
+        gap: false,
+    },
+    Scenario {
+        name: "four successive buttons on the same page",
+        start: "short.localhost/successive",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/steps001"]),
+        floor: 0,
+        within: 6,
+        gap: false,
+    },
+    Scenario {
         name: "two sites, a press each",
         start: "short.localhost/plain",
         lists: true,
@@ -98,6 +129,42 @@ const SCENARIOS: &[Scenario] = &[
         expect: Expect::LedTo(&["https://pixeldrain.com/u/latescript"]),
         floor: 5,
         within: 20,
+        gap: false,
+    },
+    Scenario {
+        name: "a captcha on a separate form leaves the download available",
+        start: "short.localhost/separate",
+        lists: false,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/ready001"]),
+        floor: 0,
+        within: 8,
+        gap: false,
+    },
+    Scenario {
+        name: "a captcha on a separate form cannot free the protected download",
+        start: "short.localhost/attached",
+        lists: false,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/attached1"]),
+        floor: 2,
+        within: 10,
+        gap: false,
+    },
+    Scenario {
+        name: "a published link stays readable beside an unrelated captcha",
+        start: "short.localhost/published",
+        lists: false,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/shown001"]),
+        floor: 0,
+        within: 8,
+        gap: false,
+    },
+    Scenario {
+        name: "a page-wide captcha still waits before downloading a file",
+        start: "files.localhost/page-wide",
+        lists: false,
+        expect: Expect::File("/get/archive.part1.rar"),
+        floor: 2,
+        within: 10,
         gap: false,
     },
     Scenario {
@@ -212,8 +279,26 @@ const SCENARIOS: &[Scenario] = &[
         lists: true,
         expect: Expect::LedTo(&["https://pixeldrain.com/u/icononly1"]),
         floor: 0,
-        within: 70,
-        gap: true,
+        within: 10,
+        gap: false,
+    },
+    Scenario {
+        name: "a picture ad beside a download opening a new tab",
+        start: "short.localhost/icon-popup",
+        lists: false,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/abc123"]),
+        floor: 0,
+        within: 10,
+        gap: false,
+    },
+    Scenario {
+        name: "a download section populated after page load",
+        start: "index.localhost/late-section",
+        lists: true,
+        expect: Expect::Listed(&["https://short.example/abc123"]),
+        floor: 0,
+        within: 10,
+        gap: false,
     },
     Scenario {
         name: "a check page that starts over when its fields are looked up",
@@ -330,6 +415,16 @@ const tick = setInterval(() => {{
 </script>"#
         )),
 
+        ("short.localhost", "GET", "/successive") => html(
+            r#"<button id="go">Continue</button><script>
+const go = document.getElementById('go');
+const names = ['Next', 'Generate Link', 'Get Link'];
+go.onclick = () => {
+  if (!names.length) return location.assign('https://pixeldrain.com/u/steps001');
+  go.textContent = names.shift();
+};
+</script>"#,
+        ),
         ("short.localhost", "GET", "/late") => html(
             r#"<title>Short</title><p>Made-up words.</p>
 <a id="start"><p style="margin:9px 0 0 120px;padding:14px 40px;background:#e44;color:#fff;display:inline-block"> Continue...</p></a>
@@ -342,6 +437,32 @@ setTimeout(() => {
 </script>"#,
         ),
 
+        ("short.localhost", "GET", "/published") => html(
+            r#"<form><textarea hidden name="h-captcha-response"></textarea></form>
+<a rel="sponsored" href="https://pixeldrain.com/u/wrong001">Download</a>
+<a href="https://pixeldrain.com/u/shown001">Download</a>"#,
+        ),
+        ("short.localhost", "GET", "/separate") => html(
+            r#"
+<form id="comment" action="/wrong" method="post">
+<textarea hidden name="g-recaptcha-response"></textarea>
+<button onclick="location.href='https://pixeldrain.com/u/wrong001'">Download</button></form>
+<form id="file" action="/ready" method="post"></form>
+<button form="file">Get Link</button>"#,
+        ),
+        ("short.localhost", "POST", "/ready") => html(
+            r#"<button onclick="location.href='https://pixeldrain.com/u/ready001'">Get Link</button>"#,
+        ),
+        ("short.localhost", "GET", "/attached") => html(
+            r#"
+<form action="/wrong"><textarea hidden name="h-captcha-response"></textarea><button>Continue</button></form>
+<input type="hidden" form="file" name="cf-turnstile-response">
+<form id="file" action="/attached" method="post"><button>Download</button></form>
+<script>setTimeout(() => { document.querySelector('[name=cf-turnstile-response]').value = 'made-up-answer'; }, 2000)</script>"#,
+        ),
+        ("short.localhost", "POST", "/attached") => {
+            answered(body, "https://pixeldrain.com/u/attached1")
+        }
         ("short.localhost", "GET", "/captcha") => captcha_page("/captcha", 3000),
         ("short.localhost", "POST", "/captcha") => {
             answered(body, "https://pixeldrain.com/u/captcha001")
@@ -363,6 +484,8 @@ document.getElementById('go').onclick = function () {{
   document.getElementById('t').textContent = 'Please wait 21 seconds...';
   // An ad takes the whole tab, long after the press.
   setTimeout(() => {{ location.href = 'http://ads.localhost:{{P}}/landing'; }}, 18000);
+  setTimeout(() => {{ location.href = 'http://ads.localhost:{{P}}/fake.zip'; }}, 19000);
+  setTimeout(() => {{ location.href = 'https://pixeldrain.com/u/decoy001'; }}, 20000);
   setTimeout(() => {{ document.getElementById('t').textContent = ''; document.getElementById('get').style.display = ''; }}, 21000);
 }};
 </script>"#
@@ -438,6 +561,17 @@ document.addEventListener('click', () => confirm('Leave this made-up page?'), {{
 <a class="btn" style="display:inline-block;padding:10px 30px" href="https://mega.nz/file/abc123#AAAAAAAA">Get Link</a>"#,
         ),
 
+        ("files.localhost", "GET", "/page-wide") => html(
+            r#"<textarea hidden name="h-captcha-response"></textarea>
+<form action="/wrong"><button>Download</button></form>
+<script>setTimeout(() => {
+  document.querySelector('form').onsubmit = () => {
+    location.href = 'http://cdn.localhost:{P}/get/archive.part1.rar';
+    return false;
+  };
+  document.querySelector('textarea').value = 'made-up-answer';
+}, 2000)</script>"#,
+        ),
         ("files.localhost", "GET", "/f/abc123") => html(&format!(
             r#"<title>archive.part1.rar</title><h1>archive.part1.rar</h1><p>3 MB</p>
 <a href="http://ads.localhost:{{P}}/premium" style="display:block">Premium download: high speed</a>
@@ -467,6 +601,33 @@ const tick = setInterval(() => {{
             body: vec![0; 4096],
         },
 
+        ("short.localhost", "GET", "/icon-popup") => html(
+            r#"<button onclick="window.open('https://ads.example/banner','_blank')"><svg width="40" height="24"></svg></button>
+<a rel="sponsored" href="https://pixeldrain.com/u/decoy001">Get Link</a>
+<button onclick="window.open('https://pixeldrain.com/u/abc123','_blank')">Get Link</button>"#,
+        ),
+        ("index.localhost", "GET", "/batches") => html(
+            r#"<a rel="sponsored" href="https://ads.example/banner.zip">https://ads.example/banner.zip</a>
+<div class="download-links" id="list" aria-busy="true">
+<button data-url="https://short.example/first">Download</button></div>
+<script>
+const list = document.getElementById('list');
+setInterval(() => document.title = String(Date.now()), 75);
+setTimeout(() => list.insertAdjacentHTML('beforeend', '<a href="https://short.example/second">Mirror B</a>'), 530);
+setTimeout(() => {
+  list.insertAdjacentHTML('beforeend', '<button data-url="https://short.example/third">Mirror C</button>');
+  list.setAttribute('aria-busy', 'false');
+}, 1050);
+</script>"#,
+        ),
+        ("index.localhost", "GET", "/stale") => html(
+            r#"<div class="download-links" aria-busy="true"><a href="https://short.example/first">Mirror A</a></div>"#,
+        ),
+        ("index.localhost", "GET", "/late-section") => html(
+            r#"<a href="https://ads.example/outside">News</a>
+<div class="download-links"><div><button id="mirror">Mirror A</button></div></div>
+<script>setTimeout(()=>document.getElementById('mirror').dataset.url='https://short.example/abc123',350)</script>"#,
+        ),
         ("short.localhost", "GET", "/icon") => html(
             r#"<title>Short</title>
 <button style="width:120px;height:60px" onclick="location.href='https://pixeldrain.com/u/icononly1'">
@@ -762,12 +923,7 @@ fn walk_one(
     let taken: Mutex<Vec<String>> = Mutex::default();
     // As the engine takes a page's links: those on sites Haul knows.
     let take = |shown: &Shown| {
-        let known: Vec<String> = shown
-            .links
-            .iter()
-            .filter(|l| hosts::walk_ends_at(l))
-            .cloned()
-            .collect();
+        let known = hosts::listed_links(&shown.links.join("\n"), &url, &shown.downloads);
         let took = !known.is_empty();
         if took {
             *haul_core::lock::held(&taken) = known;

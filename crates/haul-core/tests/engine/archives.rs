@@ -54,8 +54,8 @@ async fn a_copy_of_an_archive_on_another_host_becomes_its_backup() {
     );
 }
 
-/// A multi-part archive lists part 1, part 2… on every host: one row per part,
-/// each with every host as a mirror, named after the links that name it.
+/// The host with opaque links lists the parts in reverse. Its metadata
+/// identifies the right mirrors even though both parts have the same size.
 #[tokio::test]
 async fn a_release_in_parts_unwraps_into_one_row_per_part() {
     let t = Setup::new().await;
@@ -67,8 +67,15 @@ async fn a_release_in_parts_unwraps_into_one_row_per_part() {
     engine.add_text("https://fileguard.cc/vault/parts", "Pkg");
     let s = wrapper_settled(&engine, "done").await;
     assert_eq!(s.wrappers[0].title.as_deref(), Some("Example R"));
-    assert_eq!(s.wrappers[0].found, Some(Found { files: 2, links: 4 }));
     let s = wait_for(&engine, "the parts", |s| s.items.len() == 2).await;
+    assert_eq!(s.wrappers[0].found, Some(Found { files: 2, links: 4 }));
+    for (row, n) in s.items.iter().zip(1..) {
+        assert!(
+            engine
+                .debug_links(&row.id)
+                .contains(&format!("https://pixeldrain.com/u/vol{n}"))
+        );
+    }
     assert_eq!(
         s.items
             .iter()

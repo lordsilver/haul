@@ -253,6 +253,12 @@ impl PartialEq<String> for Mirror {
     }
 }
 
+type RecentResolution = (
+    Instant,
+    String,
+    Box<Result<Entry, crate::hosts::ResolveError>>,
+);
+
 /// Saved in `queue.json` as it is, but for what only matters while Haul runs
 /// (`#[serde(skip)]`), by its id.
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -309,6 +315,10 @@ pub(crate) struct Item {
     /// The name is known, so there is nothing to look up before scheduling.
     #[serde(skip)]
     pub probed: bool,
+    /// A file address or check the initial GET has already identified. Consumed on the
+    /// next attempt of this same link, never persisted across restarts.
+    #[serde(skip)]
+    pub(crate) recent_resolution: Option<RecentResolution>,
     #[serde(skip)]
     pub verifying: Verifying,
     pub status: Status,
@@ -471,6 +481,17 @@ impl Item {
         }
     }
 
+    /// Two parts of the same archive can have identical sizes. A link
+    /// pointing at another part must not supply this row's checksum.
+    pub(crate) fn part_conflict(&self, reported: &str) -> Option<String> {
+        use crate::parts::PartName;
+        let name = self.name.as_deref()?;
+        let wanted = PartName::parse(&name_key(name))?;
+        let got = PartName::parse(&name_key(reported))?;
+        (wanted.key() == got.key() && wanted.number != got.number)
+            .then(|| format!("mirror names {reported}, expected {name}"))
+    }
+
     /// Takes in what a host says of its file. Its name stands in for one
     /// guessed from the link with `replace`, unless the row was named for
     /// its archive or list ([`Item::named`]); else only for none.
@@ -504,6 +525,7 @@ impl Item {
             id: uuid::Uuid::new_v4().simple().to_string()[..10].to_string(),
             mirrors: urls.into_iter().map(Into::into).collect(),
             probed: name.is_some(),
+            recent_resolution: None,
             name,
             package,
             ..Self::default()
@@ -659,6 +681,18 @@ impl Item {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_volume_conflicts_even_when_the_sizes_match() {
+        let row = Item::new(
+            ["https://files.example/abc"],
+            Some("Example_Set.part01.rar".into()),
+            String::new(),
+        );
+        assert!(row.part_conflict("Example Set.part2.rar").is_some());
+        assert!(row.part_conflict("example_set.part1.rar").is_none());
+        assert!(row.part_conflict("archive.rar").is_none());
+    }
 
     /// The form of a row in `queue.json`, checked against what this version
     /// writes, loads again.

@@ -1,0 +1,8 @@
+obs icon-popup OK 16
+obs late-section OK 586
+obs batches OK 1087
+obs cold [ 92, 61, 64, 63, 63 ] warm [ 16, 14, 14, 14, 14 ]
+obs-no-render icon-popup OK 14
+obs-no-render late-section OK 599
+obs-no-render batches OK 1078
+obs-no-render cold [ 97, 65, 68, 65, 64 ] warm [ 14, 13, 13, 12, 12 ]

@@ -12,6 +12,7 @@
 
 mod buzzheavier;
 mod ddownload;
+mod drive;
 mod filecrypt;
 mod fileguard;
 pub mod gates;
@@ -29,6 +30,7 @@ mod vikingfile;
 
 mod checksum;
 mod headers;
+mod html_links;
 mod http;
 mod known;
 mod names;
@@ -44,9 +46,10 @@ use sites::Site;
 pub(crate) use stand_in::asked as stand_in_asked;
 pub use stand_in::{reach, real, set_stand_in, stand_in};
 
-pub(crate) use generic::gate_message;
+pub(crate) use generic::{gate_message, gated_page};
 pub use generic::{is_paste, is_paste_host, keep_shown_text, pasted_links, short_title};
 pub use gofile::{PageAnswer, page_answer};
+pub(crate) use onefichier::look_batch as check_onefichier;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -60,7 +63,6 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use indexmap::IndexMap;
 use regex::Regex;
 use reqwest::header::{
     CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap, RETRY_AFTER,
@@ -406,81 +408,57 @@ pub fn wraps(url: &str) -> bool {
 pub fn wraps_host(name: &str) -> bool {
     known(name).is_some_and(Known::wraps)
 }
-/// The files in a wrapper's list of links. A wrapper lists each host's links
-/// in the same order (one link per host for a single file; part 1, part 2…
-/// on every host for a multi-part archive), so when every host has as many
-/// links as the others, the n-th link of each host is the same file: one
-/// entry per file with every host's link as a mirror, named after the links
-/// that name it. When hosts differ in count, or a file's links disagree on
-/// its name, each link is an entry of its own, named after its own path. A
-/// link to another wrapper stands for more links, not a file, so it is an
-/// entry of its own.
+/// A vault can sort each host's opaque IDs independently. Equal counts
+/// alone say nothing about which archive part an ID points at.
 fn group_mirrors(urls: Vec<String>) -> Vec<Entry> {
     group_named(urls.into_iter().map(|url| (url, None)).collect())
 }
-/// [`group_mirrors`] for links a wrapper names: a link's own name wins over
-/// the one its address suggests.
+
+/// Match by the wrapper's label or the file name in the path. Only a
+/// single-file listing (one link per host and no conflicting names) can
+/// attach anonymous mirrors straight away. Otherwise their own lookups
+/// name them before the engine merges them.
 fn group_named(links: Vec<(String, Option<String>)>) -> Vec<Entry> {
     let (nested, links): (Vec<_>, Vec<_>) = links.into_iter().partition(|(u, _)| wraps(u));
-    let named: HashMap<String, String> = links
-        .iter()
-        .filter_map(|(u, n)| Some((u.clone(), n.clone()?)))
+    let mut hosts = HashSet::new();
+    let files: Vec<Entry> = links
+        .into_iter()
+        .map(|(url, label)| Entry {
+            name: label.or_else(|| guess_name(&url)),
+            url,
+            deferred: true,
+            ..Entry::default()
+        })
         .collect();
-    let guess_name = |url: &str| named.get(url).cloned().or_else(|| guess_name(url));
-    let mut hosts: IndexMap<String, Vec<String>> = IndexMap::new();
-    for (url, _) in links {
-        hosts.entry(host_of(&url)).or_default().push(url);
-    }
-    // Group hosts that share the same link count: when every host has the
-    // same count (including 1), they align together; when one outlier host
-    // has a different count (say a single folder link or a missing part in
-    // a multi-host vault), multi-part hosts sharing a count still align with
-    // each other while the outlier stays ungrouped.
-    let all_same = hosts
-        .values()
-        .next()
-        .is_some_and(|first| hosts.values().all(|l| l.len() == first.len()));
-    let mut by_count: IndexMap<usize, Vec<Vec<String>>> = IndexMap::new();
-    for urls in hosts.into_values() {
-        by_count.entry(urls.len()).or_default().push(urls);
-    }
+    let single = files.iter().all(|e| hosts.insert(host_of(&e.url)))
+        && files
+            .iter()
+            .filter_map(|e| e.name.as_deref().map(name_key))
+            .collect::<HashSet<_>>()
+            .len()
+            <= 1;
+    let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut out: Vec<Entry> = Vec::new();
-    for (count, group) in by_count {
-        let can_align = group.len() >= 2 && (count >= 2 || all_same);
-        let mut grouped = Vec::with_capacity(if can_align { count } else { 0 });
-        if can_align {
-            for n in 0..count {
-                let links: Vec<String> = group.iter().map(|links| links[n].clone()).collect();
-                let names: Vec<String> = links.iter().filter_map(|url| guess_name(url)).collect();
-                if names
-                    .iter()
-                    .map(|n| name_key(n))
-                    .collect::<HashSet<_>>()
-                    .len()
-                    > 1
-                {
-                    grouped.clear();
-                    break;
-                }
-                grouped.push((links, names.into_iter().reduce(better_name)));
+    for file in files {
+        let key = if single {
+            Some(String::new())
+        } else {
+            file.name.as_deref().map(name_key)
+        };
+        if let Some(key) = key {
+            let at = *by_name.entry(key).or_insert(out.len());
+            if let Some(first) = out.get_mut(at) {
+                first.mirrors.push(file.url);
+                first.name = first
+                    .name
+                    .take()
+                    .into_iter()
+                    .chain(file.name)
+                    .reduce(better_name);
+                continue;
             }
         }
-        if can_align && grouped.len() == count {
-            out.extend(grouped.into_iter().map(|(mut links, name)| Entry {
-                url: links.remove(0),
-                mirrors: links,
-                name,
-                deferred: true,
-                ..Entry::default()
-            }));
-        } else {
-            out.extend(group.into_iter().flatten().map(|url| Entry {
-                name: guess_name(&url),
-                url,
-                deferred: true,
-                ..Entry::default()
-            }));
-        }
+        out.push(file);
     }
     out.extend(nested.into_iter().map(|(url, _)| Entry {
         url,
@@ -590,8 +568,11 @@ pub fn reads_past_check(url: &str) -> bool {
 /// The links in `text` (addresses, one per line or in a page's markup) to
 /// hosts Haul knows, to wrappers and to pastes, as [`look`] keeps them
 /// from the page at `page`.
-pub fn listed_links(text: &str, page: &str) -> Vec<String> {
-    url::Url::parse(page).map_or_else(|_| Vec::new(), |base| generic::links_in(text, &base, page))
+pub fn listed_links(text: &str, page: &str, downloads: &[String]) -> Vec<String> {
+    url::Url::parse(page).map_or_else(
+        |_| Vec::new(),
+        |base| generic::merge_links(text, &base, page, downloads),
+    )
 }
 
 /// Direct links for `url`. Folders and lists expand to several entries.
@@ -617,14 +598,18 @@ pub enum Look {
         title: Option<String>,
         named: Option<String>,
         links: Vec<String>,
+        /// A download section explicitly says it is still populating.
+        loading: bool,
         /// The archive password it gives beside them.
         password: Option<String>,
-        /// The gate it shows instead, when it shows one ([`gates::detect`]).
-        gate: Option<gates::Gate>,
+        /// Whether its markup establishes a gate or needs a closer look.
+        gate: Option<gates::PageGate>,
     },
+    /// A partial listing passed to the desktop browser to finish rendering.
+    Loading,
     /// A page behind a browser check a browser usually passes by itself
     /// (Cloudflare's).
-    Guarded,
+    Guarded(String),
 }
 
 impl Look {
@@ -656,7 +641,7 @@ impl From<Option<Probed>> for Look {
 /// looked up as it is added even when it names its file, so its size counts
 /// in its archive's total before it downloads.
 pub fn tells_size(url: &str) -> bool {
-    known(&host_of(url)).is_some_and(|k| k.tells_size)
+    known_of(url).is_some_and(|k| k.tells_size)
 }
 
 /// What a lookup that can tell a deleted file came to, as a [`Look`].
@@ -678,6 +663,18 @@ pub async fn look(cx: &Cx<'_>, url: &str) -> Look {
         Some(k) => k.site.look(cx, url).await,
         None => generic::look(cx, url).await,
     }
+}
+
+/// A viewer may supply a usable download address in the very response
+/// that names the file. Keep that result for an immediate start only.
+pub(crate) async fn look_for_start(
+    cx: &Cx<'_>,
+    url: &str,
+) -> (Look, Option<Result<Entry, ResolveError>>) {
+    if known_of(url).is_some_and(|k| k.names.contains(&"drive.google.com")) {
+        return drive::prepare(cx, url).await;
+    }
+    (look(cx, url).await, None)
 }
 
 #[cfg(test)]
@@ -878,24 +875,24 @@ mod tests {
             ]
         );
 
-        // A multi-part archive: every host lists part 1, then part 2.
+        // Two hosts list the parts in different orders, and two links
+        // reveal no name until the host answers.
         let parts = group_mirrors(vec![
-            "https://mega.nz/file/a#k1".into(),
-            "https://mega.nz/file/b#k2".into(),
-            "https://rapidgator.net/file/1/R.part1.rar".into(),
-            "https://rapidgator.net/file/2/R.part2.rar".into(),
-            "https://pixeldrain.com/u/p1".into(),
-            "https://pixeldrain.com/u/p2".into(),
+            "https://first.example/R.part1.rar".into(),
+            "https://first.example/R.part2.rar".into(),
+            "https://second.example/R.part2.rar".into(),
+            "https://second.example/R.part1.rar".into(),
+            "https://pixeldrain.com/u/abc".into(),
+            "https://pixeldrain.com/u/def".into(),
         ]);
-        assert_eq!(names(&parts), [Some("R.part1.rar"), Some("R.part2.rar")]);
-        assert_eq!(parts[1].url, "https://mega.nz/file/b#k2");
         assert_eq!(
-            parts[1].mirrors,
-            [
-                "https://rapidgator.net/file/2/R.part2.rar",
-                "https://pixeldrain.com/u/p2"
-            ]
+            names(&parts),
+            [Some("R.part1.rar"), Some("R.part2.rar"), None, None]
         );
+        assert_eq!(parts[0].mirrors, ["https://second.example/R.part1.rar"]);
+        assert_eq!(parts[1].mirrors, ["https://second.example/R.part2.rar"]);
+        assert_eq!(parts[2].url, "https://pixeldrain.com/u/abc");
+        assert_eq!(parts[3].url, "https://pixeldrain.com/u/def");
 
         // Hosts that list different counts: each link on its own.
         let uneven = group_mirrors(vec![
@@ -906,27 +903,20 @@ mod tests {
         assert_eq!(names(&uneven), [Some("one.rar"), Some("two.rar"), None]);
         assert!(uneven.iter().all(|e| e.mirrors.is_empty()));
 
-        // In a multi-host vault, one outlier host (say a folder link) does
-        // not break alignment for the hosts that share a multi-part count.
+        // An outlier folder is independent of the named parts too.
         let partial = group_mirrors(vec![
-            "https://pixeldrain.com/u/p1".into(),
-            "https://pixeldrain.com/u/p2".into(),
-            "https://rapidgator.net/file/1/R.part1.rar".into(),
-            "https://rapidgator.net/file/2/R.part2.rar".into(),
+            "https://first.example/R.part1.rar".into(),
+            "https://first.example/R.part2.rar".into(),
+            "https://second.example/R.part1.rar".into(),
+            "https://second.example/R.part2.rar".into(),
             "https://gofile.io/d/folder1".into(),
         ]);
         assert_eq!(
             names(&partial),
             [Some("R.part1.rar"), Some("R.part2.rar"), None]
         );
-        assert_eq!(
-            partial[0].mirrors,
-            ["https://rapidgator.net/file/1/R.part1.rar"]
-        );
-        assert_eq!(
-            partial[1].mirrors,
-            ["https://rapidgator.net/file/2/R.part2.rar"]
-        );
+        assert_eq!(partial[0].mirrors, ["https://second.example/R.part1.rar"]);
+        assert_eq!(partial[1].mirrors, ["https://second.example/R.part2.rar"]);
         assert!(partial[2].mirrors.is_empty());
 
         // One link per host whose names disagree: two files, not one.

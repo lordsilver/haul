@@ -79,8 +79,17 @@ enum Checked {
 /// (also `BAD LINK`, `PRIVATE`). Names may hold `;`, so the size is taken
 /// after the last `;`.
 fn parse_check(answer: &str, id: &str) -> Option<Checked> {
-    let line = answer.lines().find(|l| l.contains(id))?.trim();
-    let (_, rest) = line.split_once(';')?;
+    // A shorter ID can occur in a different link or even in a file name.
+    let line = answer.lines().map(str::trim).find(|line| {
+        line.split_once(';')
+            .and_then(|(link, _)| file_id(link))
+            .as_deref()
+            == Some(id)
+    })?;
+    parse_result(line.split_once(';')?.1)
+}
+
+fn parse_result(rest: &str) -> Option<Checked> {
     match rest {
         ";;NOT FOUND" | ";;BAD LINK" => return Some(Checked::Gone),
         ";;PRIVATE" => return Some(Checked::Private),
@@ -96,26 +105,64 @@ fn parse_check(answer: &str, id: &str) -> Option<Checked> {
     })
 }
 
-/// Asks the link checker about `url`; `None` when it does not answer.
-async fn check(cx: &Cx<'_>, url: &str) -> Option<Checked> {
-    let id = file_id(url)?;
+/// The checker accepts repeated links[] fields. Its order is independent
+/// of the wrapper's and it may omit an entry.
+async fn checker(cx: &Cx<'_>, urls: &[&str]) -> Option<String> {
     let site = &cx.cfg.endpoints.onefichier_site;
+    let form: Vec<_> = urls.iter().map(|url| ("links[]", clean(url))).collect();
     let r = cx
         .http
         .client
         .post(format!("{site}/check_links.pl"))
-        .form(&[("links[]", clean(url))])
+        .form(&form)
         .send()
         .await
         .ok()?;
     if !r.status().is_success() {
         return None;
     }
-    parse_check(&r.text().await.ok()?, &id)
+    r.text().await.ok()
+}
+
+async fn check(cx: &Cx<'_>, url: &str) -> Option<Checked> {
+    let id = file_id(url)?;
+    parse_check(&checker(cx, &[url]).await?, &id)
+}
+
+pub(crate) async fn look_batch(cx: &Cx<'_>, urls: &[&str]) -> Vec<Option<Look>> {
+    let Some(answer) = checker(cx, urls).await else {
+        // Do not multiply a network failure or rate limit into N retries.
+        return vec![Some(Look::Unknown); urls.len()];
+    };
+    batch_results(&answer, urls)
+}
+
+fn batch_results(answer: &str, urls: &[&str]) -> Vec<Option<Look>> {
+    let checked: std::collections::HashMap<_, _> = answer
+        .lines()
+        .filter_map(|line| {
+            let (link, rest) = line.trim().split_once(';')?;
+            Some((file_id(link)?, as_look(Some(parse_result(rest)?))))
+        })
+        .collect();
+    let results: Vec<_> = urls
+        .iter()
+        .map(|url| checked.get(&file_id(url)?).cloned())
+        .collect();
+    // An empty reply or an HTML error with HTTP 200 is a failed request,
+    // not a partial list. Avoid immediately repeating it for every link.
+    if results.iter().all(Option::is_none) {
+        return vec![Some(Look::Unknown); urls.len()];
+    }
+    results
 }
 
 pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
-    match check(cx, url).await {
+    as_look(check(cx, url).await)
+}
+
+fn as_look(checked: Option<Checked>) -> Look {
+    match checked {
         Some(Checked::Found { name, size }) => Look::Found(Probed {
             name,
             size: Some(size),
@@ -230,6 +277,34 @@ mod tests {
                 size: 1234,
             })
         );
+    }
+
+    #[test]
+    fn checks_only_the_exact_id_even_in_a_shuffled_reply() {
+        let answer = "https://1fichier.com/?abc123;;;NOT FOUND\n\
+                      https://1fichier.com/?other;abc.rar;42\n\
+                      https://1fichier.com/?abc;Example.part2.rar;77\n";
+        assert_eq!(
+            parse_check(answer, "abc"),
+            Some(Checked::Found {
+                name: "Example.part2.rar".into(),
+                size: 77
+            })
+        );
+        assert_eq!(parse_check(answer, "abc12"), None);
+    }
+
+    #[test]
+    fn a_checker_error_page_is_one_failure_not_a_retry_per_link() {
+        let urls = ["https://1fichier.com/?abc", "https://1fichier.com/?abc123"];
+        let error = super::batch_results("<html>Unavailable</html>", &urls);
+        assert!(
+            error
+                .iter()
+                .all(|answer| matches!(answer, Some(super::Look::Unknown)))
+        );
+        let partial = super::batch_results("https://1fichier.com/?abc123;;;PRIVATE", &urls);
+        assert_eq!(partial, [None, Some(super::Look::Unknown)]);
     }
 
     #[test]

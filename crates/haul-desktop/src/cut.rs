@@ -47,6 +47,8 @@ pub struct Widget {
     /// Times the page did not answer the pointer: after a few the widget
     /// is left alone.
     stalls: u32,
+    /// Still showing only the original checkbox after its last attempt.
+    idle: bool,
 }
 
 /// The widget passes by itself within this, when it is going to and its
@@ -324,7 +326,7 @@ pub fn seen(document: &Value) -> Seen {
 impl Widget {
     /// The time a widget being answered adds to its pass.
     pub fn takes(&self) -> Duration {
-        if self.seen.is_some() {
+        if self.seen.is_some() && !self.idle && self.stalls < STALLS {
             Duration::from_secs(75)
         } else {
             Duration::ZERO
@@ -369,6 +371,7 @@ impl Widget {
         }
         if waits != WAITING {
             self.seen = None;
+            self.idle = false;
             return None;
         }
         let since = *self.seen.get_or_insert(now);
@@ -387,6 +390,13 @@ impl Widget {
             .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }), s)
             .ok()?;
         let seen = seen(&document);
+        // Keep the extra time for an active puzzle. A checkbox that has
+        // exhausted both attempts without changing gets a final response
+        // interval, then the ordinary page timeout applies.
+        self.idle = seen.checkbox.is_some()
+            && seen.jigsaw.is_none()
+            && self.ticks >= TICKS
+            && self.acted.is_some_and(|at| at.elapsed() >= TICK_AGAIN);
         let mut dice = Dice::new(now.elapsed().as_nanos() as u64 ^ 0x51ed);
         let did = match &seen.jigsaw {
             Some(jigsaw) => self.answer(cdp, s, &mut dice, jigsaw, &seen.nodes),

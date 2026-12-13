@@ -75,7 +75,7 @@
     {
       // Once its Turnstile check passes, the page fetches the file's link
       // and sets it on its download button.
-      site: /(^|\.)(vikingfile\.com|vik1ngfile\.site)$/,
+      site: /(^|\.)(vikingfile\.com|vik1ngfile\.site|vik1ngf1le\.online)$/,
       // After the check, the button reads "Generating download link…"
       // until the link comes, or "Error : …" when the page's request for it
       // fails; a request that never answers leaves it generating.
@@ -104,11 +104,22 @@
       // answer is read as it arrives. Subfolders are left to their own links.
       site: /(^|\.)gofile\.io$/,
       watch() {
+        // The site can rate-limit the page itself, before any API call.
+        // Its plain error document has no folder script to wait for.
+        const checkPage = () => {
+          if (handed || document.readyState === "loading") return;
+          const http = performance.getEntriesByType("navigation")[0]?.responseStatus;
+          const text = document.body?.innerText.trim() ?? "";
+          if (http === 429 || /^too many requests\.?$/i.test(text)) return answered(429, "");
+          if (/^Gofile servers are temporarily unreachable$/im.test(text)) return later("gofile: servers temporarily unreachable");
+        };
+        document.addEventListener("DOMContentLoaded", checkPage);
+        setInterval(checkPage, 1000);
         const fetched = window.fetch;
         window.fetch = async function (...args) {
           const response = await fetched.apply(this, args);
           const url = String(args[0]?.url ?? args[0] ?? "");
-          if (/^https:\/\/api\.gofile\.io\/contents\/[^/?]+\?/.test(real(url))) {
+          if (/^https:\/\/api\.gofile\.io\/contents\/[^/?]+(?:\?|$)/.test(real(url))) {
             response
               .clone()
               .json()
@@ -271,8 +282,14 @@
           const read = [document.querySelector("h2"), ...document.querySelectorAll('tr, [onclick*="CNLPOP"], [onsubmit*="CNLPOP"]')].filter(Boolean);
           // Each once: a part inside another (the Click'n'Load button in a
           // row) comes with it.
+          const selected = new Set(read);
           const page = read
-            .filter((e) => !read.some((o) => o !== e && o.contains(e)))
+            .filter((e) => {
+              for (let parent = e.parentElement; parent; parent = parent.parentElement) {
+                if (selected.has(parent)) return false;
+              }
+              return true;
+            })
             .map((e) => e.outerHTML)
             .join("\n");
           hand([{ url: `/DLC/${id}.dlc` }], page);
@@ -290,6 +307,21 @@
   // finds some the window stays, so the person can go on to the page that
   // has them, in this window: a link meant for a new one opens here, as the
   // window takes no new ones (ads open those).
+  // Some pages insert the links in separate batches. A busy download
+  // section is positive evidence that the first batch is incomplete.
+  // Limit the wait even if a site forgets to clear the accessibility flag.
+  const sponsored = '[rel~="sponsored" i]';
+  let busyUntil = 0;
+  const listingWait = () => {
+    const busy = document.querySelectorAll('.dl-wraps-item[aria-busy="true" i], .download-links[aria-busy="true" i]').length;
+    if (!busy) {
+      busyUntil = 0;
+      return 0;
+    }
+    const now = performance.now();
+    if (!busyUntil) busyUntil = now + 2400;
+    return Math.max(0, busyUntil - now);
+  };
   if (window.__haulLists) {
     document.addEventListener(
       "click",
@@ -308,26 +340,72 @@
       // its list, whatever host they are on; a button is as likely an ad.
       // Those written without `https://` go to Rust too, which keeps them
       // only on sites it knows.
+      // Sponsored anchors sometimes display the URL itself. Exclude that
+      // occurrence from visible text too, preserving any ordinary duplicate.
+      let visible = document.body?.innerText ?? "";
+      for (const ad of document.querySelectorAll(`a${sponsored}, button${sponsored}`)) {
+        const label = ad.innerText?.trim();
+        if (label?.includes(".") && label.includes("/") && ad.getClientRects().length) {
+          visible = visible.replace(label, " ");
+        }
+      }
       const text = new Set();
-      for (const m of (document.body?.innerText ?? "").matchAll(/(?:https?:\/\/)?(?:[a-z0-9-]+\.)+[a-z]{2,}\/[^\s"'<>()[\]{}]+/gi)) text.add(m[0]);
+      for (const m of visible.matchAll(/(?:https?:\/\/)?(?:[a-z0-9-]+\.)+[a-z]{2,}\/[^\s"'<>()[\]{}]+/gi)) text.add(m[0]);
       const links = new Set([...text].filter((t) => /^https?:/i.test(t)));
-      for (const a of document.querySelectorAll("a[href]")) if (/^https?:/.test(a.href)) links.add(a.href);
-      const key = [...links].join("\n");
-      if (key === offered) return;
+      for (const a of document.querySelectorAll('a[href]:not([rel~="sponsored" i])')) if (/^https?:/.test(a.href)) links.add(a.href);
+      // Keep the same structural evidence as the HTTP parser. A site may
+      // populate a button well after creating the enclosing section.
+      const downloads = new Set();
+      for (const el of document.querySelectorAll(".dl-wraps-item a, .dl-wraps-item button, .download-links a, .download-links button, a[data-download-url], button[data-download-url]")) {
+        if (el.closest(sponsored)) continue;
+        for (const key of ["data-download-url", "href", "data-href", "data-url"]) {
+          const raw = el.getAttribute(key)?.trim();
+          if (!/^(?:https?:)?\/\//i.test(raw ?? "")) continue;
+          try {
+            downloads.add(real(new URL(raw, document.baseURI).href));
+            break;
+          } catch {}
+        }
+      }
+      const key = JSON.stringify([[...links], [...downloads], [...text]]);
+      if ((!links.size && !downloads.size && !text.size) || key === offered) return;
       offered = key;
       const all = [...links];
       const shown = [...text];
       const title = document.title.trim();
       send(
-        { links: all, shown, title },
+        { links: all, shown, downloads: [...downloads], title },
         "https://haul.invalid/links?" +
-          new URLSearchParams({ links: JSON.stringify(all), shown: JSON.stringify(shown), title }),
+          new URLSearchParams({ links: JSON.stringify(all), shown: JSON.stringify(shown), downloads: JSON.stringify([...downloads]), title }),
       );
     };
-    const soon = () => {
+    // Let groups of links settle together. A ticking counter elsewhere
+    // on the page must not keep restarting the timer forever.
+    let deadline;
+    const flush = () => {
       clearTimeout(timer);
-      timer = setTimeout(look, 700);
+      clearTimeout(deadline);
+      deadline = undefined;
+      const wait = listingWait();
+      if (wait) {
+        deadline = setTimeout(flush, Math.ceil(wait));
+        return;
+      }
+      look();
     };
+    const soon = (changes) => {
+      if (document.readyState === "loading") return;
+      if (busyUntil && Array.isArray(changes) && changes.some((change) => change.attributeName === "aria-busy") && !listingWait()) {
+        // A counter elsewhere may keep firing mutations. The section
+        // itself has explicitly finished, so take it in this turn.
+        flush();
+        return;
+      }
+      clearTimeout(timer);
+      timer = setTimeout(flush, 180);
+      deadline ??= setTimeout(flush, 700);
+    };
+    document.addEventListener("DOMContentLoaded", soon, { once: true });
     // A link's address set by a script (after a gate, say) counts as much as
     // a new one.
     new MutationObserver(soon).observe(document, {
@@ -335,7 +413,7 @@
       childList: true,
       characterData: true,
       attributes: true,
-      attributeFilter: ["href"],
+      attributeFilter: ["href", "data-download-url", "data-href", "data-url", "aria-busy", "rel"],
     });
     soon();
 
@@ -401,7 +479,7 @@
     let rest = 0;
     window.__haulPressing = false;
     setInterval(() => {
-      if (handed || Date.now() < rest || checking()) return;
+      if (handed || Date.now() < rest || checking() || listingWait()) return;
       // A gate only a person passes: nothing to press until they have.
       if (document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, .h-captcha')) {
         window.__haulPressing = false;
@@ -412,7 +490,7 @@
       const files = [
         ...new Set(
           [...document.querySelectorAll("a[href]")]
-            .filter((a) => shown(a) && names(a.href) && !NOT_FREE.test(a.innerText || ""))
+            .filter((a) => !a.closest(sponsored) && shown(a) && names(a.href) && !NOT_FREE.test(a.innerText || ""))
             .map((a) => a.href),
         ),
       ];
@@ -423,7 +501,7 @@
       if (files.length === 1) return hand([{ url: files[0], name: decodeURIComponent(new URL(files[0]).pathname.split("/").pop()) || undefined }]);
       if (window.__haulWalks) return;
       const best = [...document.querySelectorAll('a[href], button, input[type="submit"], input[type="button"], [role="button"]')]
-        .filter(shown)
+        .filter((e) => !e.closest(sponsored) && shown(e))
         .map((e) => ({ e, points: score(e) }))
         .filter((c) => c.points >= 10)
         .sort((a, b) => b.points - a.points)[0];
@@ -453,8 +531,10 @@
       calm = document.readyState === "complete" && !check && !window.__haulPressing && links === seen ? calm + 1 : 0;
       seen = links;
       // What it shows, for the report's log only (Rust keeps the first 2 KB).
-      const text = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim();
-      if (calm === 5) window.__haulHandoff = { links: [], shown: [], settled: true, text: text.slice(0, 4096), length: text.length };
+      if (calm === 5) {
+        const text = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim();
+        window.__haulHandoff = { links: [], shown: [], settled: true, text: text.slice(0, 4096), length: text.length };
+      }
     }, 1000);
   }
 

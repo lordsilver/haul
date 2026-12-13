@@ -56,6 +56,9 @@ pub struct Walker {
     busy: Instant,
     started: Instant,
     last_press: Option<Instant>,
+    // A single, different local step replacing the one just pressed.
+    previous_label: Option<String>,
+    replacement: Option<(String, Instant)>,
     /// The page the walk is on, since when, and since when its captcha
     /// waits.
     page: String,
@@ -100,6 +103,8 @@ impl Walker {
             busy: now,
             started: now,
             last_press: None,
+            previous_label: None,
+            replacement: None,
             page: String::new(),
             page_since: now,
             captcha_since: None,
@@ -133,16 +138,22 @@ impl Walker {
         }
         if address != self.page {
             self.page = address.to_string();
+            self.previous_label = None;
+            self.replacement = None;
             self.page_since = now;
             self.captcha_since = None;
             self.busy = now;
         }
         if waits {
+            self.replacement = None;
             let since = *self.captcha_since.get_or_insert(now);
             if now.duration_since(since) >= Self::CAPTCHA_FOR {
                 let tries = self.reloaded.entry(self.page.clone()).or_default();
                 if *tries >= Self::RELOADS {
-                    return self.idle(now);
+                    // The last full challenge interval has elapsed too.
+                    // An additional idle timeout would hold the slot with
+                    // no more attempts left before asking for a person.
+                    return Next::Over;
                 }
                 *tries += 1;
                 self.captcha_since = None;
@@ -158,12 +169,32 @@ impl Walker {
         if self.captcha_since.take().is_some() {
             self.busy = now;
         }
+        // A step can replace itself without navigating. Require a single
+        // new local choice across two observations. Keep the retry interval
+        // for an unchanged button, competing choices or an external link.
+        let advanced = match (steps, self.previous_label.as_deref()) {
+            ([one], Some(old)) if one.leads.is_none() && one.text != old => {
+                match &self.replacement {
+                    Some((key, since)) if key == &one.key => {
+                        now.duration_since(*since) >= Duration::from_millis(180)
+                    }
+                    _ => {
+                        self.replacement = Some((one.key.clone(), now));
+                        false
+                    }
+                }
+            }
+            _ => {
+                self.replacement = None;
+                false
+            }
+        };
         // The last press is still at work on the page it was made on; on
         // the page it led to, a moment for the page to show its steps.
         if self.last_press.is_some_and(|at| {
             let moved_on =
                 self.page_since > at && now.duration_since(self.page_since) >= Self::SETTLE;
-            now.duration_since(at) < Self::EVERY && !moved_on
+            now.duration_since(at) < Self::EVERY && !moved_on && !advanced
         }) {
             return Next::Wait;
         }
@@ -190,6 +221,8 @@ impl Walker {
             .or_default() += 1;
         self.presses += 1;
         self.last_press = Some(now);
+        self.previous_label = (steps.len() == 1 && step.leads.is_none()).then(|| step.text.clone());
+        self.replacement = None;
         self.moved = now;
         self.busy = now;
         Next::Press(step)
@@ -266,10 +299,9 @@ mod tests {
         assert_eq!(w.next(PAGE, &page, true, at(wait + 1)), Next::Wait);
         assert_eq!(w.next(PAGE, &page, true, at(2 * wait + 1)), Next::Reload);
         assert_eq!(w.next(PAGE, &page, true, at(2 * wait + 2)), Next::Wait);
-        // Loaded again twice: the walk idles from the last time it waited.
-        assert_eq!(w.next(PAGE, &page, true, at(3 * wait + 2)), Next::Wait);
-        let over = 2 * wait + 2 + Walker::IDLE.as_secs();
-        assert_eq!(w.next(PAGE, &page, true, at(over)), Next::Over);
+        // Keep the entire last interval, then hand the page over immediately.
+        assert_eq!(w.next(PAGE, &page, true, at(3 * wait + 1)), Next::Wait);
+        assert_eq!(w.next(PAGE, &page, true, at(3 * wait + 2)), Next::Over);
         // Answered in time, the step is pressed.
         let mut w = Walker::new(t);
         assert_eq!(w.next(PAGE, &page, true, t), Next::Wait);
@@ -304,6 +336,35 @@ mod tests {
             Next::Press(_)
         ));
         assert_eq!(w.presses(), Walker::AT_MOST + 1);
+    }
+
+    #[test]
+    fn only_a_stable_replacement_shortens_the_retry_interval() {
+        let start = Instant::now();
+        let mut w = Walker::new(start);
+        let mut first = steps(&["Continue"]);
+        let next = steps(&["Next"]);
+        let tick = |n| start + Duration::from_millis(n);
+        assert!(matches!(w.next(PAGE, &first, false, start), Next::Press(_)));
+        first[0].key = "different index".into();
+        assert_eq!(w.next(PAGE, &first, false, tick(200)), Next::Wait);
+        assert_eq!(w.next(PAGE, &first, false, tick(400)), Next::Wait);
+        assert_eq!(w.next(PAGE, &next, false, tick(600)), Next::Wait);
+        assert_eq!(w.next(PAGE, &next, true, tick(800)), Next::Wait);
+        assert_eq!(w.next(PAGE, &next, false, tick(1000)), Next::Wait);
+        assert_eq!(
+            w.next(PAGE, &next, false, tick(1200)),
+            Next::Press(&next[0])
+        );
+        let many = steps(&["Continue", "Next"]);
+        let mut external = steps(&["Download"]);
+        external[0].leads = Some("https://ads.example/".into());
+        for (i, choices) in [&many, &many, &external, &external].into_iter().enumerate() {
+            assert_eq!(
+                w.next(PAGE, choices, false, tick(1400 + 200 * i as u64)),
+                Next::Wait
+            );
+        }
     }
 
     /// A step that changed nothing gives way to the next one before it is

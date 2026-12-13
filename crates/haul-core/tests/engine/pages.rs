@@ -3,6 +3,69 @@
 use super::*;
 
 #[tokio::test]
+async fn a_shared_captcha_script_allows_a_browser_listing_without_a_second_probe() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.set_pages_pass(true);
+    engine.add_text(&format!("{}/blog/shared-script", t.ip), "");
+    let s = wait_for(&engine, "the page decision", |s| {
+        s.items
+            .iter()
+            .any(|i| matches!(i.status.as_str(), "passing" | "captcha"))
+    })
+    .await;
+    assert_eq!(s.items[0].status.as_str(), "passing");
+    assert_eq!(t.server.requests("/blog/shared-script").len(), 1);
+    let links = ["https://pixeldrain.com/u/postone".into()];
+    assert_eq!(
+        engine.page_listed(&s.items[0].id, &links, &[], &[], None),
+        1
+    );
+    let s = wait_for(&engine, "the listed file", |s| {
+        s.items.len() == 1 && s.items[0].name == "postone.bin"
+    })
+    .await;
+    assert!(engine.item_action(&s.items[0].id, ItemAction::Resume));
+    wait_for(&engine, "the listed download", all_done).await;
+    assert_eq!(t.downloaded("postone.bin"), content("postone", SIZE));
+    assert!(engine.friction().is_empty());
+}
+
+#[tokio::test]
+async fn a_loading_section_waits_for_the_complete_browser_listing() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.set_pages_pass(true);
+    engine.add_text(&format!("{}/blog/pending", t.ip), "");
+    let s = wait_for(&engine, "the page to finish in the browser", |s| {
+        s.items.iter().any(|i| i.status.as_str() == "passing")
+    })
+    .await;
+    assert!(s.wrappers.is_empty());
+    assert_eq!(t.server.requests("/blog/pending").len(), 1);
+    let links = [
+        "https://pixeldrain.com/u/postone".into(),
+        "https://pixeldrain.com/u/posttwo".into(),
+    ];
+    assert_eq!(
+        engine.page_listed(&s.items[0].id, &links, &[], &[], None),
+        2
+    );
+    wait_for(&engine, "both parts to appear", |s| s.items.len() == 2).await;
+}
+
+#[tokio::test]
+async fn a_loading_section_keeps_its_static_links_without_a_browser() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.add_text(&format!("{}/blog/pending", t.ip), "");
+    wait_for(&engine, "static part without browser support", |s| {
+        s.items.len() == 1 && s.items[0].name == "postone.bin"
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn downloads_a_direct_link() {
     let t = Setup::new().await;
     let engine = t.engine().await;
@@ -90,6 +153,27 @@ async fn a_deleted_file_fails_when_it_is_looked_up() {
     .await;
     assert!(s.items[0].error.contains("deleted"), "{}", s.items[0].error);
     assert_eq!(s.items[0].retry_in, 0, "not tried again on a timer");
+}
+
+#[tokio::test]
+async fn a_listing_checks_many_links_together_and_retries_only_the_missing_one() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.set_paused(true);
+    let links = (1..=13)
+        .map(|n| format!("https://1fichier.com/?part{n:02}"))
+        .chain(["https://1fichier.com/?gone123".into()])
+        .collect::<Vec<_>>();
+    assert_eq!(engine.add_text(&links.join("\n"), "").added, 14);
+    let s = wait_for(&engine, "all parts checked", |s| {
+        s.items.iter().filter(|i| i.size == 1234).count() == 13
+            && s.items.iter().any(|i| i.error.contains("deleted"))
+    })
+    .await;
+    for (n, item) in s.items.iter().take(13).enumerate() {
+        assert_eq!(item.name, format!("Example.part{:02}.rar", n + 1));
+    }
+    assert_eq!(t.server.requests("/check_links.pl").len(), 2);
 }
 
 #[tokio::test]
@@ -232,6 +316,11 @@ async fn a_guarded_page_takes_the_links_its_window_shows() {
         s.items.iter().any(|i| i.status.as_str() == "captcha")
     })
     .await;
+    assert_eq!(
+        t.server.requests("/blog/guarded").len(),
+        1,
+        "the initial GET already identified the browser check"
+    );
     let id = s.items[0].id.clone();
     assert!(
         engine.page_passes(&page),
@@ -240,7 +329,7 @@ async fn a_guarded_page_takes_the_links_its_window_shows() {
     );
     // Nothing known yet (the check itself, the site's menu): the row stays.
     assert_eq!(
-        engine.page_listed(&id, &[format!("{}/blog/other", t.ip)], &[], None),
+        engine.page_listed(&id, &[format!("{}/blog/other", t.ip)], &[], &[], None),
         0
     );
     let shown = [
@@ -249,7 +338,10 @@ async fn a_guarded_page_takes_the_links_its_window_shows() {
         "https://pixeldrain.com/u/postone".to_string(),
         "https://pixeldrain.com/u/posttwo".to_string(),
     ];
-    assert_eq!(engine.page_listed(&id, &shown, &[], Some("Example R")), 2);
+    assert_eq!(
+        engine.page_listed(&id, &shown, &[], &[], Some("Example R")),
+        2
+    );
     let s = wait_for(&engine, "the page's files, named", |s| {
         s.items.len() == 2 && s.items.iter().all(|i| i.name.ends_with(".bin"))
     })
@@ -504,7 +596,7 @@ async fn a_downloads_host_page_never_turns_it_into_a_list() {
     assert!(hosts::may_list_links(&unknown));
     assert!(!engine.page_lists(&id, &unknown));
     let shown = ["https://pixeldrain.com/u/adone".to_string()];
-    assert_eq!(engine.page_listed(&id, &shown, &[], None), 0);
+    assert_eq!(engine.page_listed(&id, &shown, &[], &[], None), 0);
     let s = engine.snapshot();
     assert_eq!(s.items.len(), 1);
     assert_eq!(s.items[0].name, name, "still the file");

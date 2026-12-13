@@ -1,0 +1,60 @@
+   Compiling haul-desktop v0.12.10 (haul\crates\haul-desktop)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.39s
+     Running unittests src\main.rs (target\debug\build\haul-desktop/d8326b2d6c718c7b\out\haul_desktop-d8326b2d6c718c7b.exe)
+
+running 26 tests
+test browser::tests::a_first_try_that_never_opened_devtools_is_told_as_before ... ok
+test browser::tests::a_pass_stopped_while_it_closed_is_not_tried_again ... ok
+test browser::tests::a_page_says_how_long_its_host_limits_the_address ... ok
+test chromium::download_tests::a_file_the_browser_reports_is_read_from_its_event ... ok
+test chromium::cut::tests::the_services_word_is_heard_on_the_network ... ok
+test chromium::download_tests::a_file_from_another_site_on_a_wrappers_page_is_an_adverts ... ok
+test browser::tests::a_page_hands_off_its_files ... ok
+test chromium::download_tests::only_a_file_on_the_web_counts ... ok
+test browser::tests::a_page_the_browser_shows_after_closing_is_taken ... ok
+test chromium::cut::tests::the_widget_is_read_from_the_document ... ok
+test browser::tests::a_page_the_browser_keeps_closing_fails_without_asking_anyone ... ok
+test chromium::drive_tests::lives_a_second ... ignored, run by exits_in_a_second
+test chromium::drive_tests::lives_briefly ... ignored, run by exits_shortly
+test tests::the_data_folder_is_named_after_the_product ... ok
+test chromium::download_tests::a_killed_profile_is_marked_closed_cleanly ... ok
+test browser::tests::handoff_names_a_stand_in_by_its_real_address ... ok
+test browser::tests::handoff_recognizes_the_download_and_page_level_limits ... ok
+test chromium::drive_tests::a_pass_told_to_stop_says_so ... ok
+test chromium::drive_tests::a_browser_whose_started_process_exited_is_driven_while_devtools_answers ... ok
+test chromium::drive_tests::a_browser_that_dies_just_after_devtools_goes_is_told_as_exited ... ok
+test chromium::drive_tests::devtools_that_stops_answering_ends_the_pass_with_its_cause ... ok
+test chromium::drive_tests::a_browser_that_goes_while_its_page_is_set_up_closes_the_pass ... ok
+test chromium::drive_tests::a_page_closed_in_the_browser_ends_the_pass_with_its_cause ... ok
+test chromium::drive_tests::a_browser_whose_started_process_exits_mid_pass_is_driven_while_devtools_answers ... ok
+test chromium::drive_tests::a_process_that_exits_with_nothing_on_its_port_fails_after_a_while ... ok
+
+walk suite, in Edge, 32 s in all; the browser's start and stop 0.6 s; 39.8 s the walks' own:
+        ok    1.9 s   1 s its pages    0.4 s the walk  (limit  5 s and the browser)  a listing delivered in batches beside a sponsored file address
+        ok    3.9 s   0 s its pages    3.4 s the walk  (limit  5 s and the browser)  a listing delivered in batches with a stale busy flag
+        ok    2.6 s   0 s its pages    2.0 s the walk  (limit  6 s and the browser)  four successive buttons on the same page
+        ok    1.1 s   0 s its pages    0.6 s the walk  (limit 15 s and the browser)  two sites, a press each
+        ok    0.7 s   0 s its pages    0.1 s the walk  (limit 15 s and the browser)  an ad's layer over the button, and a pop-under on every click
+        ok    0.6 s   0 s its pages    0.0 s the walk  (limit 15 s and the browser)  a cookie dialog that swallows clicks outside it
+        ok   10.2 s   8 s its pages    1.6 s the walk  (limit 25 s and the browser)  countdowns, and a step at the foot of a long page
+        ok    6.9 s   5 s its pages    1.3 s the walk  (limit 20 s and the browser)  a step whose script loads late, in a link around a block
+        ok    3.7 s   3 s its pages    0.2 s the walk  (limit 18 s and the browser)  a captcha that answers itself, needed by the next page
+        ok   21.7 s   1 s its pages   20.1 s the walk  (limit 40 s and the browser)  a captcha that stalls until its page is loaded again
+        ok   21.7 s  21 s its pages    0.1 s the walk  (limit 35 s and the browser)  an ad that sends the tab away during a countdown
+        ok    6.6 s   6 s its pages    0.0 s the walk  (limit 20 s and the browser)  an article's own links that read like steps
+        ok    0.5 s   0 s its pages    0.0 s the walk  (limit 15 s and the browser)  an advert's dialog that freezes the page
+        ok    1.6 s   0 s its pages    1.1 s the walk  (limit 15 s and the browser)  steps in other languages
+        ok    0.7 s   0 s its pages    0.1 s the walk  (limit 12 s and the browser)  a mirror index whose list opens in a new tab, from a release
+        ok    0.9 s   0 s its pages    0.3 s the walk  (limit 12 s and the browser)  a mirror index whose list opens in a new tab, added on its own
+        ok    0.6 s   0 s its pages    0.0 s the walk  (limit 10 s and the browser)  a last page that links where it leads
+        ok    3.7 s   3 s its pages    0.1 s the walk  (limit 15 s and the browser)  a file's page on a host Haul has no code for
+        ok   14.4 s   6 s its pages    7.8 s the walk  (limit 30 s and the browser)  a checkbox under an advert's frame, then a jigsaw
+        ok    0.5 s   0 s its pages    0.0 s the walk  (limit 10 s and the browser)  a step that is only a picture
+        ok    0.5 s   0 s its pages    0.0 s the walk  (limit 10 s and the browser)  a picture ad beside a download opening a new tab
+        ok    1.1 s   0 s its pages    0.6 s the walk  (limit 10 s and the browser)  a download section populated after page load
+        ok    3.5 s   3 s its pages    0.0 s the walk  (limit 20 s and the browser)  a check page that starts over when its fields are looked up
+
+test chromium::walk_suite::every_scenario_is_walked_to_where_it_leads ... ok
+
+test result: ok. 24 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 33.01s
+
