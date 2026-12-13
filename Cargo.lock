@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "haul-core"
-version = "0.12.13"
+version = "0.12.12"
 dependencies = [
  "adblock",
  "aes",
@@ -2250,7 +2250,7 @@ dependencies = [
 
 [[package]]
 name = "haul-desktop"
-version = "0.12.13"
+version = "0.12.12"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -2272,7 +2272,7 @@ dependencies = [
 
 [[package]]
 name = "haul-web"
-version = "0.12.13"
+version = "0.12.12"
 dependencies = [
  "axum",
  "clap",
