@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-12-13",
+  "haul_version": "0.12.12",
+  "environment": "Windows 11 x64 + WSL2",
+  "browser_cdp": {
+    "bundled_ungoogled_chromium": {
+      "version": "Chrome/159.0.8154.58",
+      "cold_total_ms": 964,
+      "warm_median_ms": 108,
+      "isolated_ok": true,
+      "download_ok": true,
+      "webdriver": false,
+      "canvas_det": true,
+      "outer_ge_inner": true
+    },
+    "edge": {
+      "version": "Edg/159.0.4402.55",
+      "cold_total_ms": 871,
+      "warm_median_ms": 101,
+      "isolated_ok": true,
+      "download_ok": true,
+      "webdriver": false,
+      "canvas_det": true,
+      "outer_ge_inner": true
+    },
+    "chrome": {
+      "version": "Chrome/158.0.8127.109",
+      "cold_total_ms": 675,
+      "warm_median_ms": 92,
+      "isolated_ok": true,
+      "download_ok": true,
+      "webdriver": false,
+      "canvas_det": true,
+      "outer_ge_inner": true
+    }
+  },
+  "adblock_rust": {
+    "crate_version": "0.13.6",
+    "rules": 141684,
+    "parse_ms": 56,
+    "deserialize_ms": 2,
+    "avg_check_us": 139,
+    "accuracy_passed": 6,
+    "accuracy_total": 6
+  },
+  "http_impersonation": {
+    "crate_version": "primp 2.0.2 (ChromeV158)",
+    "hosts_tested": 16,
+    "unlocked_without_browser": ["buzzheavier.com", "fuckingfast.co"],
+    "unlocked_ms_median": 233
+  },
+  "walk_suite": {
+    "scenarios_total": 23,
+    "expected_pass_rate": 1.0
+  }
+}

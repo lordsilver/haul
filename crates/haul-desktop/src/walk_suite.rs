@@ -1079,6 +1079,20 @@ fn every_scenario_is_walked_to_where_it_leads() {
     // The number to bring down: what the walks took beyond their pages'
     // own time, the known gaps left out.
     let over: f32 = done.iter().map(|(.., over)| over).sum();
+    if let Ok(path) = std::env::var("HAUL_WALK_JSON")
+        && !path.is_empty()
+    {
+        let passed = done.iter().filter(|(_, _, w, _)| w.is_none()).count();
+        let report = serde_json::json!({
+            "browser": found.name,
+            "passed": passed,
+            "total": done.len(),
+            "base_s": (base * 10.0).round() / 10.0,
+            "walk_overhead_s": (over * 10.0).round() / 10.0,
+            "elapsed_s": started.elapsed().as_secs(),
+        });
+        let _ = std::fs::write(&path, report.to_string());
+    }
     println!(
         "\nwalk suite, in {}, {} s in all; the browser's start and stop {base:.1} s; {over:.1} s the walks' own:\n{}\n",
         found.name,

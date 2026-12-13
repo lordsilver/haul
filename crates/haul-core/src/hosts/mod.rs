@@ -32,6 +32,7 @@ mod checksum;
 mod headers;
 mod html_links;
 mod http;
+mod impersonate;
 mod known;
 mod names;
 mod sites;
