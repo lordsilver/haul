@@ -11,6 +11,7 @@
 //! before anyone opens a page.
 
 use std::{
+    collections::HashMap,
     sync::LazyLock,
     time::{Duration, Instant},
 };
@@ -23,21 +24,30 @@ use super::{Cx, Entry, Look, Probed, ResolveError, retry_after};
 /// The least time between two `check-file` lookups.
 const SPACING: Duration = Duration::from_millis(400);
 
+/// Maximum hashes accepted per `check-file` batch request (per API docs).
+pub(crate) const BATCH_LIMIT: usize = 100;
+
 const DELETED: &str = "vikingfile: the file was deleted";
 
 static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/f/([A-Za-z0-9]+)").unwrap());
 
 #[derive(Deserialize)]
 struct File {
+    #[serde(default)]
+    hash: Option<String>,
     exist: bool,
     #[serde(default)]
     name: String,
     size: Option<u64>,
 }
 
-async fn check(cx: &Cx<'_>, url: &str) -> Result<File, ResolveError> {
-    let id = super::link_id(&LINK, url, "vikingfile")?;
+async fn check_many(cx: &Cx<'_>, ids: &[&str]) -> Result<Vec<File>, ResolveError> {
     let base = &cx.cfg.endpoints.vikingfile;
+    let form: Vec<(&str, &str)> = if ids.len() == 1 {
+        vec![("hash", ids[0])]
+    } else {
+        ids.iter().map(|id| ("hash[]", *id)).collect()
+    };
     // It turns away a burst (a wrapper's thirty parts looked up at once)
     // with 429, so lookups go one at a time and spaced out, and one turned
     // away waits as long as it is asked to before the next goes.
@@ -51,7 +61,7 @@ async fn check(cx: &Cx<'_>, url: &str) -> Result<File, ResolveError> {
             .http
             .client
             .post(format!("{base}/api/check-file"))
-            .form(&[("hash", id.as_str())])
+            .form(&form)
             .send()
             .await;
         tries += 1;
@@ -77,14 +87,75 @@ async fn check(cx: &Cx<'_>, url: &str) -> Result<File, ResolveError> {
             r.status()
         )));
     }
-    let files: Vec<File> = r
-        .json()
+    r.json()
         .await
-        .map_err(|e| ResolveError::failed(format!("vikingfile: check-file: {e}")))?;
-    files
+        .map_err(|e| ResolveError::failed(format!("vikingfile: check-file: {e}")))
+}
+
+async fn check(cx: &Cx<'_>, url: &str) -> Result<File, ResolveError> {
+    let id = super::link_id(&LINK, url, "vikingfile")?;
+    check_many(cx, &[id.as_str()])
+        .await?
         .into_iter()
         .next()
         .ok_or_else(|| ResolveError::failed("vikingfile: check-file said nothing"))
+}
+
+fn look_of(file: File) -> Look {
+    if !file.exist {
+        return Look::Gone(DELETED.into());
+    }
+    if file.name.is_empty() {
+        return Look::Unknown;
+    }
+    Look::Found(Probed {
+        name: file.name,
+        size: file.size,
+        checksum: None,
+    })
+}
+
+pub(crate) async fn look_batch(cx: &Cx<'_>, urls: &[&str]) -> Vec<Option<Look>> {
+    let parsed: Vec<Option<String>> = urls
+        .iter()
+        .map(|u| super::link_id(&LINK, u, "vikingfile").ok())
+        .collect();
+    let ids: Vec<&str> = parsed.iter().filter_map(|id| id.as_deref()).collect();
+    if ids.is_empty() {
+        return vec![Some(Look::Unknown); urls.len()];
+    }
+    let Ok(files) = check_many(cx, &ids).await else {
+        // Do not multiply a network failure or rate limit into N retries.
+        return vec![Some(Look::Unknown); urls.len()];
+    };
+    if files.iter().any(|f| f.hash.is_some()) {
+        let mut by_hash: HashMap<String, Look> = files
+            .into_iter()
+            .filter_map(|f| {
+                let hash = f.hash.clone()?;
+                Some((hash, look_of(f)))
+            })
+            .collect();
+        return parsed
+            .into_iter()
+            .map(|id| match id {
+                Some(h) => by_hash.remove(&h),
+                None => Some(Look::Unknown),
+            })
+            .collect();
+    }
+    // Fallback if a mock omits `hash` and returns one entry per input in order.
+    if files.len() == ids.len() {
+        let mut iter = files.into_iter().map(look_of);
+        return parsed
+            .into_iter()
+            .map(|id| match id {
+                Some(_) => iter.next(),
+                None => Some(Look::Unknown),
+            })
+            .collect();
+    }
+    vec![None; urls.len()]
 }
 
 pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, ResolveError> {
