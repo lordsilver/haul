@@ -3174,16 +3174,26 @@ impl Engine {
     }
 
     /// Ends every wait a host asked of an address now, for tests of what
-    /// comes after it.
+    /// comes after it. Returns whether any wait was active.
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
-    pub fn debug_end_waits(&self) {
+    pub fn debug_end_waits(&self) -> bool {
         let mut st = self.lock();
+        let now = Instant::now();
+        let mut ended = false;
         for (_, lane) in st.lanes.0.values_mut().flatten() {
-            lane.cooldown = None;
+            if lane.cooldown.take().is_some() {
+                ended = true;
+            }
+        }
+        if st.budgets.any_waiting(now) {
+            ended = true;
         }
         st.budgets = budget::Budgets::default();
-        self.publish(st);
+        if ended {
+            self.publish(st);
+        }
+        ended
     }
 
     /// Stops starting downloads and pauses the running ones; they resume
