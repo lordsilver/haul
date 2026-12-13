@@ -1982,7 +1982,14 @@ impl Cdp {
                     // Haul goes on itself.
                     Some(walk) if elsewhere => {
                         let real = hosts::real(url);
-                        if !walk.may_leave(Instant::now()) {
+                        let now = Instant::now();
+                        // The page's own address, the first the tab goes
+                        // to, is where the walk sets out from: a browser
+                        // slow to ask for it does not make it an ad's move.
+                        if keep.last.is_none() {
+                            walk.set_out(now);
+                        }
+                        if !walk.may_leave(now) {
                             // A late unsolicited navigation is still an ad
                             // candidate if it imitates a file or a known host.
                             true

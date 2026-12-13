@@ -19,6 +19,7 @@ iana-time-zone = "0.1.65"
 indexmap = { version = "2.14.2", features = ["serde"] }
 md-5 = "0.11.0"
 percent-encoding = "2.3.2"
+primp = { version = "2.0.2", default-features = false, features = ["charset", "cookies", "form", "gzip", "brotli", "json", "query"] }
 regex = "1.13.1"
 reqwest = { version = "0.13.5", default-features = false, features = ["charset", "cookies", "form", "gzip", "json", "query", "rustls", "socks"] }
 serde = { version = "1.0.230", features = ["derive"] }

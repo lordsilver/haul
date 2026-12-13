@@ -1368,7 +1368,10 @@ struct Inner {
     shutdown: CancellationToken,
     /// A newer Haul, when GitHub has one.
     update: Mutex<Option<crate::update::Update>>,
-    _lock: File,
+    /// The data folder's lock, let go of at [`Engine::shutdown`]: a task
+    /// still winding down then holds the engine, not the folder, and saves
+    /// nothing more.
+    folder: Mutex<Option<File>>,
 }
 
 impl Engine {
@@ -1499,7 +1502,7 @@ impl Engine {
             move_lock: tokio::sync::Mutex::new(()),
             shutdown: CancellationToken::new(),
             update: Mutex::new(None),
-            _lock: lock,
+            folder: Mutex::new(Some(lock)),
         }));
         {
             // Failed rows from the last run get their automatic retries again.
@@ -3224,8 +3227,10 @@ impl Engine {
     /// where they stopped.
     pub fn set_paused(&self, paused: bool) {
         self.0.paused_now.store(paused, Ordering::Relaxed);
-        // Kept across restarts.
-        if let Err(e) = store::save_paused(&self.0.data_dir, paused) {
+        // Kept across restarts, by an engine still holding its folder.
+        if self.holds_folder()
+            && let Err(e) = store::save_paused(&self.0.data_dir, paused)
+        {
             tracing::warn!("remembering the pause: {e}");
         }
         let mut st = self.lock();
@@ -3592,12 +3597,21 @@ impl Engine {
         }
     }
 
+    /// Whether the data folder is still this engine's: not once it is shut
+    /// down.
+    fn holds_folder(&self) -> bool {
+        crate::lock::held(&self.0.folder).is_some()
+    }
+
     fn save(&self, force: bool) {
         self.save_with(&mut Saver::default(), force);
     }
 
     fn save_with(&self, saver: &mut Saver, force: bool) {
         let _guard = crate::lock::held(&self.0.save_lock);
+        if !self.holds_folder() {
+            return;
+        }
         let hosts_due = force || saver.hosts_at.is_none_or(|t| t.elapsed() >= HOSTS_EVERY);
         let (queue, hosts) = {
             let mut st = self.lock();
@@ -3657,6 +3671,9 @@ impl Engine {
         self.lock().paused = true;
         self.stop_all(Duration::from_secs(3)).await;
         self.save(true);
+        // Saved for the last time: the folder is free for the next Haul,
+        // even while a task of this one is still ending.
+        crate::lock::held(&self.0.folder).take();
     }
 
     /// Stops every transfer and waits, for `at_most`, for them to end.

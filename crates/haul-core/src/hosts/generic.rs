@@ -51,6 +51,40 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         rate_limited(&r)?;
     }
     if challenged(r.headers()) {
+        // Retry passive Cloudflare TLS/HTTP2 challenges with Chrome 158
+        // impersonation before escalating to a browser pass.
+        if let Some(imp) = super::impersonate::get_follow(cx.http.proxy.as_deref(), url, PEEK).await
+            && !challenged(&imp.headers)
+        {
+            if imp.status < 400 && !is_text_html(&imp.headers) {
+                let size = match content_range(&imp.headers) {
+                    Some((_, total)) => total,
+                    None => content_length(&imp.headers),
+                };
+                let final_url = real(&imp.url).into_owned();
+                let name = disposition_name(&imp.headers)
+                    .or_else(|| guess_name(&final_url))
+                    .or_else(|| guess_name(url));
+                return Ok(vec![Entry {
+                    url: final_url,
+                    name,
+                    size,
+                    checksum: header_checksum(&imp.headers, imp.status == 200),
+                    ..Entry::default()
+                }]);
+            }
+            if matches!(imp.status, 404 | 410) {
+                return Err(ResolveError::gone(format!(
+                    "{}: HTTP {}",
+                    host_of(url),
+                    imp.status
+                )));
+            }
+            if imp.status < 400 && is_html_type(&imp.headers) {
+                let gate = gates::on_page(&String::from_utf8_lossy(&imp.body));
+                return Err(gated_page(url, gate));
+            }
+        }
         // A check answers HEAD with no page, which names its kind.
         let r = match headed {
             true => get()
@@ -321,6 +355,33 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         return Look::Unknown;
     }
     if challenged(r.headers()) {
+        // Retry passive Cloudflare TLS/HTTP2 challenges with Chrome 158
+        // impersonation so release posts, pastes, and TLS-gated sites extract
+        // links in ~220 ms without launching a browser.
+        if let Some(imp) = super::impersonate::get_follow(cx.http.proxy.as_deref(), url, PAGE).await
+            && !challenged(&imp.headers)
+        {
+            if imp.status == 429 {
+                return Look::Unknown;
+            }
+            if matches!(imp.status, 404 | 410) {
+                return Look::Gone(format!("{}: HTTP {}", host_of(url), imp.status));
+            }
+            if imp.status < 400 && is_html_type(&imp.headers) {
+                let base = url::Url::parse(&real(&imp.url))
+                    .or_else(|_| url::Url::parse(url))
+                    .unwrap_or_else(|_| answered_at(&r));
+                let page = String::from_utf8_lossy(&imp.body);
+                return Look::Page {
+                    title: page_title(&page),
+                    named: named_in_title(&page),
+                    links: links_in(&page, &base, url),
+                    loading: super::html_links::loading(&page),
+                    password: password_in(&page),
+                    gate: gates::on_page(&page),
+                };
+            }
+        }
         return Look::Guarded(check_reason(url, r).await);
     }
     // Not found, or gone for good: the host says the file is no more.

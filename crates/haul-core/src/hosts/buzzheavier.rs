@@ -16,27 +16,37 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
     let trimmed = path.strip_suffix("/download").unwrap_or(path);
     let id = super::last_path_part(trimmed);
     let base = &cx.cfg.endpoints.buzzheavier;
+    let endpoint = format!("{base}/{id}/download");
     let r = cx
         .http
         .no_redirect
-        .get(format!("{base}/{id}/download"))
+        .get(&endpoint)
         .header("HX-Request", "true")
         .header(REFERER, url)
         .send()
         .await?;
     super::wait_from(&r, "buzzheavier", 120)?;
-    // Cloudflare scores each request to the site: Haul's passes this one
-    // where it is turned away from the file's page (2026-11-07), but one
-    // turned away is a check a browser passes, whose clearance Haul then
-    // carries, not a file that is gone. A 429 above may carry a check too,
-    // and is waited out first.
-    if super::generic::challenged(r.headers()) {
-        return Err(super::generic::guarded_by(url, r).await);
-    }
-    if matches!(r.status().as_u16(), 404 | 410) {
+    // Cloudflare scores each request to the site: if plain rustls is
+    // challenged, retry with Chrome 158 TLS/HTTP2 impersonation before
+    // falling back to a browser pass.
+    let (status, headers) = if super::generic::challenged(r.headers()) {
+        match super::impersonate::get_no_redirect(
+            cx.http.proxy.as_deref(),
+            &endpoint,
+            &[("HX-Request", "true"), ("Referer", url)],
+        )
+        .await
+        {
+            Some(imp) if !super::generic::challenged(&imp.headers) => (imp.status, imp.headers),
+            _ => return Err(super::generic::guarded_by(url, r).await),
+        }
+    } else {
+        (r.status().as_u16(), r.headers().clone())
+    };
+    if matches!(status, 404 | 410) {
         return Err(ResolveError::gone("buzzheavier: the file was deleted"));
     }
-    let location = [r.headers().get("hx-redirect"), r.headers().get(LOCATION)]
+    let location = [headers.get("hx-redirect"), headers.get(LOCATION)]
         .into_iter()
         .flatten()
         .find_map(|v| {
