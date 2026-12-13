@@ -21,20 +21,46 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   # The tag being released; empty for a build without a release.
   TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
 
 jobs:
-  desktop:
-    name: Windows installers
-    runs-on: windows-latest
+  version:
+    name: Check tag version
+    if: github.ref_type == 'tag' || inputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
+      - name: Check the tag against Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "v$version" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match version $version in Cargo.toml"
+            exit 1
+          fi
+
+  desktop:
+    name: Windows installers
+    needs: version
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      # No Actions cache in a workflow that builds attested release binaries.
       - name: Setup tools
         uses: jdx/mise-action@v5
         env:
@@ -42,6 +68,10 @@ jobs:
         with:
           cache: false
           mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            node = "26"
+            rust = { version = "stable", profile = "minimal" }
       # crates/haul-desktop/windows/installer.nsi is Tauri's installer template
       # for this CLI version, with Haul's changes; update the two together.
       - name: Build
@@ -73,9 +103,12 @@ jobs:
           name: windows-installers
           path: dist/*
           if-no-files-found: error
+          retention-days: 7
 
   server:
     name: haul ${{ matrix.target }}
+    needs: version
+    if: ${{ !failure() && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -88,11 +121,13 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, platform: linux-x64 }
           - { os: windows-latest, target: x86_64-pc-windows-msvc, platform: windows-x64 }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
+      # No Actions cache in a workflow that builds attested release binaries.
       - name: Setup tools
         uses: jdx/mise-action@v5
         env:
@@ -100,7 +135,9 @@ jobs:
         with:
           cache: false
           mise_dir: ${{ runner.temp }}/mise
-          install_args: rust
+          mise_toml: |
+            [tools]
+            rust = { version = "stable", profile = "minimal", targets = "${{ matrix.target }}" }
       - name: Build
         run: cargo build --locked --release -p haul-web --target ${{ matrix.target }}
       - name: Package
@@ -128,11 +165,13 @@ jobs:
           name: server-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+          retention-days: 7
 
   release:
-    if: github.ref_type == 'tag' || inputs.tag
+    if: github.ref_type == 'tag' || inputs.tag != ''
     needs: [desktop, server]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       id-token: write

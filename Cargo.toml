@@ -11,7 +11,27 @@ edition = "2024"
 rust-version = "1.100.1"
 repository = "https://github.com/lordsilver/haul"
 
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
 [workspace.lints.cargo]
 unused_dependencies = "deny"
 unused_workspace_dependencies = "deny"
 unused_workspace_package_fields = "deny"
+
+# Debug builds: keep full debug info for workspace crates and omit it for
+# dependencies, keeping `target/`, test binaries, and CI caches smaller and
+# faster to link.
+[profile.dev.package."*"]
+debug = false
+
+# Release binaries: thin LTO and stripped symbols for smaller, faster builds
+# without paying the compile-time cost of `codegen-units = 1`.
+[profile.release]
+lto = "thin"
+strip = true

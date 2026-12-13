@@ -10,17 +10,85 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_BUILD_WARNINGS: deny
   CARGO_TERM_COLOR: always
-  # Build-script output stays in the target tree, which the cache carries. In
-  # mbx's shared folder it was lost on every restore, so the scripts ran again
-  # and everything depending on them rebuilt.
-  MBX_SHARE_OUT_DIR: "0"
 
 jobs:
+  lint:
+    name: Lint and audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+        with:
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            rust = { version = "stable", profile = "minimal", components = "rustfmt" }
+            cargo-deny = "latest"
+            # Maintained fork: rhysd/actionlint stalled at 1.7.12, without parallel steps.
+            "github:kjanat/actionlint" = "1.17.1"
+      - parallel:
+          - name: Format
+            run: cargo fmt --all --check
+          # Known vulnerabilities, yanked crates, and crates from anywhere but
+          # crates.io (deny.toml).
+          - name: Check the crates
+            run: cargo deny --locked check advisories bans sources
+          - name: Lint workflows
+            run: actionlint
+
+  ui:
+    name: Web UI
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.stack == null ||
+      github.event.pull_request.stack.position == github.event.pull_request.stack.size
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        with:
+          mise_dir: ${{ runner.temp }}/mise
+          install_args: node pnpm
+      - name: Install UI dependencies
+        working-directory: crates/haul-web/ui
+        run: pnpm install --frozen-lockfile
+      # The built UI is committed (haul-web embeds it, and a Rust-only build
+      # needs no Node), so it has to match its sources.
+      - parallel:
+          - name: Audit UI dependencies
+            working-directory: crates/haul-web/ui
+            run: pnpm audit --prod
+          - name: Check UI
+            working-directory: crates/haul-web/ui
+            run: pnpm check
+          - name: Test UI
+            working-directory: crates/haul-web/ui
+            run: pnpm test
+          - name: Build UI
+            working-directory: crates/haul-web/ui
+            run: |
+              pnpm build
+              if [ -n "$(git status --porcelain -- dist)" ]; then
+                git status --short -- dist
+                echo "::error::ui/dist is out of date: run pnpm build in crates/haul-web/ui and commit it"
+                exit 1
+              fi
+
   check:
     name: ${{ matrix.os }}
     # In a stack of pull requests only the top one runs the checks: it holds
@@ -34,82 +102,42 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Setup tools
-        uses: jdx/mise-action@v5
-        env:
-          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
-        with:
-          mise_dir: ${{ runner.temp }}/mise
+      # Hosted Azure Linux runners mount / with discard, making bulk file
+      # deletes (cache restores, temp dirs) several times slower.
+      - name: Skip online TRIM for file deletes
+        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
+        run: sudo mount -o remount,nodiscard /
       - parallel:
-          # Fails when actions.lock drifts from the workflows or a locked commit no
-          # longer verifies upstream.
-          - name: Verify workflow lockfile
-            if: runner.os == 'Linux'
+          - name: Setup tools
+            uses: jdx/mise-action@v5
             env:
-              GH_TOKEN: ${{ github.token }}
-            run: |
-              gh extension install github/gh-actions-lock --pin v0.5.1
-              gh actions-lock --verify
-          # Known vulnerabilities, yanked crates, and crates from anywhere but
-          # crates.io (deny.toml).
-          - name: Check the crates
-            if: runner.os == 'Linux'
-            run: mise x cargo-deny -- cargo deny check advisories bans sources
-          # The target cache unpacks to more than the runner's free disk at times,
-          # which kills the job with "No space left on device".
-          - name: Free disk space and install WebKitGTK
+              MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+            with:
+              mise_dir: ${{ runner.temp }}/mise
+              mise_toml: |
+                [tools]
+                rust = { version = "stable", profile = "minimal", components = "clippy" }
+                cargo-nextest = "latest"
+          - name: Install WebKitGTK
             if: runner.os == 'Linux'
             run: |
-              df -h /
-              sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-              df -h /
               sudo apt-get update
               sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
-          - name: Format
-            if: runner.os == 'Linux'
-            run: cargo fmt --all --check
-          - name: Install UI dependencies
-            if: runner.os == 'Linux'
-            working-directory: crates/haul-web/ui
-            run: pnpm install --frozen-lockfile
       # Mr. Boxington target mode: restores the pruned target tree and Cargo
-      # registry, so a change rebuilds only what it touches.
+      # registry, plus incremental workspace state across pushes.
       - name: Cache Cargo with mbx
         uses: jdx/mr-boxington-action@v1
-      # The built UI is committed (haul-web embeds it, and a Rust-only build
-      # needs no Node), so it has to match its sources.
-      - parallel:
-          - name: Audit UI dependencies
-            if: runner.os == 'Linux'
-            working-directory: crates/haul-web/ui
-            run: pnpm audit --prod
-          - name: Check UI
-            if: runner.os == 'Linux'
-            working-directory: crates/haul-web/ui
-            run: pnpm check
-          - name: Test UI
-            if: runner.os == 'Linux'
-            working-directory: crates/haul-web/ui
-            run: pnpm test
-          - name: Build UI
-            if: runner.os == 'Linux'
-            working-directory: crates/haul-web/ui
-            run: |
-              pnpm build
-              if [ -n "$(git status --porcelain -- dist)" ]; then
-                git status --short -- dist
-                echo "::error::ui/dist is out of date: run pnpm build in crates/haul-web/ui and commit it"
-                exit 1
-              fi
       - name: Clippy
         run: mbx clippy --locked --workspace --all-targets
       - name: Test
-        run: mbx test --locked --workspace
-      # `cargo test` writes the UI's TypeScript types from the Rust ones (ts-rs).
+        run: mbx nextest run --locked --workspace
+      # `cargo test` / `cargo nextest` writes the UI's TypeScript types from the
+      # Rust ones (ts-rs).
       - name: Check the UI's types
         if: runner.os == 'Linux'
         run: |

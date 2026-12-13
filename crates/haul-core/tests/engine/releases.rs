@@ -1357,17 +1357,20 @@ async fn run(release: &Arc<Release>, order: Order) -> Run {
         // A host's wait (gofile's rate limit) over, what it held back is
         // asked again.
         for _ in 0..3 {
-            if settled.is_err() {
+            if settled.is_err() || !engine.debug_end_waits() {
                 break;
             }
-            engine.debug_end_waits();
             settled = drive(&engine, &stand, &mut desktop, |_| false).await;
         }
         // A gated source's own tries, spent (FLOW-01), before the end.
         if release.sources.iter().any(|s| s.gated) {
             for _ in 0..3 {
+                let mut retried = false;
                 for w in engine.snapshot().wrappers {
-                    engine.debug_retry_now(&w.id);
+                    retried |= engine.debug_retry_now(&w.id);
+                }
+                if !retried {
+                    break;
                 }
                 settled = settled.and(drive(&engine, &stand, &mut desktop, |_| false).await);
             }
@@ -1743,73 +1746,70 @@ fn check(r: &Release, run: &Run, c: &Check) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // The suite.
 
-#[tokio::test]
-async fn every_release_comes_to_one_release() {
+async fn check_case(name: &str) {
     let _turn = ONE_AT_A_TIME.lock().await;
-    let only = std::env::var("HAUL_RELEASE_CASE").ok();
+    let release = cases()
+        .into_iter()
+        .find(|r| r.case == name)
+        .unwrap_or_else(|| panic!("unknown release case {name:?}"));
+    let release = Arc::new(release);
+    let mut runs = Vec::new();
+    for &order in &release.orders {
+        runs.push(run(&release, order).await);
+    }
     let mut table = Vec::new();
     let mut wrong = 0;
-    for release in cases() {
-        if only.as_deref().is_some_and(|o| !release.case.contains(o)) {
-            continue;
-        }
-        let release = Arc::new(release);
-        let mut runs = Vec::new();
-        for &order in &release.orders {
-            runs.push(run(&release, order).await);
-        }
-        table.push(format!("{} ({}):", release.case, release.title));
-        for r in &runs {
-            table.push(format!(
-                "       {:<26} read {:?}; {}{}",
-                r.order.label(),
-                r.arrived,
-                r.friction_line(),
-                if r.unexpected.is_empty() {
-                    String::new()
-                } else {
-                    format!("; passes not stood in for: {:?}", r.unexpected)
-                }
-            ));
-        }
-        for want in &release.wants {
-            let got: Result<(), String> = match &want.check {
-                Check::SameEveryOrder => {
-                    let first = digest(&release, &runs[0]);
-                    match runs.iter().find(|r| digest(&release, r) != first) {
-                        None => Ok(()),
-                        Some(r) => Err(format!(
-                            "{} differs from {}:\n           {}\n           {first}",
-                            r.order.label(),
-                            runs[0].order.label(),
-                            digest(&release, r)
-                        )),
-                    }
-                }
-                c => runs
-                    .iter()
-                    .find_map(|r| {
-                        check(&release, r, c)
-                            .err()
-                            .map(|e| format!("{}: {e}", r.order.label()))
-                    })
-                    .map_or(Ok(()), Err),
-            };
-            let (mark, ok) = match (&got, want.until) {
-                (Ok(()), None) => ("pass".to_string(), true),
-                (Err(_), None) => ("FAIL".to_string(), false),
-                (Err(_), Some(task)) => (format!("xfail {task}"), true),
-                (Ok(()), Some(task)) => (format!("XPASS {task}"), false),
-            };
-            if !ok {
-                wrong += 1;
+    table.push(format!("{} ({}):", release.case, release.title));
+    for r in &runs {
+        table.push(format!(
+            "       {:<26} read {:?}; {}{}",
+            r.order.label(),
+            r.arrived,
+            r.friction_line(),
+            if r.unexpected.is_empty() {
+                String::new()
+            } else {
+                format!("; passes not stood in for: {:?}", r.unexpected)
             }
-            let detail = match &got {
-                Ok(()) => String::new(),
-                Err(e) => format!(": {e}"),
-            };
-            table.push(format!("  {mark:<14} {}{detail}", want.check.says()));
+        ));
+    }
+    for want in &release.wants {
+        let got: Result<(), String> = match &want.check {
+            Check::SameEveryOrder => {
+                let first = digest(&release, &runs[0]);
+                match runs.iter().find(|r| digest(&release, r) != first) {
+                    None => Ok(()),
+                    Some(r) => Err(format!(
+                        "{} differs from {}:\n           {}\n           {first}",
+                        r.order.label(),
+                        runs[0].order.label(),
+                        digest(&release, r)
+                    )),
+                }
+            }
+            c => runs
+                .iter()
+                .find_map(|r| {
+                    check(&release, r, c)
+                        .err()
+                        .map(|e| format!("{}: {e}", r.order.label()))
+                })
+                .map_or(Ok(()), Err),
+        };
+        let (mark, ok) = match (&got, want.until) {
+            (Ok(()), None) => ("pass".to_string(), true),
+            (Err(_), None) => ("FAIL".to_string(), false),
+            (Err(_), Some(task)) => (format!("xfail {task}"), true),
+            (Ok(()), Some(task)) => (format!("XPASS {task}"), false),
+        };
+        if !ok {
+            wrong += 1;
         }
+        let detail = match &got {
+            Ok(()) => String::new(),
+            Err(e) => format!(": {e}"),
+        };
+        table.push(format!("  {mark:<14} {}{detail}", want.check.says()));
     }
     let table = table.join("\n");
     assert_eq!(
@@ -1817,6 +1817,40 @@ async fn every_release_comes_to_one_release() {
         "{wrong} of the release suite's checks failed, or passed while marked to fail:\n{table}"
     );
     println!("{table}");
+}
+
+macro_rules! release_cases {
+    ($($fn_name:ident => $case_name:literal,)+) => {
+        $(
+            #[tokio::test]
+            async fn $fn_name() {
+                check_case($case_name).await;
+            }
+        )+
+
+        #[test]
+        fn every_defined_release_case_has_a_test() {
+            let defined: Vec<&str> = cases().into_iter().map(|r| r.case).collect();
+            let wired: Vec<&str> = vec![$($case_name),+];
+            assert_eq!(defined, wired, "update release_cases! when adding or renaming a case");
+        }
+    };
+}
+
+release_cases! {
+    release_copy_marks => "copy marks",
+    release_id_names => "ID names",
+    release_rounded_sizes => "rounded sizes",
+    release_generic_title_shared_by_unrelated_sets => "a generic title shared by unrelated sets",
+    release_unnamed_rows => "n/a rows",
+    release_interstitial_title_as_name => "an interstitial's title as a name",
+    release_two_splits_one_dead => "two splits, one dead",
+    release_two_live_splits => "two live splits",
+    release_missing_part_from_some_containers => "a part missing from some containers",
+    release_two_unrelated_sets_same_title => "two unrelated sets with the same title and count",
+    release_every_hosts_copy_gone => "every host's copy gone",
+    release_acceptance_case => "the acceptance case",
+    release_acceptance_case_two_puzzles => "the acceptance case, two containers behind a puzzle",
 }
 
 /// What a report needs for these problems (TEST-04): a paste that lists

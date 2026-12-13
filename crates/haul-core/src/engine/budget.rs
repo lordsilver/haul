@@ -121,6 +121,11 @@ impl Budgets {
         self.0.get(host).is_none_or(|b| b.ready(now))
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub fn any_waiting(&self, now: Instant) -> bool {
+        self.0.values().any(|b| !b.ready(now))
+    }
+
     pub fn of(&mut self, host: &str, now: Instant) -> &mut Budget {
         self.0
             .entry(host.to_string())
