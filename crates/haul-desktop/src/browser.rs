@@ -332,8 +332,10 @@ impl Browser {
                     }
                 }
                 Ended::Page(chromium::Outcome::WantsPerson(look)) => {
-                    if let Some(title) = look.page.get("title").and_then(|v| v.as_str())
-                        && let Some(reason) = engine.page_part_conflict(&id, title)
+                    if let Some(title) = serde_json::from_str::<serde_json::Value>(&look.page)
+                        .ok()
+                        .and_then(|v| v.get("title")?.as_str().map(str::to_string))
+                        && let Some(reason) = engine.page_part_conflict(&id, &title)
                     {
                         tracing::info!(item = %id, "{host}: {reason}");
                         engine.page_failed(&id, &reason);
