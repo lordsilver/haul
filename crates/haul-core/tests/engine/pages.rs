@@ -1541,3 +1541,92 @@ async fn a_person_asked_counts_in_the_friction_count() {
     let report = engine.diagnostics(serde_json::Value::Null);
     assert_eq!(report["friction"][0]["asks"][0]["gate"], "reCAPTCHA");
 }
+
+/// When a row has several mirrors whose pages Haul's browser can pass,
+/// failing the first mirror's pass moves on to the next untried mirror
+/// instead of parking on the first mirror until the retry timer fires.
+#[tokio::test]
+async fn a_row_with_several_browser_mirrors_tries_the_next_one() {
+    let t = Setup::new().await;
+    let engine = Engine::start(through_stand_in(&t)).await.unwrap();
+    engine.set_pages_pass(true);
+    let first = "http://ddownload.com/dd/abc123#Example.part1.rar";
+    let second = "https://gofile.io/d/xyz789#Example.part1.rar";
+    engine.add_text(&format!("{first}\n{second}"), "");
+    let s = wait_for(&engine, "first passable mirror starts passing", |s| {
+        s.items.len() == 1 && s.items[0].status.as_str() == "passing"
+    })
+    .await;
+    let id = s.items[0].id.clone();
+    let first_page = engine.page_for(&id).expect("first pass page");
+    let other_page = if first_page == first { second } else { first };
+    assert!(
+        engine
+            .page_part_conflict(&id, "Example.part2.rar")
+            .is_some()
+    );
+    assert!(
+        engine
+            .page_part_conflict(&id, "Example.part1.rar")
+            .is_none()
+    );
+
+    // First mirror wants a person -> the row tries the remaining mirror and
+    // then passes it in the browser without parking on the first mirror.
+    assert!(!engine.page_wants_person(&id));
+    let s = wait_for(&engine, "second passable mirror enters passing", |s| {
+        s.items.len() == 1
+            && s.items[0].status.as_str() == "passing"
+            && s.items[0].open_urls.iter().any(|u| u == other_page)
+    })
+    .await;
+    assert_eq!(engine.page_for(&id).as_deref(), Some(other_page));
+    assert_eq!(s.items[0].open_urls, [first, second]);
+
+    // Once every passable mirror has been tried, the row waits with both
+    // pages still available for Open here and retry countdown exposed.
+    assert!(!engine.page_wants_person(&id));
+    let s = wait_for(&engine, "waiting after all passable mirrors tried", |s| {
+        s.items[0].status.as_str() == "waiting"
+    })
+    .await;
+    assert_eq!(s.items[0].open_urls, [first, second]);
+    assert!(s.items[0].retry_in > 0);
+    assert_eq!(s.items[0].again, s.items[0].retry_in);
+}
+
+/// A direct link handed back by a browser pass that fails with zero bytes
+/// served (for example HTTP 401/403) must not immediately re-enter `passing`
+/// in an infinite loop on the same mirror.
+#[tokio::test]
+async fn a_handed_link_that_fails_immediately_does_not_repass_in_a_loop() {
+    let t = Setup::new().await;
+    let engine = Engine::start(through_stand_in(&t)).await.unwrap();
+    engine.set_pages_pass(true);
+    let page = "http://ddownload.com/dd/abc123";
+    let id = ddownload_waiting_its_pass(&engine, page).await;
+
+    // Browser pass hands back a URL that answers 403 immediately (0 bytes).
+    engine
+        .set_direct(&id, &format!("{}/refuse", t.ip), BTreeMap::new(), None)
+        .unwrap();
+    let s = wait_for(
+        &engine,
+        "row stops re-passing after zero-byte failure",
+        |s| s.items[0].status.as_str() == "waiting" || s.items[0].status.as_str() == "captcha",
+    )
+    .await;
+    assert_ne!(s.items[0].status.as_str(), "passing");
+    assert_eq!(s.items[0].open_urls, [page]);
+    assert!(
+        engine
+            .plan_passes(&haul_core::Browsing {
+                out_of_sight: &[],
+                with_person: &|_| false,
+                has_page: &|_| false,
+            })
+            .start
+            .is_none(),
+        "must not immediately launch another pass on the same mirror"
+    );
+}

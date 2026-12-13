@@ -248,11 +248,30 @@ impl Engine {
             return false;
         }
         let mut st = self.lock();
+        let now = Instant::now();
+        if let Some(page) = st
+            .items
+            .get(id)
+            .and_then(|it| self.next_pass_page(&st, it, now))
+            .map(str::to_string)
+        {
+            if let Some(it) = st.items.get_mut(id) {
+                it.page_tried.insert(page);
+            }
+            if st
+                .items
+                .get(id)
+                .is_some_and(|it| self.next_pass_page(&st, it, now).is_some())
+            {
+                self.publish(st);
+                return false;
+            }
+        }
         let mut tell = true;
         if let Some(it) = st.items.get(id) {
             // Nobody hears of it while its page has tries of its own left;
             // once they are spent, the person is told, once.
-            let left = self.page_retry_at(&st, it, Instant::now()).is_some();
+            let left = self.page_retry_at(&st, it, now).is_some();
             tell = !left && !it.told_person;
             // A source its release does without: set aside, unread, and
             // tried again quietly once a day (plan FLOW-02).
@@ -343,6 +362,15 @@ impl Engine {
         tell
     }
 
+    /// Whether a page title or file name conflicts with the archive part row
+    /// `id` expects, so a mismatched mirror is dropped instead of retried.
+    pub fn page_part_conflict(&self, id: &str, reported: &str) -> Option<String> {
+        self.lock()
+            .items
+            .get(id)
+            .and_then(|it| it.part_conflict(reported))
+    }
+
     /// As [`Engine::page_wants_person`], for a page past its checks that
     /// shows all it will: only a click from the person leads on, so it is
     /// not passed again on a timer.
@@ -354,6 +382,7 @@ impl Engine {
         // told at once.
         if let Some(it) = self.lock().items.get_mut(id) {
             it.auto_retries = AUTO_RETRIES;
+            it.page_tried.extend(it.manual_urls.iter().cloned());
         }
         let tell = self.page_wants_person(id);
         let mut st = self.lock();
@@ -787,6 +816,7 @@ impl Engine {
         if let Some(it) = st.items.get_mut(id) {
             tracing::info!(item = %id, "{page}: {reason}");
             it.manual_urls.remove(&page);
+            it.page_tried.remove(&page);
             if for_good {
                 it.gone.insert(page.clone());
             }
@@ -902,6 +932,7 @@ impl Engine {
         it.reset_retries();
         it.not_before = None;
         it.manual_urls.clear();
+        it.page_tried.clear();
         // A copy reported deleted stays out, whatever else was handed back.
         let gone = it.gone.clone();
         it.failed.retain(|m| gone.contains(m));
@@ -929,9 +960,10 @@ impl Engine {
         };
         let on_host = |m: &&Mirror| *m.host == *host;
         let passed = || {
-            (self.pages_pass() && !it.page_wants_person())
+            (!it.page_wants_person())
                 .then(|| {
-                    open().find(|m| st.passes(m) && self.pass_held_for(st, it, m, now).is_none())
+                    self.next_pass_page(st, it, now)
+                        .and_then(|u| it.mirrors.iter().find(|m| m.as_str() == u))
                 })
                 .flatten()
         };
@@ -978,23 +1010,47 @@ impl Engine {
         st.draining.is_none() && st.passes(url) && free()
     }
 
+    /// The next untried passable mirror in `manual_urls` for row `it`.
+    pub(super) fn next_pass_page<'a>(
+        &self,
+        st: &State,
+        it: &'a Item,
+        now: Instant,
+    ) -> Option<&'a str> {
+        if !self.pages_pass() {
+            return None;
+        }
+        let cfg = self.cfg();
+        it.mirrors
+            .iter()
+            .filter(|m| {
+                it.manual_urls.contains(m.as_str())
+                    && !it.page_tried.contains(m.as_str())
+                    && !cfg.is_disabled(&m.host)
+                    && !it.failed.contains(m.as_str())
+            })
+            .find(|m| st.passes(m) && self.pass_held_for(st, it, m, now).is_none())
+            .map(|m| m.as_str())
+    }
+
     /// Whether row `it`, waiting for a person, has the desktop app pass one
     /// of its pages by itself, in turn, first: nothing for the person yet.
     pub(super) fn passing(&self, st: &State, it: &Item, now: Instant) -> bool {
-        self.pages_pass()
-            && !it.page_wants_person()
-            && it
-                .manual_urls
-                .iter()
-                .any(|u| st.passes(u) && self.pass_held_for(st, it, u, now).is_none())
+        !it.page_wants_person() && self.next_pass_page(st, it, now).is_some()
     }
 
-    /// The page a person should open for this item: not one whose host asked
-    /// the address to wait, while it has another.
+    /// The page a person should open for this item (or the mirror currently
+    /// being passed out of sight): prefers the active untried pass mirror,
+    /// then any mirror whose host did not ask the address to wait.
     pub fn page_for(&self, id: &str) -> Option<String> {
         let st = self.lock();
         let it = st.items.get(id)?;
         let now = Instant::now();
+        if self.passing(&st, it, now)
+            && let Some(page) = self.next_pass_page(&st, it, now)
+        {
+            return Some(page.to_string());
+        }
         let open = || {
             it.mirrors
                 .iter()

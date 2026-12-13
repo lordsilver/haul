@@ -222,6 +222,7 @@ export const ItemRow = memo(function ItemRow({
 }) {
   const [pasting, setPasting] = useState(false);
   const needs = it.status === 'captcha';
+  const canOpen = needs || (it.status === 'waiting' && it.open_urls.length > 0);
   const hint = ctx.desktop
     ? 'Open here, solve the page and press its download button: Haul takes the download over.'
     : 'Open the page, solve it, then copy the final download link and paste it here.';
@@ -257,7 +258,7 @@ export const ItemRow = memo(function ItemRow({
           <Subtitle it={it} off={ctx.off} />
         </div>
         <div className={COLUMNS.progress}>
-          {needs ? (
+          {canOpen ? (
             <NeedsYou w={it} desktop={ctx.desktop} paste={() => setPasting(true)} hint={hint} />
           ) : (
             <>
@@ -274,7 +275,7 @@ export const ItemRow = memo(function ItemRow({
         </div>
         <RowActions it={it} ctx={ctx} />
       </div>
-      {pasting && needs ? (
+      {pasting && canOpen ? (
         <div className="mt-2.5 pl-[68px]">
           <PasteLink w={it} close={() => setPasting(false)} done={`Using your link for ${it.name}`} />
         </div>

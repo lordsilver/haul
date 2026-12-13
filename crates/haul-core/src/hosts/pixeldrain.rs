@@ -1,5 +1,5 @@
-//! pixeldrain: public API for files (`/u/ID`) and lists (`/l/ID`), with an
-//! optional API key.
+//! pixeldrain: public API for files (`/u/ID`), lists (`/l/ID`), and shared
+//! filesystem entries (`/d/ID[/path]`), with an optional API key.
 
 use std::{collections::BTreeMap, sync::LazyLock};
 
@@ -36,6 +36,61 @@ struct List {
     files: Vec<File>,
 }
 
+#[derive(Deserialize)]
+struct FsStat {
+    #[serde(default)]
+    path: Vec<FsNode>,
+    #[serde(default)]
+    base_index: usize,
+    #[serde(default)]
+    children: Vec<FsNode>,
+}
+
+#[derive(Deserialize)]
+struct FsNode {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    file_size: Option<u64>,
+    #[serde(default)]
+    sha256_sum: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    abuse_type: String,
+}
+
+impl FsNode {
+    fn checksum(&self) -> Option<Checksum> {
+        Checksum::from_hex(Algo::Sha256, self.sha256_sum.as_deref()?)
+    }
+}
+
+/// The filesystem path after `/d/`, preserving already-encoded segments.
+fn filesystem_path(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let rest = parsed.path().strip_prefix("/d/")?.trim_matches('/');
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+fn filesystem_download_url(base: &str, fs_path: &str, child: Option<&FsNode>) -> String {
+    if let Some(node) = child {
+        if let Some(id) = node.id.as_deref().filter(|s| !s.is_empty()) {
+            return format!("{base}/api/filesystem/{id}?attach");
+        }
+        if let Ok(mut u) = url::Url::parse(&format!("{base}/api/filesystem/{fs_path}")) {
+            if let Ok(mut segs) = u.path_segments_mut() {
+                segs.push(&node.name);
+            }
+            u.set_query(Some("attach"));
+            return u.to_string();
+        }
+    }
+    format!("{base}/api/filesystem/{fs_path}?attach")
+}
+
 fn auth(cx: &Cx<'_>) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     if let Some(key) = cx.cfg.account("pixeldrain_key") {
@@ -59,10 +114,60 @@ fn request(
 
 pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, ResolveError> {
     let headers = auth(cx);
+    let base = &cx.cfg.endpoints.pixeldrain;
+    if let Some(fs_path) = filesystem_path(url) {
+        let r = request(
+            cx,
+            format!("{base}/api/filesystem/{fs_path}?stat"),
+            &headers,
+        )
+        .send()
+        .await?;
+        let stat: FsStat = super::api_json(r, "pixeldrain").await?;
+        let node = stat
+            .path
+            .get(stat.base_index)
+            .or_else(|| stat.path.last())
+            .ok_or_else(|| ResolveError::failed("pixeldrain: empty filesystem response"))?;
+        if !node.abuse_type.is_empty() {
+            return Err(ResolveError::gone(format!(
+                "pixeldrain: {}",
+                node.abuse_type
+            )));
+        }
+        if node.kind == "dir" {
+            let entries: Vec<Entry> = stat
+                .children
+                .iter()
+                .filter(|c| c.kind == "file" && c.abuse_type.is_empty())
+                .map(|c| Entry {
+                    url: filesystem_download_url(base, &fs_path, Some(c)),
+                    name: (!c.name.is_empty()).then(|| c.name.clone()),
+                    size: c.file_size,
+                    headers: headers.clone(),
+                    checksum: c.checksum(),
+                    ..Entry::default()
+                })
+                .collect();
+            if entries.is_empty() {
+                return Err(ResolveError::gone(
+                    "pixeldrain: shared directory holds no files",
+                ));
+            }
+            return Ok(entries);
+        }
+        return Ok(vec![Entry {
+            url: filesystem_download_url(base, &fs_path, None),
+            name: (!node.name.is_empty()).then(|| node.name.clone()),
+            size: node.file_size,
+            headers,
+            checksum: node.checksum(),
+            ..Entry::default()
+        }]);
+    }
     let caps = LINK
         .captures(url)
         .ok_or_else(|| ResolveError::failed("bad pixeldrain url"))?;
-    let base = &cx.cfg.endpoints.pixeldrain;
     let id = &caps[2];
     if &caps[1] == "l" {
         let r = request(cx, format!("{base}/api/list/{id}"), &headers)
@@ -109,10 +214,45 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
 /// What pixeldrain says of the file at `url` before a download: its name,
 /// size and checksum, or that it is gone (a 404 from its API: deleted).
 pub(super) async fn look(cx: &Cx<'_>, url: &str) -> super::Look {
+    let base = &cx.cfg.endpoints.pixeldrain;
+    if let Some(fs_path) = filesystem_path(url) {
+        let Ok(r) = request(
+            cx,
+            format!("{base}/api/filesystem/{fs_path}?stat"),
+            &auth(cx),
+        )
+        .send()
+        .await
+        else {
+            return super::Look::Unknown;
+        };
+        if matches!(r.status().as_u16(), 404 | 410) {
+            return super::Look::Gone("pixeldrain: the file was deleted".into());
+        }
+        if r.status() != 200 {
+            return super::Look::Unknown;
+        }
+        let Ok(stat) = r.json::<FsStat>().await else {
+            return super::Look::Unknown;
+        };
+        let Some(node) = stat.path.get(stat.base_index).or_else(|| stat.path.last()) else {
+            return super::Look::Unknown;
+        };
+        if !node.abuse_type.is_empty() {
+            return super::Look::Gone(format!("pixeldrain: {}", node.abuse_type));
+        }
+        if node.kind == "file" && !node.name.is_empty() {
+            return super::Look::Found(Probed {
+                checksum: node.checksum(),
+                name: node.name.clone(),
+                size: node.file_size,
+            });
+        }
+        return super::Look::Unknown;
+    }
     let Some(caps) = LINK.captures(url).filter(|c| &c[1] == "u") else {
         return super::Look::Unknown;
     };
-    let base = &cx.cfg.endpoints.pixeldrain;
     let Ok(r) = request(cx, format!("{base}/api/file/{}/info", &caps[2]), &auth(cx))
         .send()
         .await

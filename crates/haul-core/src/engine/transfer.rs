@@ -343,9 +343,16 @@ impl Engine {
                     if !(self.pages_pass() && st.passes(url)) {
                         drop_tentative_row(&mut st, id, "wants a person");
                     }
+                    let passes = self.pages_pass() && st.passes(url);
                     if let Some(it) = st.items.get_mut(id) {
                         drop_used_pre(it, url);
                         it.manual_urls.insert(url.to_string());
+                        if passes
+                            && !it.page_tried.contains(url)
+                            && it.page == crate::item::PageTurn::WithPerson
+                        {
+                            it.page = crate::item::PageTurn::InTurn;
+                        }
                         it.set_error(message, Trouble::Needs(need));
                         it.status = Status::Queued;
                     }
@@ -507,13 +514,29 @@ impl Engine {
         it.retries = 0;
         // A link handed back for another mirror stays that mirror's.
         let was_manual = it.manual && it.pre_for.as_deref().is_none_or(|p| p == url);
+        let zero_progress = it.done == it.attempt_from;
         drop_used_pre(it, url);
         if was_manual {
             // The user's link died or expired: ask again.
             it.manual_urls.insert(url.to_string());
+            if zero_progress {
+                // The handed-back link never served a single byte (for example
+                // HTTP 401/403): mark this mirror tried so the browser does not
+                // immediately re-pass it in an infinite loop.
+                it.page_tried.insert(url.to_string());
+                if !st
+                    .items
+                    .get(id)
+                    .is_some_and(|it| self.next_pass_page(st, it, Instant::now()).is_some())
+                    && let Some(it) = st.items.get_mut(id)
+                {
+                    it.page = crate::item::PageTurn::WithPerson;
+                }
+            }
         } else {
             it.failed.insert(url.to_string());
         }
+        let it = st.items.get_mut(id)?;
         let left = it.failed.len() < it.mirrors.len();
         it.status = match (left, it.unstarted) {
             // Nobody started it: a lost mirror leaves it waiting for them.

@@ -31,6 +31,7 @@ describe('caption', () => {
 
   test('waits and failures say when the next try is', () => {
     expect(caption(item({ status: 'waiting', wait: 90 }), false)).toBe('Retrying in 1m 30s');
+    expect(caption(item({ status: 'waiting', retry_in: 300 }), false)).toBe('Retrying in 5m 0s');
     expect(caption(item({ status: 'waiting' }), false)).toBe('Waiting');
     expect(caption(item({ status: 'error', retry_in: 30 }), false)).toBe('Failed · retrying in 30s');
     expect(caption(item({ status: 'error' }), false)).toBe('Failed');

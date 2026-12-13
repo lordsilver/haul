@@ -82,7 +82,11 @@
       watch() {
         let since = 0;
         const look = () => {
-          const button = document.getElementById("download-link");
+          const button =
+            document.getElementById("download-link") ||
+            document.querySelector(
+              'a[href^="https://vikingfile.com/d/"], a[href^="https://vik1ngfile.site/d/"], a[href^="https://vik1ngf1le.online/d/"]',
+            );
           if (!button) return;
           const url = button.getAttribute("href");
           if (url && url !== "#") {

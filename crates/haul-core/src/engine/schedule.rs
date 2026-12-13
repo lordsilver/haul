@@ -302,7 +302,8 @@ impl Engine {
                 it.manual_urls
                     .iter()
                     .find(|m| {
-                        st.passes(m)
+                        !it.page_tried.contains(*m)
+                            && st.passes(m)
                             && !off(m)
                             && wanted(m)
                             && !it.failed.contains(*m)

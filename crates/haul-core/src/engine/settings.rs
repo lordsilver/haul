@@ -845,11 +845,13 @@ impl Engine {
                 // Haul's browser failed, not the page: passed again in turn,
                 // using none of the page's tries.
                 it.retry_at = None;
+                it.page_tried.clear();
                 it.page = PageTurn::InTurn;
                 tracing::info!(item = %id, "passing its page again after the browser failed");
             } else if usable {
                 it.retry_at = None;
                 it.auto_retries += 1;
+                it.page_tried.clear();
                 it.page = PageTurn::OnItsOwn;
                 tracing::info!(item = %id, "passing its page again on its own ({} of {AUTO_RETRIES})", it.auto_retries);
             } else {

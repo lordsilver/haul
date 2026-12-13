@@ -160,6 +160,99 @@ async fn pixeldrain_file_list_and_captcha() {
 }
 
 #[tokio::test]
+async fn pixeldrain_filesystem_file_and_dir() {
+    let app = Router::new().route(
+        "/api/filesystem/{*path}",
+        get(|Path(path): Path<String>| async move {
+            match path.as_str() {
+                "abc12345" => Json(json!({
+                    "path": [{
+                        "type": "file",
+                        "name": "archive.part1.rar",
+                        "file_size": 4096,
+                        "sha256_sum": "a".repeat(64),
+                        "id": "abc12345",
+                    }],
+                    "base_index": 0,
+                    "children": [],
+                }))
+                .into_response(),
+                "dir12345" => Json(json!({
+                    "path": [{
+                        "type": "dir",
+                        "name": "Example.Set",
+                        "id": "dir12345",
+                    }],
+                    "base_index": 0,
+                    "children": [
+                        {
+                            "type": "file",
+                            "name": "archive.part1.rar",
+                            "file_size": 2048,
+                            "id": "child001",
+                        },
+                        {
+                            "type": "file",
+                            "name": "archive part2.rar",
+                            "file_size": 1024,
+                        },
+                        {
+                            "type": "dir",
+                            "name": "nested",
+                        },
+                    ],
+                }))
+                .into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }),
+    );
+    let base = serve(app).await;
+    let cfg = config(&base);
+    let (http, tokens) = (http(), Tokens::default());
+    let cx = context(&http, &cfg, &tokens);
+
+    let sha = Checksum::from_hex(Algo::Sha256, &"a".repeat(64));
+    let file = pixeldrain::resolve(&cx, "https://pixeldrain.com/d/abc12345")
+        .await
+        .unwrap();
+    assert_eq!(file.len(), 1);
+    assert_eq!(
+        file[0].url,
+        format!("{base}/api/filesystem/abc12345?attach")
+    );
+    assert_eq!(file[0].name.as_deref(), Some("archive.part1.rar"));
+    assert_eq!(file[0].size, Some(4096));
+    assert_eq!(file[0].checksum, sha);
+
+    assert_eq!(
+        pixeldrain::look(&cx, "https://pixeldrain.com/d/abc12345").await,
+        Look::Found(Probed {
+            name: "archive.part1.rar".into(),
+            size: Some(4096),
+            checksum: sha,
+        })
+    );
+
+    let dir = pixeldrain::resolve(&cx, "https://pixeldrain.com/d/dir12345")
+        .await
+        .unwrap();
+    assert_eq!(dir.len(), 2);
+    assert_eq!(dir[0].url, format!("{base}/api/filesystem/child001?attach"));
+    assert_eq!(dir[0].name.as_deref(), Some("archive.part1.rar"));
+    assert_eq!(
+        dir[1].url,
+        format!("{base}/api/filesystem/dir12345/archive%20part2.rar?attach")
+    );
+    assert_eq!(dir[1].size, Some(1024));
+
+    assert_eq!(
+        pixeldrain::look(&cx, "https://pixeldrain.com/d/gone1234").await,
+        Look::Gone("pixeldrain: the file was deleted".into())
+    );
+}
+
+#[tokio::test]
 async fn gofile_asks_nothing_without_an_account_and_lists_folders_with_one() {
     let calls = Arc::new(AtomicUsize::new(0));
     let counter = calls.clone();

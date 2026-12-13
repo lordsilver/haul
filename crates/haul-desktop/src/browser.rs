@@ -212,33 +212,48 @@ impl Browser {
             let scripts = page_scripts(lists, walk);
             // Passed again at once while the browser closes the page by
             // itself, the row's pass running meanwhile.
-            let outcome = run_tries(&names, &handle.stop, &id, &url, |browser| {
-                chromium::pass(chromium::Pass {
-                    exe: &browsers[browser].exe,
-                    item: &id,
-                    url: &reached,
-                    profile: paths::pass_profile(engine.data_dir(), &site, browser > 0),
-                    proxy,
-                    scripts: &scripts,
-                    show_after: SHOW_AFTER + hosts::page_takes(&url),
-                    handle: handle.clone(),
-                    take_links: if lists { Some(&take) } else { None },
-                    // A page that lists links has shown all it will once it
-                    // settles past its checks; a walk tells by itself.
-                    ends_settled: lists && !walk,
-                    // A file's page on a host Haul has no recipe for: its
-                    // download button is pressed, as a person would. Never
-                    // on a wrapper's or a paste's page.
-                    press_download: !walk && hosts::presses_download(&url, lists),
-                    // A host's own page may lead to its file elsewhere; any
-                    // other page shows what it has where it is.
-                    keep_to_site: !hosts::page_passes(&url),
-                    // A page Haul reads itself, once the browser is past the
-                    // check in front of its site.
-                    hand_clearance: engine.takes_clearance(&url),
-                    walk,
+            let run_pass = |force_offscreen: bool| {
+                run_tries(&names, &handle.stop, &id, &url, |browser| {
+                    chromium::pass(chromium::Pass {
+                        exe: &browsers[browser].exe,
+                        item: &id,
+                        url: &reached,
+                        profile: paths::pass_profile(engine.data_dir(), &site, browser > 0),
+                        proxy,
+                        scripts: &scripts,
+                        show_after: SHOW_AFTER + hosts::page_takes(&url),
+                        handle: handle.clone(),
+                        take_links: if lists { Some(&take) } else { None },
+                        // A page that lists links has shown all it will once it
+                        // settles past its checks; a walk tells by itself.
+                        ends_settled: lists && !walk,
+                        // A file's page on a host Haul has no recipe for: its
+                        // download button is pressed, as a person would. Never
+                        // on a wrapper's or a paste's page.
+                        press_download: !walk && hosts::presses_download(&url, lists),
+                        // A host's own page may lead to its file elsewhere; any
+                        // other page shows what it has where it is.
+                        keep_to_site: !hosts::page_passes(&url),
+                        // A page Haul reads itself, once the browser is past the
+                        // check in front of its site.
+                        hand_clearance: engine.takes_clearance(&url),
+                        walk,
+                        force_offscreen,
+                    })
                 })
-            });
+            };
+            let mut outcome = run_pass(false);
+            if chromium::headless()
+                && !handle.stop.load(std::sync::atomic::Ordering::Relaxed)
+                && let Ended::Page(chromium::Outcome::WantsPerson(ref look)) = outcome
+                && hosts::gates::detect(&look.page) == Some(hosts::gates::Gate::Turnstile)
+            {
+                tracing::info!(
+                    item = %id,
+                    "{host} Turnstile did not pass headless; retrying off-screen"
+                );
+                outcome = run_pass(true);
+            }
             passes(&all).remove(&id);
             match outcome {
                 Ended::Page(chromium::Outcome::Files { files, agent, page }) => {
@@ -317,6 +332,15 @@ impl Browser {
                     }
                 }
                 Ended::Page(chromium::Outcome::WantsPerson(look)) => {
+                    if let Some(title) = serde_json::from_str::<serde_json::Value>(&look.page)
+                        .ok()
+                        .and_then(|v| v.get("title")?.as_str().map(str::to_string))
+                        && let Some(reason) = engine.page_part_conflict(&id, &title)
+                    {
+                        tracing::info!(item = %id, "{host}: {reason}");
+                        engine.page_failed(&id, &reason);
+                        return;
+                    }
                     // The gate it shows, when Haul knows it by its marks.
                     let gate = hosts::gates::detect(&look.page);
                     let named = gate.map_or("its check", |g| g.name());

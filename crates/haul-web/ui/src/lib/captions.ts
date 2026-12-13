@@ -34,8 +34,10 @@ export function caption(it: ItemView, paused: boolean): string {
       return it.verifying ? diskCaption(it, paused) : 'Checking the link…';
     case 'resolving':
       return it.verifying ? diskCaption(it, paused) : 'Starting…';
-    case 'waiting':
-      return it.wait ? `Retrying in ${duration(it.wait)}` : 'Waiting';
+    case 'waiting': {
+      const left = it.wait || it.retry_in;
+      return left ? `Retrying in ${duration(left)}` : 'Waiting';
+    }
     case 'paused':
       if (!it.done) return it.size ? `Not started · ${bytes(it.size)}` : 'Not started';
       return of ? `Paused · ${of}` : 'Paused';
