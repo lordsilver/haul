@@ -84,7 +84,9 @@ jobs:
           zip="${RUNNER_TEMP}/ungoogled-chromium.zip"
           stage="${RUNNER_TEMP}/ungoogled-chromium"
           curl -fsSL --retry 3 -o "$zip" "$url"
-          actual=$(sha256sum "$zip" | awk '{print $1}')
+          # From stdin: given RUNNER_TEMP's backslashed Windows path,
+          # sha256sum escapes the line and puts a backslash before the hash.
+          actual=$(sha256sum < "$zip" | awk '{print $1}')
           if [ "$actual" != "$sha" ]; then
             echo "::error::ungoogled-chromium SHA-256 mismatch: got $actual, expected $sha"
             exit 1
