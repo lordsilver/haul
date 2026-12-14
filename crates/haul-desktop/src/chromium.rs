@@ -1711,13 +1711,14 @@ fn version(port: u16) -> Option<Value> {
     version_with_timeout(port, Duration::from_secs(2))
 }
 
-fn version_with_timeout(port: u16, timeout: Duration) -> Option<Value> {
+fn version_with_timeout(port: u16, connect_timeout: Duration) -> Option<Value> {
     use std::io::{Read, Write};
     const MAX_VERSION_BYTES: usize = 64 * 1024;
     let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
-    stream.set_read_timeout(Some(timeout)).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
+    let mut stream = TcpStream::connect_timeout(&address, connect_timeout).ok()?;
+    let io_timeout = connect_timeout.max(Duration::from_secs(2));
+    stream.set_read_timeout(Some(io_timeout)).ok()?;
+    stream.set_write_timeout(Some(io_timeout)).ok()?;
     write!(
         stream,
         "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
@@ -2121,6 +2122,12 @@ impl Cdp {
                 return;
             }
             if self.keep.is_none() {
+                if p["frameId"].as_str() == self.frame.as_deref() {
+                    let url = p["request"]["url"].as_str().unwrap_or_default();
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        self.page_url = url.to_string();
+                    }
+                }
                 self.next += 1;
                 let mut message = json!({
                     "id": self.next,
@@ -2179,6 +2186,7 @@ impl Cdp {
                 };
                 if main && !refuse && site.is_some() {
                     keep.last = site.clone();
+                    self.page_url = url.to_string();
                 }
                 // Going to another site for a file (a host's download server,
                 // a CDN) is the file, whichever site the page is on: Haul

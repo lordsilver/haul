@@ -1061,6 +1061,17 @@ fn every_scenario_is_walked_to_where_it_leads() {
         0.0,
     );
     let base = began.elapsed().as_secs_f32();
+    // Warm the remaining worker browsers before timing scenarios so short-limit
+    // scenarios do not absorb cold profile initialization under CI load.
+    std::thread::scope(|scope| {
+        let exe = &found.exe;
+        for worker in 1..AT_ONCE {
+            let profile = profiles.join(format!("worker-{worker}"));
+            scope.spawn(move || {
+                let _ = walk_one(nothing, &SCENARIOS[nothing], exe, port, &profile, base);
+            });
+        }
+    });
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done: Mutex<Vec<Walked>> = Mutex::default();
     let started = Instant::now();

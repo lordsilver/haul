@@ -220,6 +220,7 @@
         let pressed = false;
         const name = () => document.querySelector(".dk-dl-name")?.getAttribute("title") || undefined;
         const look = () => {
+          if (handed || checking()) return;
           const text = document.body?.innerText ?? "";
           if (/\bFile Not Found\b/.test(text)) return gone("ddownload: the file was deleted");
           const button = document.querySelector("#downloadbtn");
@@ -277,6 +278,7 @@
       site: /(^|\.)1fichier\.com$/,
       watch() {
         const look = () => {
+          if (handed || checking()) return;
           const text = document.body?.innerText ?? "";
           if (/\b(File not found|Fichier introuvable)\b/.test(text)) gone("1fichier: the file was deleted");
         };
@@ -578,14 +580,22 @@
         window._cf_chl_opt ||
         document.getElementById("challenge-form") ||
         document.querySelector('input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]');
-      const links = (window.__haulHandoff?.links ?? []).join("\n");
+      const current = window.__haulHandoff;
+      const snapshot = JSON.stringify([current?.links ?? [], current?.downloads ?? [], current?.shown ?? []]);
       // Not while the general way still has something to press or wait for.
-      calm = document.readyState === "complete" && !check && !window.__haulPressing && links === seen ? calm + 1 : 0;
-      seen = links;
+      calm = document.readyState === "complete" && !check && !window.__haulPressing && snapshot === seen ? calm + 1 : 0;
+      seen = snapshot;
       // What it shows, for the report's log only (Rust keeps the first 2 KB).
       if (calm === 5) {
         const text = (document.body?.innerText ?? "").replace(/\s+/g, " ").trim();
-        window.__haulHandoff = { links: [], shown: [], settled: true, text: text.slice(0, 4096), length: text.length };
+        window.__haulHandoff = {
+          links: [],
+          shown: [],
+          ...window.__haulHandoff,
+          settled: true,
+          text: text.slice(0, 4096),
+          length: text.length,
+        };
       }
     }, 1000);
   }
