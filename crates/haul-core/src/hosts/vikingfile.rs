@@ -144,17 +144,6 @@ pub(crate) async fn look_batch(cx: &Cx<'_>, urls: &[&str]) -> Vec<Option<Look>> 
             })
             .collect();
     }
-    // Fallback if a mock omits `hash` and returns one entry per input in order.
-    if files.len() == ids.len() {
-        let mut iter = files.into_iter().map(look_of);
-        return parsed
-            .into_iter()
-            .map(|id| match id {
-                Some(_) => iter.next(),
-                None => Some(Look::Unknown),
-            })
-            .collect();
-    }
     vec![None; urls.len()]
 }
 

@@ -99,13 +99,21 @@ jobs:
             exit 1
           fi
           cp -R "$(dirname "$chrome")/." crates/haul-desktop/browser/
+          # Drop non-English locale packs (~35 MB uncompressed) from the bundled browser.
+          if [ -d crates/haul-desktop/browser/locales ]; then
+            find crates/haul-desktop/browser/locales -type f ! -name 'en-US.pak' ! -name 'en-US.pak.info' -delete
+          fi
           ls -la crates/haul-desktop/browser/chrome.exe
           rm -rf "$zip" "$stage"
       # crates/haul-desktop/windows/installer.nsi is Tauri's installer template
       # for this CLI version, with Haul's changes; update the two together.
-      - name: Build
+      - name: Build desktop installers
         working-directory: crates/haul-desktop
         run: npx --yes @tauri-apps/cli@2.12.2 build --config tauri.bundle-browser.conf.json --bundles nsis,msi
+      # Reuse the warm release target directory to build the Windows headless
+      # server binary in seconds instead of compiling the workspace twice.
+      - name: Build Windows headless server
+        run: cargo build --locked --release -p haul-web --bin haul
       - name: Collect
         shell: bash
         env:
@@ -126,6 +134,10 @@ jobs:
           fi
           cp "${exe[0]}" "dist/$name-setup.exe"
           cp "${msi[0]}" "dist/$name.msi"
+          srv="haul-${VERSION}-windows-x64"
+          mkdir -p "dist/$srv"
+          cp target/release/haul.exe README.md "dist/$srv/"
+          (cd dist && 7z a -bd "$srv.zip" "$srv" >/dev/null && rm -r "$srv")
           ls -l dist
       - uses: actions/upload-artifact@v7
         with:
@@ -148,7 +160,6 @@ jobs:
         # each platform has one build.
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu, platform: linux-x64 }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc, platform: windows-x64 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -273,15 +284,19 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        # A rebuild replaces the tag's release and keeps the tag. Only the
-        # highest version is marked as the latest release.
+        # A rebuild updates the existing release in place (atomic asset clobber
+        # + metadata edit) instead of deleting it first. Only the highest
+        # version is marked as the latest release.
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
-          fi
           highest=$(git tag --list 'v*' --sort=-v:refname | head -n 1)
           latest=false
           [ "$TAG" = "$highest" ] && latest=true
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" \
-            --notes-file notes.md --latest="$latest" --verify-tag
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+              --notes-file notes.md --latest="$latest"
+          else
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" \
+              --notes-file notes.md --latest="$latest" --verify-tag
+          fi

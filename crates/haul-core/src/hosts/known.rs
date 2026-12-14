@@ -383,15 +383,6 @@ pub fn page_passes(url: &str) -> bool {
     known(&host_of(url)).is_some_and(|k| k.page_passes)
 }
 
-/// Whether a pass of `url`'s page presses its download button, as a person
-/// would: only on a file's own page on a host Haul has no recipe for
-/// (`lists`: the page is read for its links instead). Never on a wrapper's
-/// or a paste's page, whose only such button was an ad (approved by the
-/// user, plan D-8).
-pub fn presses_download(url: &str, lists: bool) -> bool {
-    !lists && !page_passes(url) && !super::wraps(url) && !super::is_paste(url)
-}
-
 /// Grace window before the universal download-button presser engages as a
 /// fallback on a host that already has a `handoff.js` recipe.
 pub const FALLBACK_PRESS_GRACE: Duration = Duration::from_secs(8);
@@ -443,21 +434,7 @@ pub fn walk_ends_at(url: &str) -> bool {
 mod presses_tests {
     use std::time::Duration;
 
-    use super::{FALLBACK_PRESS_GRACE, press_download_after, presses_download, same_known_host};
-
-    #[test]
-    fn no_button_is_pressed_on_a_wrapper_or_a_paste() {
-        assert!(!presses_download(
-            "https://filecrypt.cc/Container/AAAAAAAA.html",
-            false
-        ));
-        assert!(!presses_download(
-            "https://paste2.org/paste/example-set",
-            false
-        ));
-        assert!(!presses_download("https://site.example/file/abc123", true));
-        assert!(presses_download("https://site.example/file/abc123", false));
-    }
+    use super::{FALLBACK_PRESS_GRACE, press_download_after, same_known_host};
 
     #[test]
     fn fallback_download_presser_engages_after_grace_on_known_file_hosts_only() {

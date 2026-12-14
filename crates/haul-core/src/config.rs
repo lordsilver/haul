@@ -244,7 +244,8 @@ impl Config {
 
     /// Parses the file's text; an error names the line it is on.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut cfg: Self = toml::from_str(text).map_err(|e| e.to_string().trim().to_string())?;
+        let mut cfg: Self =
+            toml_edit::de::from_str(text).map_err(|e| e.to_string().trim().to_string())?;
         if let Some(key) = cfg
             .accounts
             .keys()
@@ -402,13 +403,15 @@ crate::names::named! {
 /// Sets one key in the file at `path`, or removes it with `None`, keeping
 /// everything else, comments included. A missing file starts from
 /// [`TEMPLATE`]. `key` is a top-level key or `[table, key]`.
-pub fn write_key(path: &Path, key: &[&str], value: Option<toml_edit::Value>) -> io::Result<()> {
+#[cfg(test)]
+fn write_key(path: &Path, key: &[&str], value: Option<toml_edit::Value>) -> io::Result<()> {
     let key: Vec<String> = key.iter().map(|k| (*k).to_string()).collect();
     write_keys(path, &[(key, value)])
 }
 
-/// Sets or removes several keys as [`write_key`] does, with one read and one
-/// write of the file: all of them land, or none.
+/// Sets or removes several keys in the file at `path`, keeping everything
+/// else (comments included), with one read and one write: all of them land,
+/// or none. A missing file starts from [`TEMPLATE`].
 pub fn write_keys(
     path: &Path,
     writes: &[(Vec<String>, Option<toml_edit::Value>)],

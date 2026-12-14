@@ -4,7 +4,7 @@
   "mainBinaryName": "Haul",
   "identifier": "haul.desktop",
   "build": {
-    "frontendDist": "../haul-web/ui/dist"
+    "frontendDist": "empty-dist"
   },
   "app": {
     "windows": [],

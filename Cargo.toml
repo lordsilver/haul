@@ -35,3 +35,4 @@ debug = false
 [profile.release]
 lto = "thin"
 strip = true
+panic = "abort"
