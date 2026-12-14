@@ -120,3 +120,17 @@ walks other sites through the generic route. Probed 2026-12-14:
   penalty TTL on every premature hit, so polling faster than the stated
   interval locks haul out indefinitely, and a proxy tarpit holding the
   socket open 5–30 s before answering is not a hung transfer.
+- Not every rejection is a solvable challenge. A `403` carrying neither
+  `cf-mitigated` nor a `cf_chl_opt` body is a WAF/rule block ("Sorry, you
+  have been blocked") — there is nothing to solve, so the seam correctly
+  stays out, but the failure reads as "site down" and the client becomes
+  the suspect: haul's rustls stack emits a non-browser TLS fingerprint
+  (hardcoded extension layout, no forgery), so fingerprint-side rules hit
+  haul harder than a browser, and a curl-vs-browser differential on a
+  benign path (`/robots.txt`) from the same IP separates IP-reputation
+  blocks from fingerprint blocks. Below HTTP nothing is challenge-shaped
+  at all: a silent `SYN` drop (~127 s of kernel retransmits), a `RST`
+  after `ClientHello`, a TLS fatal alert, or a tarpit holding a connected
+  socket all surface as bare transport errors — and a `RST` after the
+  request was written does not prove an L4/TLS block (Akamai-style
+  `Abort Connection`/`Tarpit` fire from L7 policy).
