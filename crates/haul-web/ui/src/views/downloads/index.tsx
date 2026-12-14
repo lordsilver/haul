@@ -30,7 +30,7 @@ import type { State } from '@/lib/bindings/State';
 import { queue } from '@/lib/client';
 import { plural } from '@/lib/format';
 import { type ListKey, go } from '@/lib/route';
-import { clearSelection, keepOnly, selectAll, useSelection } from '@/lib/selection';
+import { clearSelection, keepOnly, pickedNow, selectAll, useSelection } from '@/lib/selection';
 import { toast } from '@/lib/toast';
 import { ArchiveRow } from '@/views/downloads/archive-row';
 import { entriesOf, inList, matchesQuery, orderOf, useExpanded } from '@/views/downloads/entries';
@@ -355,17 +355,17 @@ export function Downloads({
         search.current?.focus();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') {
         e.preventDefault();
-        selectAll(order);
-      } else if (e.key === 'Escape' && picked.size) {
+        selectAll(orderRef.current);
+      } else if (e.key === 'Escape' && pickedNow().size) {
         clearSelection();
-      } else if (e.key === 'Delete' && picked.size) {
+      } else if (e.key === 'Delete' && pickedNow().size) {
         // Same as the Remove button, second press included where it asks.
         removePress.current?.();
       }
     };
     document.addEventListener('keydown', keys);
     return () => document.removeEventListener('keydown', keys);
-  }, [order, picked]);
+  }, []);
 
   return (
     <>
@@ -417,14 +417,17 @@ export function Downloads({
                 );
               }
               const open = Boolean(query) || expanded.has(e.key);
+              const count = e.members.filter((m) => picked.has(m.id)).length;
+              const checked: boolean | 'indeterminate' =
+                count === 0 ? false : count === e.members.length ? true : 'indeterminate';
               return [
                 <ArchiveRow
                   key={e.key}
                   a={e.archive}
                   members={e.members}
-                  s={s}
-                  order={order}
-                  picked={picked}
+                  ctx={ctx}
+                  order={orderRef}
+                  checked={checked}
                   selecting={selecting}
                   open={open}
                   searching={Boolean(query)}

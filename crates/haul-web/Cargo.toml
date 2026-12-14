@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 axum = { version = "0.8.9", features = ["multipart"] }
 clap = { version = "4.6.7", features = ["derive", "env"] }
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 futures-util = "0.3.34"
 haul-core = { path = "../haul-core", default-features = false }
 open = "5.4.4"
@@ -23,6 +24,9 @@ serde_json = "1.0.157"
 ts-rs = "12.0.1"
 tokio = { version = "1.53.2", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1.44"
+
+[build-dependencies]
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 
 [features]
 default = ["cf-solver"]

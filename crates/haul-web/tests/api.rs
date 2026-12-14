@@ -93,7 +93,38 @@ async fn serves_the_ui_with_a_strict_policy() {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK, "{asset}");
+        let etag = r
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let cached = s
+            .http
+            .get(format!("{}{asset}", s.base))
+            .header("if-none-match", &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cached.status(), StatusCode::NOT_MODIFIED, "{asset}");
     }
+    let raw_http = reqwest::Client::builder().no_gzip().build().unwrap();
+    let gz = raw_http
+        .get(format!("{}/assets/app.js", s.base))
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz.status(), StatusCode::OK);
+    assert_eq!(
+        gz.headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let gz_bytes = gz.bytes().await.unwrap();
+    assert!(gz_bytes.starts_with(&[0x1f, 0x8b]), "valid gzip header");
 }
 
 #[tokio::test]

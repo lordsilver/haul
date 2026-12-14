@@ -1,7 +1,7 @@
 import { ChevronDown, ChevronRight, FileArchive, KeyRound, Pause, Play, RotateCw, Trash2, X } from 'lucide-react';
-import { type FormEvent, useRef, useState } from 'react';
+import { type FormEvent, type RefObject, memo, useMemo, useRef, useState } from 'react';
 import { FileName } from '@/components/file-name';
-import { HostNames, HostPicker, hostLabel, offHosts } from '@/components/host-picker';
+import { HostNames, HostPicker, hostLabel } from '@/components/host-picker';
 import { IconButton } from '@/components/icon-button';
 import { Infobar } from '@/components/infobar';
 import { SecretInput } from '@/components/secret-input';
@@ -10,14 +10,24 @@ import { bulk, report } from '@/lib/api';
 import type { ArchiveView } from '@/lib/bindings/ArchiveView';
 import type { Command } from '@/lib/bindings/Command';
 import type { ItemView } from '@/lib/bindings/ItemView';
-import type { State } from '@/lib/bindings/State';
 import { archiveCaption } from '@/lib/captions';
 import { item } from '@/lib/client';
 import { bytes, plural } from '@/lib/format';
 import { pickMany, picking } from '@/lib/selection';
+import { currentState } from '@/lib/store';
 import { cn } from '@/lib/utils';
 import { toggleArchive } from '@/views/downloads/entries';
-import { Bar, COLUMNS, type CommandButton, CommandButtons, InlineRate, Lead, ROW, Rate } from '@/views/downloads/row';
+import {
+  Bar,
+  COLUMNS,
+  type CommandButton,
+  CommandButtons,
+  InlineRate,
+  Lead,
+  ROW,
+  Rate,
+  type RowContext,
+} from '@/views/downloads/row';
 
 // The password of an encrypted archive, typed in: Haul keeps it with the
 // archive and extracts with it.
@@ -67,27 +77,29 @@ function PasswordBar({ a, input }: { a: ArchiveView; input: React.RefObject<HTML
   );
 }
 
-// The parts of an archive whose own buttons do one of `commands`.
-function partsWith(a: ArchiveView, s: State, ...commands: Command[]) {
+// The parts of an archive whose own buttons do one of `commands`, read from
+// the live store on click so ArchiveRow does not depend on the whole State.
+function partsWith(a: ArchiveView, ...commands: Command[]) {
+  const items = currentState()?.items ?? [];
   const ids = new Set(a.ids);
-  return s.items.filter((i) => ids.has(i.id) && i.commands.some((c) => commands.includes(c))).map((i) => i.id);
+  return items.filter((i) => ids.has(i.id) && i.commands.some((c) => commands.includes(c))).map((i) => i.id);
 }
 
 // Pause, resume, retry or remove the parts together, and extract them once
 // they are all done.
-function ArchiveActions({ a, s, focusPassword }: { a: ArchiveView; s: State; focusPassword: () => void }) {
+function ArchiveActions({ a, bin, focusPassword }: { a: ArchiveView; bin: string; focusPassword: () => void }) {
   const extract = () => item.extract(a.ids[0] ?? '').catch(report);
   const remove = () => bulk(a.ids, 'remove');
-  const resume = () => bulk(partsWith(a, s, 'start', 'resume'), 'resume');
+  const resume = () => bulk(partsWith(a, 'start', 'resume'), 'resume');
   const buttons: Partial<Record<Command, CommandButton>> = {
     extract: { label: 'Extract', icon: FileArchive, action: extract },
     extract_again: { label: 'Extract again', icon: FileArchive, action: extract },
-    pause: { label: 'Pause the parts', icon: Pause, action: () => bulk(partsWith(a, s, 'pause'), 'pause') },
+    pause: { label: 'Pause the parts', icon: Pause, action: () => bulk(partsWith(a, 'pause'), 'pause') },
     start: { label: 'Start the parts', icon: Play, action: resume },
     resume: { label: 'Resume the parts', icon: Play, action: resume },
-    retry: { label: 'Retry the failed parts', icon: RotateCw, action: () => bulk(partsWith(a, s, 'retry'), 'retry') },
+    retry: { label: 'Retry the failed parts', icon: RotateCw, action: () => bulk(partsWith(a, 'retry'), 'retry') },
     password: { label: 'Enter the password', icon: KeyRound, action: async () => focusPassword() },
-    recycle: { label: `Move the parts to the ${s.bin}`, icon: Trash2, action: remove },
+    recycle: { label: `Move the parts to the ${bin}`, icon: Trash2, action: remove },
     // Partial files go with them, so it asks twice, as a part's own Remove does.
     remove_partial: { label: 'Remove the parts', confirm: 'Delete partial files?', icon: X, action: remove },
     clear: { label: 'Clear the parts from the list', icon: X, action: remove },
@@ -98,33 +110,31 @@ function ArchiveActions({ a, s, focusPassword }: { a: ArchiveView; s: State; foc
 
 // An archive in parts as one row, like JDownloader's packages: it sums up
 // the whole archive, and opens to show the parts this view has.
-export function ArchiveRow({
+export const ArchiveRow = memo(function ArchiveRow({
   a,
   members,
-  s,
+  ctx,
   order,
-  picked,
+  checked,
   selecting,
   open,
   searching,
 }: {
   a: ArchiveView;
   members: ItemView[];
-  s: State;
-  order: string[];
-  picked: Set<string>;
+  ctx: RowContext;
+  order: RefObject<string[]>;
+  checked: boolean | 'indeterminate';
   selecting: boolean;
   open: boolean;
   searching: boolean;
 }) {
   const password = useRef<HTMLInputElement>(null);
-  const ids = members.map((i) => i.id);
-  const count = ids.filter((id) => picked.has(id)).length;
-  const checked = count === 0 ? false : count === ids.length ? true : 'indeterminate';
+  const ids = useMemo(() => members.map((i) => i.id), [members]);
   const lead = [`${a.ids.length} parts`, a.size ? bytes(a.size) : null].filter(Boolean).join(' · ');
   // The host part, which chooses the host for every part when they have
   // several; a host that is off is greyed out.
-  const off = offHosts(s);
+  const off = ctx.off;
   const others = a.other_hosts ? plural(a.other_hosts, 'other host') : null;
   const host = [a.hosts.join(', '), others].filter(Boolean).join(' · ');
   const rest = [a.package || null, a.source_name ? `from ${a.source_name}` : null].filter(Boolean).join(' · ');
@@ -137,13 +147,13 @@ export function ArchiveRow({
     // biome-ignore lint/a11y/useKeyWithClickEvents: the row's checkbox is its keyboard way in
     <li
       className={cn(
-        'group/row border-t px-4 py-2.5 transition-colors hover:bg-muted/50',
+        'group/row border-t px-4 py-2.5 transition-colors [contain-intrinsic-size:auto_58px] [content-visibility:auto]',
         checked === true && 'bg-accent hover:bg-accent',
       )}
       onMouseDown={(e) => e.shiftKey && e.preventDefault()}
       onClick={(e) => {
         if ((e.target as HTMLElement).closest('button, a, input, form')) return;
-        if (picking(e)) pickMany(ids, order, { toggle: true, range: e.shiftKey });
+        if (picking(e)) pickMany(ids, order.current, { toggle: true, range: e.shiftKey });
       }}
     >
       <div className={ROW}>
@@ -153,7 +163,7 @@ export function ArchiveRow({
           checked={checked}
           selecting={selecting}
           label={`Select the parts of ${a.name}`}
-          onCheck={(e) => pickMany(ids, order, { toggle: true, range: e.shiftKey })}
+          onCheck={(e) => pickMany(ids, order.current, { toggle: true, range: e.shiftKey })}
           before={
             // A search opens every archive, so the button has nothing to do;
             // it keeps its place, so the title does not jump while typing.
@@ -214,9 +224,9 @@ export function ArchiveRow({
         <div className={COLUMNS.rate}>
           <Rate speed={a.speed} size={a.size} done={a.done} slowed={Boolean(a.slowed)} />
         </div>
-        <ArchiveActions a={a} s={s} focusPassword={() => password.current?.focus()} />
+        <ArchiveActions a={a} bin={ctx.bin} focusPassword={() => password.current?.focus()} />
       </div>
       {asking ? <PasswordBar a={a} input={password} /> : null}
     </li>
   );
-}
+});

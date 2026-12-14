@@ -217,6 +217,16 @@ pub async fn serve(
     axum::serve(listener, router(engine, desktop, port)).await
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Asset {
+    route: &'static str,
+    file: &'static str,
+    content_type: &'static str,
+    etag: &'static str,
+    gzipped: bool,
+    body: &'static [u8],
+}
+
 include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 
 pub fn router(engine: Engine, desktop: Option<Arc<dyn Desktop>>, port: u16) -> Router {
@@ -229,10 +239,34 @@ pub fn router(engine: Engine, desktop: Option<Arc<dyn Desktop>>, port: u16) -> R
         notices: Arc::default(),
     };
     let mut router = Router::new();
-    for &(path, file, content_type, body) in ASSETS {
-        router = router.route(path, get(move || page(file, content_type, body)));
-        if path == "/icon.svg" {
-            router = router.route("/favicon.ico", get(move || page(file, content_type, body)));
+    for &asset in ASSETS {
+        router = router.route(
+            asset.route,
+            get(move |headers: axum::http::HeaderMap| {
+                page(
+                    headers,
+                    asset.file,
+                    asset.content_type,
+                    asset.etag,
+                    asset.gzipped,
+                    asset.body,
+                )
+            }),
+        );
+        if asset.route == "/icon.svg" {
+            router = router.route(
+                "/favicon.ico",
+                get(move |headers: axum::http::HeaderMap| {
+                    page(
+                        headers,
+                        asset.file,
+                        asset.content_type,
+                        asset.etag,
+                        asset.gzipped,
+                        asset.body,
+                    )
+                }),
+            );
         }
     }
     api_routes()
@@ -368,14 +402,68 @@ fn ui_from_disk(file: &str) -> Option<Vec<u8>> {
     std::fs::read(std::path::Path::new(&dir).join(file)).ok()
 }
 
-async fn page(file: &'static str, content_type: &'static str, body: &'static [u8]) -> Response {
-    let mut resp = match ui_from_disk(file) {
-        Some(bytes) => bytes.into_response(),
-        None => body.into_response(),
+fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.split(',').any(|part| {
+                let mut segs = part.split(';');
+                let enc = segs.next().map(str::trim).unwrap_or("");
+                if !enc.eq_ignore_ascii_case("gzip") {
+                    return false;
+                }
+                !segs.any(|p| p.trim().eq_ignore_ascii_case("q=0"))
+            })
+        })
+}
+
+async fn page(
+    headers: axum::http::HeaderMap,
+    file: &'static str,
+    content_type: &'static str,
+    etag: &'static str,
+    gzipped: bool,
+    body: &'static [u8],
+) -> Response {
+    let mut encoded = false;
+    let mut resp = if let Some(bytes) = ui_from_disk(file) {
+        bytes.into_response()
+    } else if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag))
+    {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        let h = resp.headers_mut();
+        h.insert(header::ETAG, HeaderValue::from_static(etag));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        if gzipped {
+            h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        return resp;
+    } else if gzipped && accepts_gzip(&headers) {
+        encoded = true;
+        body.into_response()
+    } else if gzipped {
+        use std::io::Read;
+        let mut out = Vec::new();
+        let mut dec = flate2::read::GzDecoder::new(body);
+        let _ = dec.read_to_end(&mut out);
+        out.into_response()
+    } else {
+        body.into_response()
     };
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::ETAG, HeaderValue::from_static(etag));
+    if gzipped {
+        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if encoded {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),

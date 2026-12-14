@@ -2275,6 +2275,7 @@ version = "0.12.12"
 dependencies = [
  "axum",
  "clap",
+ "flate2",
  "futures-util",
  "haul-core",
  "open",

@@ -9,7 +9,7 @@ import {
   Shield,
   TriangleAlert,
 } from 'lucide-react';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, memo, useState } from 'react';
 import { Hint } from '@/components/hint';
 import { SavingSwitch } from '@/components/saving-switch';
 import { openSettings } from '@/components/settings-tabs';
@@ -240,7 +240,7 @@ function Pool({ s }: { s: State }) {
   );
 }
 
-export function StatusBar({ state: s }: { state: State | null }) {
+export const StatusBar = memo(function StatusBar({ state: s }: { state: State | null }) {
   const theme = useTheme();
   if (!s) return <footer className="h-9 border-t bg-sidebar" />;
   const { downloading, waiting, left, slowed, reading, passing, checking, need_you, ready } = s.counts;
@@ -383,4 +383,4 @@ export function StatusBar({ state: s }: { state: State | null }) {
       </Hint>
     </footer>
   );
-}
+});

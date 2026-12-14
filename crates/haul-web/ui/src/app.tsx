@@ -6,9 +6,10 @@ import { StatusBar } from '@/components/status-bar';
 import { Toaster } from '@/components/ui/sonner';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useWindowInput } from '@/hooks/use-window-input';
+import { shallowEqual } from '@/lib/external-store';
 import { bytes } from '@/lib/format';
 import { isList, useView } from '@/lib/route';
-import { useLive } from '@/lib/store';
+import { useLive, useLiveSelect } from '@/lib/store';
 import { applyTheme } from '@/lib/theme';
 import { Connections } from '@/views/connections';
 import { Downloads } from '@/views/downloads';
@@ -29,41 +30,53 @@ function DropOverlay() {
   );
 }
 
-export function App() {
-  const { state: s, offline, updated } = useLive();
-  const view = useView();
-  const dragging = useWindowInput();
-
-  const theme = s?.theme;
-  const speed = s?.speed ?? 0;
+// Keeps document theme and title synced without forcing AddDialog or Toaster
+// to re-render on every SSE tick.
+function DocumentSync() {
+  const { theme, speed } = useLiveSelect((l) => ({ theme: l.state?.theme, speed: l.state?.speed ?? 0 }), shallowEqual);
   useEffect(() => {
     if (theme) applyTheme(theme);
   }, [theme]);
   useEffect(() => {
     document.title = speed ? `${bytes(speed)}/s · Haul` : 'Haul';
   }, [speed]);
+  return null;
+}
+
+function Shell() {
+  const { state: s, offline, updated } = useLive();
+  const view = useView();
+
+  return (
+    <div className="flex h-dvh flex-col">
+      <div className="flex min-h-0 flex-1">
+        <Sidebar counts={s?.counts} version={s?.version} view={view} />
+        <main className="flex min-w-0 flex-1 flex-col gap-4 overflow-hidden px-8 pt-6 pb-5 max-md:px-4">
+          {!s ? null : isList(view) ? (
+            <Downloads s={s} view={view} offline={offline} updated={updated} />
+          ) : view === 'wrappers' ? (
+            <Wrappers s={s} />
+          ) : view === 'hosts' ? (
+            <Hosts s={s} />
+          ) : view === 'connections' ? (
+            <Connections s={s} />
+          ) : (
+            <Settings s={s} />
+          )}
+        </main>
+      </div>
+      <StatusBar state={s} />
+    </div>
+  );
+}
+
+export function App() {
+  const dragging = useWindowInput();
 
   return (
     <TooltipProvider delayDuration={400}>
-      <div className="flex h-dvh flex-col">
-        <div className="flex min-h-0 flex-1">
-          <Sidebar state={s} view={view} />
-          <main className="flex min-w-0 flex-1 flex-col gap-4 overflow-hidden px-8 pt-6 pb-5 max-md:px-4">
-            {!s ? null : isList(view) ? (
-              <Downloads s={s} view={view} offline={offline} updated={updated} />
-            ) : view === 'wrappers' ? (
-              <Wrappers s={s} />
-            ) : view === 'hosts' ? (
-              <Hosts s={s} />
-            ) : view === 'connections' ? (
-              <Connections s={s} />
-            ) : (
-              <Settings s={s} />
-            )}
-          </main>
-        </div>
-        <StatusBar state={s} />
-      </div>
+      <DocumentSync />
+      <Shell />
       <AddDialog />
       {dragging ? <DropOverlay /> : null}
       <Toaster position="bottom-right" visibleToasts={4} closeButton />

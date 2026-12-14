@@ -10,11 +10,11 @@ import {
   Settings,
   TriangleAlert,
 } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { type ReactNode, memo } from 'react';
 import { Count, type CountTone } from '@/components/count';
 import { Button } from '@/components/ui/button';
 import { openAdd } from '@/lib/add';
-import type { State } from '@/lib/bindings/State';
+import type { Counts } from '@/lib/bindings/Counts';
 import { type ViewKey, go } from '@/lib/route';
 import { clearSelection } from '@/lib/selection';
 import { cn } from '@/lib/utils';
@@ -57,8 +57,15 @@ const Heading = ({ children }: { children: ReactNode }) => (
 
 // The lists of downloads with their counts, colored by what their state
 // means; where downloads came from; and the pages.
-export function Sidebar({ state, view }: { state: State | null; view: ViewKey }) {
-  const c = state?.counts;
+export const Sidebar = memo(function Sidebar({
+  counts: c,
+  version,
+  view,
+}: {
+  counts: Counts | undefined;
+  version: string | undefined;
+  view: ViewKey;
+}) {
   const open = (next: ViewKey) => () => {
     if (next !== view) clearSelection();
     go(next);
@@ -84,7 +91,7 @@ export function Sidebar({ state, view }: { state: State | null; view: ViewKey })
         <img src="/icon.svg" alt="" className="size-[30px]" />
         <div className="flex flex-col leading-tight">
           <span className="font-semibold">Haul</span>
-          <span className="text-xs text-muted-foreground">{state?.version}</span>
+          <span className="text-xs text-muted-foreground">{version}</span>
         </div>
       </div>
       <Button className="mb-1 w-full" onClick={() => openAdd()}>
@@ -110,4 +117,4 @@ export function Sidebar({ state, view }: { state: State | null; view: ViewKey })
       />
     </nav>
   );
-}
+});
