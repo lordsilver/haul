@@ -283,9 +283,9 @@ mod tests {
     fn the_host_is_where_its_first_page_lands() {
         let now = Instant::now();
         let mut stay = Stay::new("https://vikingfile.com/f/x", Keep::Host);
-        assert_eq!(stay.landed("https://vik1ngfile.site/f/x", now), None);
+        assert_eq!(stay.landed("https://vik1ngf1le.online/f/x", now), None);
         assert_eq!(
-            stay.landed("https://cdn.vik1ngfile.site/f/x/next", now),
+            stay.landed("https://cdn.vik1ngf1le.online/f/x/next", now),
             None
         );
         assert_eq!(stay.landed("https://vikingfile.com/f/x", now), None);

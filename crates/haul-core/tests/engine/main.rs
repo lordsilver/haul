@@ -263,7 +263,7 @@ async fn every_known_site_is_listed() {
     assert_eq!(kind("filecrypt.cc"), Some("wrapper"));
     assert_eq!(kind("zpaste.net"), Some("paste"));
     assert_eq!(kind("1fichier.com"), Some("host"));
-    assert_eq!(kind("vik1ngfile.site"), None, "vikingfile.com's");
+    assert_eq!(kind("vik1ngf1le.online"), None, "vikingfile.com's");
     assert_eq!(kind("rentry.org"), None, "rentry.co's");
 }
 

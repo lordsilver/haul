@@ -304,7 +304,7 @@ pub(super) static KNOWN: &[Known] = &[
         ..HOST
     },
     Known {
-        names: &["vikingfile.com", "vik1ngfile.site", "vik1ngf1le.online"],
+        names: &["vikingfile.com", "vik1ngf1le.online"],
         site: &sites::Vikingfile,
         page_passes: true,
         free_asks: Asks::OnItsPage,

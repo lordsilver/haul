@@ -75,7 +75,7 @@
     {
       // Once its Turnstile check passes, the page fetches the file's link
       // and sets it on its download button.
-      site: /(^|\.)(vikingfile\.com|vik1ngfile\.site|vik1ngf1le\.online)$/,
+      site: /(^|\.)(vikingfile\.com|vik1ngf1le\.online)$/,
       // After the check, the button reads "Generating download link…"
       // until the link comes, or "Error : …" when the page's request for it
       // fails; a request that never answers leaves it generating.
@@ -85,7 +85,7 @@
           const button =
             document.getElementById("download-link") ||
             document.querySelector(
-              'a[href^="https://vikingfile.com/d/"], a[href^="https://vik1ngfile.site/d/"], a[href^="https://vik1ngf1le.online/d/"]',
+              'a[href^="https://vikingfile.com/d/"], a[href^="https://vik1ngf1le.online/d/"]',
             );
           if (!button) return;
           const url = button.getAttribute("href");

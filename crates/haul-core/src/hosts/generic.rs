@@ -641,7 +641,7 @@ pub(super) const PASTES: &[&str] = &[
     "justpaste.it",
     "controlc.com",
     "pastes.io",
-    "paste.ee",
+    "pastee.dev",
     "privatebin.net",
     "anotepad.com",
 ];

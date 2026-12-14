@@ -698,10 +698,13 @@ mod tests {
         assert_eq!(host_of("http://user:pw@example.org:8080/x"), "example.org");
         assert_eq!(host_of("not a url"), "");
         // A host's other domain counts as its main one; its site stays its own.
-        assert_eq!(host_of("https://vik1ngfile.site/f/abc"), "vikingfile.com");
+        assert_eq!(host_of("https://vik1ngf1le.online/f/abc"), "vikingfile.com");
         assert_eq!(host_of("https://ddl.to/abc"), "ddownload.com");
         assert_eq!(host_of("https://transfer.it/t/abc"), "transfer.it");
-        assert_eq!(site_of("https://vik1ngfile.site/f/abc"), "vik1ngfile.site");
+        assert_eq!(
+            site_of("https://vik1ngf1le.online/f/abc"),
+            "vik1ngf1le.online"
+        );
         assert_eq!(
             guess_name("https://h.example/a/file.part01.rar").as_deref(),
             Some("file.part01.rar")

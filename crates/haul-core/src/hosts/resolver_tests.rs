@@ -1407,7 +1407,7 @@ async fn vikingfile_checks_the_file_then_wants_a_person() {
         "the next lookup waits its turn"
     );
     assert!(matches!(
-        resolve(&cx, "https://vik1ngfile.site/f/AbCdE12345").await,
+        resolve(&cx, "https://vik1ngf1le.online/f/AbCdE12345").await,
         Err(ResolveError::NeedsUser(..))
     ));
     assert!(matches!(

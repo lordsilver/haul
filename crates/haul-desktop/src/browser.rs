@@ -1391,7 +1391,7 @@ mod tests {
         assert_eq!(files[0].1.size, Some(5));
         assert_eq!(agent.as_deref(), Some("UA"));
         for other in [
-            "https://vik1ngfile.site/f/x",
+            "https://vik1ngf1le.online/f/x",
             "https://haul.invalid/take?files=%5B%7B%22url%22%3A%22javascript%3Ax%22%7D%5D",
             "https://haul.invalid/take",
         ] {

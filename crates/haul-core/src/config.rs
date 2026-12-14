@@ -867,9 +867,9 @@ mod tests {
     #[test]
     fn a_hosts_other_domain_in_the_settings_is_the_host() {
         let cfg = Config::parse(
-            "preferred_hosts = [\"mega.nz\", \"vik1ngfile.site\", \"vikingfile.com\"]\n\
+            "preferred_hosts = [\"mega.nz\", \"vik1ngf1le.online\", \"vikingfile.com\"]\n\
              disabled_hosts = [\"DDL.to\"]\n\
-             [routes]\n\"vik1ngfile.site\" = \"direct\"\n",
+             [routes]\n\"vik1ngf1le.online\" = \"direct\"\n",
         )
         .unwrap();
         assert_eq!(cfg.preferred_hosts, ["mega.nz", "vikingfile.com"]);

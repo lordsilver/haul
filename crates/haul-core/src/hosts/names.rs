@@ -21,11 +21,11 @@ pub fn main_name(host: &str) -> String {
 /// Other domains of a host, counted as its main one ([`host_of`]): its
 /// settings, limits and speed are the host's, whichever domain a link is on.
 pub(super) const ALIASES: &[(&str, &str)] = &[
-    ("vik1ngfile.site", "vikingfile.com"),
     ("vik1ngf1le.online", "vikingfile.com"),
     ("ddl.to", "ddownload.com"),
     ("mega.co.nz", "mega.nz"),
     ("rentry.org", "rentry.co"),
+    ("paste.ee", "pastee.dev"),
 ];
 
 /// Every site Haul has code for, a host's other domains left out: its file
