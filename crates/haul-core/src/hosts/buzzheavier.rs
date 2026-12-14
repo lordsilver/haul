@@ -40,10 +40,10 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         if matches!(r.status().as_u16(), 429 | 503) {
             return Look::Unknown;
         }
-        if super::generic::challenged(r.headers()) {
+        if super::generic::challenged(r.status().as_u16(), r.headers()) {
             if let Some(imp) =
                 super::impersonate::get_follow(cx.http.proxy.as_deref(), &page_url, PEEK).await
-                && !super::generic::challenged(&imp.headers)
+                && !super::generic::challenged(imp.status, &imp.headers)
             {
                 cx.http.gates_on_handshake(&page_url);
                 if matches!(imp.status, 429 | 503) {
@@ -107,7 +107,7 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
     if matches!(r.status().as_u16(), 429 | 503) {
         return Look::Unknown;
     }
-    let (status, headers) = if super::generic::challenged(r.headers()) {
+    let (status, headers) = if super::generic::challenged(r.status().as_u16(), r.headers()) {
         match super::impersonate::get_no_redirect(
             cx.http.proxy.as_deref(),
             &endpoint,
@@ -115,7 +115,7 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         )
         .await
         {
-            Some(imp) if !super::generic::challenged(&imp.headers) => {
+            Some(imp) if !super::generic::challenged(imp.status, &imp.headers) => {
                 cx.http.gates_on_handshake(&endpoint);
                 (imp.status, imp.headers)
             }
