@@ -1,0 +1,88 @@
+# Host protections
+
+Which shield stands in front of each host Haul targets, what it shows at the
+page, what a free download still costs, and the traps that come with each site:
+redirects, shared pages, ambiguous answers. The *how Haul gets the file* side
+of each host is in [Hosts](hosts.md); this is the protection side.
+
+Measured 2026-12-14 by probing every target domain — hosts, pastes and
+generic-route sites alike (apex and file-path shapes) with a Chrome user agent
+and scanning headers and bodies for shield markers, plus what the resolvers in
+`crates/haul-core/src/hosts/` and the `KNOWN` registry say. Shields change;
+treat the table as of that date.
+
+## What the whole target set presents
+
+- **Cloudflare is the only third-party edge shield.** No target shows any
+  other edge product except Rootz's DDoS-Guard.
+- **No AWS WAF anywhere.** Two probe rounds over ~33 hostnames found no
+  `x-amzn-waf-action`, `gokuProps`, `AwsWafIntegration` or `aws-waf-token`.
+- **No standalone hCaptcha interstitial.** hCaptcha appears in exactly one
+  place: Nitroflare's free download flow, which answers "a reCAPTCHA **or**
+  hCaptcha" (see `nitroflare.rs`). The gate recogniser (`gates.rs`) already
+  names `Hcaptcha` among the products it can identify, so an hCaptcha that
+  ever shows on a page is recognised even though no target presents one today.
+- **Turnstile interstitials:** DDownload challenges (homepage and file paths,
+  passed out of sight); Vikingfile's link page carries a Turnstile only a
+  browser on the host's page can pass; Datanodes embeds the Turnstile script
+  on its homepage without challenging.
+- **Challenged beyond the hosts:** among the sites Haul mentions but does not
+  resolve, ZPaste (`zpaste.net`) and Fuckingfast (`fuckingfast.net`) answer a
+  403 "Just a moment..." at the apex — Cloudflare's check on a paste site and
+  on a generic-route file host respectively.
+
+## The table
+
+| Site (domains) | Edge shield | Page-level interstitial | Free-download gate | Traps, redirects & wrappers | In Haul |
+| --- | --- | --- | --- | --- | --- |
+| Google Drive (`drive.google.com`) | none | none | Google's own quota/consent only | Only `/file/<id>` viewer URLs are files; folders and document editors go through normal page handling | yes |
+| MediaFire (`mediafire.com`) | Cloudflare | some files' pages behind CF's check; recaptcha markers on pages | page's download button | CF clearance does **not** let Haul's own requests through: the browser that passed takes the address off the page's download button | yes |
+| Gofile (`gofile.io`) | Cloudflare | none | via its page; names come late | gofile's site signs API requests with a token from a rotating secret — a request signed with a retired token gets the address banned, so Haul does not sign itself; premium-only API; "Too many requests" makes it wait | yes |
+| Buzzheavier (`buzzheavier.com`) | Cloudflare | CF scores each request to the site | htmx endpoint | `/download` answers an htmx request with `hx-redirect` (or `Location`); plain rustls challenged → Chrome-TLS impersonation retry; 429 waited out; no address = file gone or wants a browser; **apex serves Gofile's landing page byte-identical** (same operator) | yes |
+| 1fichier (`1fichier.com`) | own stack | none | cooldown + captcha per file; API key lifts both | link checker (`/check_links.pl`) batches ≤30; affiliate parameter dropped; "NOT FOUND" fails the row and closes its window | yes |
+| Rapidgator (`rapidgator.net`) | plain nginx (`PHPSESSID`, `__token` cookies) | none | wait, then a reCAPTCHA, per file | off by default (last resort without an account); session token reused and renewed after an error | yes |
+| Nitroflare (`nitroflare.com`) | Cloudflare (edge; no interstitial seen) | none at the page today | wait, then a reCAPTCHA **or** hCaptcha, per file | last resort without an account; API v2 premium key | yes |
+| MEGA (`mega.nz`, `mega.co.nz`, `transfer.it`) | own stack — `mega.nz` answers 200 with **no `server` header at all** and a `geoip` cookie | none | free transfer allowance; 509 when used up | `mega.co.nz` 308s to `mega.nz`; file/folder keys decrypt names and bytes; transfer.it lists like a folder with `x=` handle and clear node keys | yes |
+| DDownload (`ddownload.com`, `ddl.to`) | Cloudflare | **Turnstile challenge**, homepage and file paths | everyone waits 60 s first (`page_takes` 75 s); free: 1 file per ~2 h at ~30 KB/s | the wait is universal, not per-account; `ddl.to` is an alias that 301s to `ddownload.com` | yes |
+| Vikingfile (`vikingfile.com`, `vik1ngfile.site`, `vik1ngf1le.online`) | Cloudflare | link page's Turnstile, passable only from the host's page | page pass generates the link | `check-file` lookups one at a time, spaced; 429 waits as asked; link generation may take 45 s → page closed and passed again 90 s later; Edge-hidden pass gets 60 s; tick-box for VPNs/mobile networks; `vik1ngf1le.online` 301s to `vikingfile.com`, but **`vik1ngfile.site` no longer resolves** although the registry still lists it | yes |
+| FileDitch umbrella (`fileditchfiles.st` direct, `fileguard.cc` wrapper, `filecrypt.cc` wrapper) | nginx, no third-party shield | none at apex | fileditch: direct; fileguard: proof of work (Haul answers, once per vault, one at a time); filecrypt: checkbox (Haul answers) | **all three serve one identical "FileDitch" landing page at apex** — same brand, distinct resolvers on paths; filecrypt falls back to CutCaptcha's widget (Edge out of sight), decrypts `Click'n'Load` links or `.dlc`, and "Not Found" means deleted-or-refused alike; fileguard's PoW is per vault | yes (fileguard/filecrypt are wrappers) |
+| Mirrored.to (`mirrored.to`) | — | none | none | wrapper: page links the hosts' table (`mirstats.php`), each host's row a page showing that host's link; file becomes one row of mirrors | yes (wrapper) |
+| Rootz (`rootz.so`) | **DDoS-Guard** (`server: ddos-guard`, `__ddg1_`/`__ddg2_`/`__ddgid_` cookies) | none seen — plain GETs pass 200 | 1 download per address every 2 minutes → 429 + `Retry-After` | page carries a `pageToken` its script sends to `/api/files/download-by-short`, which gives id/size/deleted; download via `/api/files/proxy-download/<id>`; password-protected files need a person; the only non-CF shield in the set — a watch item (if it ever overloads, expect a `503` + "Checking your browser before accessing..." interstitial per DDoS-Guard's known shape, not a CF one) | yes |
+| Pixeldrain (`pixeldrain.com`) | own stack | none | 5 downloads at once, 6 GB/day per address, then 1 MiB/s | it tells its own allowance (`/api/misc/rate_limits`) | yes |
+| The "Easy way to share your files" family: Clicknupload (`clicknupload.org`, `.com`), Daily Uploads (`dailyuploads.net`, `.com`), FreeDlink (`freedl.ink`), FileQ (`fileq.net`), FileKeeper (`filekeeper.net`) | Cloudflare | **Daily Uploads `.com` is challenged** (403 "Just a moment...") while `.net` passes with a `captcha` marker on the page; the rest pass | unverified — no live file links probed | one template/operator across all five taglines; per-domain protection differs (`.com` vs `.net`); `clicknupload.org` HEAD → 302 `?op=login`; `freedl.ink` sets a `splashscreen` cookie; dead/other domains: `fileq.top`/`fileq.su`/`filekeeper.in`/`filekeeper.to` do not resolve, `fileq.io` is CF-fronted but its origin times out (522, likely legacy), `filekeeper.com` does not answer, `fileq.cc` is an unrelated school-district app | **not yet — targets** |
+| MegaUp (`megaup.net`) | plain nginx | none | unverified | sets a 24-hour `filehosting` cookie; no markers of any shield | **not yet — target** |
+| Datanodes (`datanodes.to`) | Cloudflare | Turnstile **script embedded** on the homepage, but no challenge (200) | unverified | no `<title>` at all; Next.js-style payload (takedown-notice text in JSON); `datanodes.io` does not resolve | **not yet — target** |
+
+## Beyond the hosts: pastes and generic-route sites
+
+Haul also recognises paste sites (the fixed `PASTES` list in `generic.rs`) and
+walks other sites through the generic route. Probed 2026-12-14:
+
+| Site | Edge shield | Page-level interstitial | Notes |
+| --- | --- | --- | --- |
+| ZPaste (`zpaste.net`) | Cloudflare | **challenged — 403 "Just a moment..."** | the only challenged paste in the set; a paste behind CF's check is passed out of sight and its Turnstile pressed ("Verify & continue") before its list is read |
+| Paste2 (`paste2.org`) | Cloudflare | none — passes | |
+| Pastebin (`pastebin.com`) | Cloudflare | none — passes | |
+| Rentry (`rentry.co`) | Cloudflare | none — passes | |
+| JustPaste (`justpaste.it`) | nginx | none — passes | |
+| ControlC (`controlc.com`) | Cloudflare | Turnstile **script embedded**, no challenge (200) | |
+| Pastes.io (`pastes.io`) | Cloudflare | none — passes | |
+| Paste.ee (`paste.ee`) | Caddy | — | **301s to `pastee.dev`**, which is *not* in the paste list — pastes at the new domain are not recognised as pastes (stale entry) |
+| PrivateBin (`privatebin.net`) | nginx 1.30 | none — passes | |
+| Anotepad (`anotepad.com`) | nginx 1.22 | none — passes | |
+| Fuckingfast (`fuckingfast.net`) | Cloudflare | **challenged — 403 "Just a moment..."** | no resolver code; walked by the generic route, whose page recipe presses its download button once past the check |
+| MegaUp (`megaup.net`) | plain nginx | none | mentioned in `hosts.md` as a host seen through the generic route; no `KNOWN` entry (see the main table) |
+
+## Caveats
+
+- Apex probes cannot see path-scoped rules: real file links on MediaFire,
+  1fichier, Rapidgator and the family sites were not probed (no live ids), and
+  a WAF rule scoped to `/download` or similar would hide from an apex scan.
+- Arbitrary pasted links fall through to the generic route, where anything can
+  appear at runtime; the solver seam keys solely on `cf-mitigated`.
+- "Unverified" gates above mean the download flow was not exercised, not that
+  nothing stands there.
+- Two registry entries are stale as of this probe: `vik1ngfile.site` (listed in
+  `known.rs`, no longer resolves) and `paste.ee` (listed in `PASTES`, now
+  301s to `pastee.dev`, which the list does not know). Both are candidates for
+  cleanup; neither breaks anything today.
