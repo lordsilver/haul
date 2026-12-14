@@ -43,9 +43,16 @@ fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let dist = root.join("ui").join("dist");
     println!("cargo::rerun-if-changed={}", dist.display());
+    let assets = dist.join("assets");
+    if assets.is_dir() {
+        println!("cargo::rerun-if-changed={}", assets.display());
+    }
     let mut all = Vec::new();
     files(&dist, &mut all);
     all.sort();
+    for path in &all {
+        println!("cargo::rerun-if-changed={}", path.display());
+    }
     let mut table = String::from(
         "/// The UI, built into the binary: route, file in `ui/dist`, content type, body.\n\
          pub(crate) const ASSETS: &[(&str, &str, &str, &[u8])] = &[\n",

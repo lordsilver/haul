@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 async fn debug_mode_streams_signals_and_shows_the_insides() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("data");
-    haul_core::logging::init(&data, false, true);
+    haul_core::logging::init(&data, false, false);
+    haul_core::debug::set_live(true);
     let token = std::fs::read_to_string(haul_core::debug::token_path(&data)).unwrap();
     let engine = Engine::start(Options {
         data_dir: data.clone(),
@@ -136,4 +137,12 @@ async fn debug_mode_streams_signals_and_shows_the_insides() {
         .await
         .unwrap();
     assert!(recent.iter().any(|v| v["kind"] == "status"));
+
+    // Turning debug mode off closes the open stream instead of leaving it alive.
+    haul_core::debug::set_live(false);
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        while stream.chunk().await.unwrap().is_some() {}
+    })
+    .await;
+    assert!(closed.is_ok(), "disabling debug mode closes active streams");
 }

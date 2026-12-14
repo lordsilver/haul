@@ -51,7 +51,10 @@ const BACKLOG: usize = 8192;
 const RECENT: usize = 2000;
 
 pub struct Bus {
-    tx: broadcast::Sender<Value>,
+    /// Active debug session's channel; replaced on every enable and dropped on
+    /// disable so revoked `/api/debug/stream` and `/api/debug/wait` clients
+    /// close immediately and never see a later session's signals.
+    tx: Mutex<Option<broadcast::Sender<Value>>>,
     recent: Mutex<VecDeque<Value>>,
     on: AtomicBool,
     /// Asked for by the environment or the command line: on for the whole
@@ -64,6 +67,17 @@ pub struct Bus {
 
 static BUS: OnceLock<Bus> = OnceLock::new();
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Whether the environment asks for debug mode (`HAUL_DEBUG`, set and not
 /// `0`).
 pub fn asked() -> bool {
@@ -74,11 +88,10 @@ pub fn asked() -> bool {
 /// change nothing.
 pub fn init(data_dir: &Path) -> &'static Bus {
     BUS.get_or_init(|| {
-        let (tx, _) = broadcast::channel(BACKLOG);
         // A token left by a run that ended without taking it away.
         let _ = std::fs::remove_file(token_path(data_dir));
         Bus {
-            tx,
+            tx: Mutex::new(None),
             recent: Mutex::new(VecDeque::with_capacity(RECENT)),
             on: AtomicBool::new(false),
             forced: AtomicBool::new(false),
@@ -120,7 +133,7 @@ pub fn token_path(data_dir: &Path) -> PathBuf {
 
 /// The bus, while debug mode is on.
 pub fn bus() -> Option<&'static Bus> {
-    BUS.get().filter(|b| b.on.load(Ordering::Relaxed))
+    BUS.get().filter(|b| b.on.load(Ordering::Acquire))
 }
 
 pub fn enabled() -> bool {
@@ -135,7 +148,13 @@ pub fn forced() -> bool {
 
 impl Bus {
     pub fn subscribe(&self) -> broadcast::Receiver<Value> {
-        self.tx.subscribe()
+        if let Some(tx) = crate::lock::held(&self.tx).as_ref() {
+            return tx.subscribe();
+        }
+        // Closed receiver when debug mode is already off.
+        let (tx, rx) = broadcast::channel(1);
+        drop(tx);
+        rx
     }
 
     /// The last signals sent, oldest first.
@@ -146,25 +165,34 @@ impl Bus {
     /// Whether `sent` is the token.
     pub fn accepts(&self, sent: Option<&str>) -> bool {
         let token = crate::lock::held(&self.token);
-        !token.is_empty() && sent == Some(token.as_str())
+        !token.is_empty() && sent.is_some_and(|s| ct_eq(s.as_bytes(), token.as_bytes()))
     }
 
     fn set_on(&self, on: bool) {
         let mut token = crate::lock::held(&self.token);
-        if on == self.on.load(Ordering::Relaxed) {
+        if on == self.on.load(Ordering::Acquire) {
             return;
         }
         let path = token_path(&self.data_dir);
         if on {
             *token = uuid::Uuid::new_v4().simple().to_string();
-            let _ = std::fs::create_dir_all(&self.data_dir);
-            let _ = std::fs::write(&path, token.as_str());
+            if let Err(e) = std::fs::create_dir_all(&self.data_dir)
+                .and_then(|()| crate::store::write_atomic_private(&path, token.as_bytes()))
+            {
+                tracing::warn!("writing {}: {e}", path.display());
+            }
+            let (tx, _) = broadcast::channel(BACKLOG);
+            *crate::lock::held(&self.tx) = Some(tx);
+            self.on.store(true, Ordering::Release);
         } else {
+            // Flip `on` false first so concurrent `send()` stops before we
+            // close the channel and drain `recent`.
+            self.on.store(false, Ordering::Release);
             token.clear();
             let _ = std::fs::remove_file(&path);
+            *crate::lock::held(&self.tx) = None;
             crate::lock::held(&self.recent).clear();
         }
-        self.on.store(on, Ordering::Relaxed);
         drop(token);
         tracing::info!(on, "live connection {}", if on { "on" } else { "off" });
     }
@@ -195,14 +223,17 @@ fn signal_of(kind: &str, fields: Value) -> Value {
 /// Puts `signal` on the bus, when debug mode is on.
 fn send(signal: Value) {
     let Some(bus) = bus() else { return };
-    {
+    let tx = {
+        let tx = crate::lock::held(&bus.tx).clone();
+        let Some(tx) = tx else { return };
         let mut recent = crate::lock::held(&bus.recent);
         if recent.len() == RECENT {
             recent.pop_front();
         }
         recent.push_back(signal.clone());
-    }
-    let _ = bus.tx.send(signal);
+        tx
+    };
+    let _ = tx.send(signal);
 }
 
 /// Writes signal `s` of `kind` to the log, in a line of its own words and

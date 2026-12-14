@@ -310,6 +310,18 @@ async fn guard(State(app): State<App>, req: Request, next: Next) -> Response {
     if !host.is_some_and(|h| is_local(h, app.port)) {
         return (StatusCode::FORBIDDEN, "unexpected Host header").into_response();
     }
+    // Browsers send Sec-Fetch-Site on cross-site GET/POST subresource requests
+    // (e.g. `<img src="http://127.0.0.1:8765/api/diagnostics">`); CLI tools
+    // omit it. Reject cross-site browser requests to `/api/*`.
+    if req.uri().path().starts_with("/api/")
+        && req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"))
+    {
+        return (StatusCode::FORBIDDEN, "cross-site request refused").into_response();
+    }
     if req.method() != Method::GET && req.method() != Method::HEAD {
         // Browsers send Origin with every POST; other clients do not need one.
         if let Some(origin) = req.headers().get(header::ORIGIN) {

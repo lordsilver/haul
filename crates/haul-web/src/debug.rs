@@ -9,7 +9,7 @@ use std::{convert::Infallible, time::Duration};
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -25,13 +25,13 @@ use crate::{App, error};
 /// Longest `/api/debug/wait`.
 const WAIT_MAX: u64 = 600;
 
-pub(crate) fn routes(app: &App) -> Router<App> {
+pub(crate) fn routes(_app: &App) -> Router<App> {
     api_routes()
         .into_iter()
         .fold(Router::new(), |router, (path, method)| {
             router.route(path, method)
         })
-        .route_layer(middleware::from_fn_with_state(app.clone(), token))
+        .route_layer(middleware::from_fn(token))
 }
 
 /// Debug mode's routes, which [`routes`] serves and a test finds in
@@ -43,7 +43,10 @@ pub(crate) fn api_routes() -> Vec<(&'static str, MethodRouter<App>)> {
         ("/api/debug/inspect", get(inspect)),
         ("/api/debug/wait", post(wait)),
         ("/api/debug/pass/{id}", get(look).post(eval)),
-        ("/api/debug/emit", post(emit)),
+        (
+            "/api/debug/emit",
+            post(emit).layer(DefaultBodyLimit::max(64 << 10)),
+        ),
     ]
 }
 

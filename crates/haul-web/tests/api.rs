@@ -134,6 +134,15 @@ async fn refuses_foreign_hosts_and_origins() {
         StatusCode::OK,
         "scripts send no Origin"
     );
+    // Cross-site browser navigation or subresource request to /api/* is refused.
+    let cross_site = s
+        .http
+        .get(format!("{}/api/diagnostics", s.base))
+        .header("sec-fetch-site", "cross-site")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
     assert_eq!(s.state().await["items"].as_array().unwrap().len(), 1);
 }
 
