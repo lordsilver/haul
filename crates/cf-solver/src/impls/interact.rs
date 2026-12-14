@@ -491,7 +491,7 @@ pub fn navigate_page(realm: RealmId, url: &str) {
     let label = with(|host| host.realms[realm as usize].label);
     host::log(format!(
         "following navigation {}",
-        &url[..url.len().min(110)]
+        &url[..url.floor_char_boundary(110)]
     ));
     start_navigation("GET", url.to_string(), None, Some(referrer), label);
 }
@@ -562,7 +562,7 @@ pub fn submit_form<'s>(scope: &mut v8::PinScope<'s, '_>, form: NodeId) {
         .finish();
     host::log(format!(
         "form submitted {method} {}",
-        &action[..action.len().min(110)]
+        &action[..action.floor_char_boundary(110)]
     ));
     let label = with(|host| host.realms[realm as usize].label);
     let url = if method == "GET" {

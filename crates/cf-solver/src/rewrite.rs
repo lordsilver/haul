@@ -27,7 +27,7 @@ pub fn script(url: &str, source: &str) -> Option<String> {
             "rewrite {} bytes to {} bytes from file {}",
             source.len(),
             replacement.len(),
-            &url[..url.len().min(80)]
+            &url[..url.floor_char_boundary(80)]
         ));
         return Some(replacement);
     }
@@ -61,7 +61,7 @@ pub fn script(url: &str, source: &str) -> Option<String> {
         source.len(),
         rewritten.len(),
         started.elapsed().as_secs_f64(),
-        &url[..url.len().min(100)]
+        &url[..url.floor_char_boundary(100)]
     ));
     Some(rewritten)
 }

@@ -124,7 +124,7 @@ pub fn send(request: Request, then: Continuation) {
         request.context,
         request.kind,
         request.method,
-        &request.url[..request.url.len().min(120)]
+        &request.url[..request.url.floor_char_boundary(120)]
     ));
     NET.with(|net| {
         let mut net = net.borrow_mut();
@@ -211,8 +211,8 @@ fn follow(request: Request, hop: usize, then: Continuation) {
                     host::log(format!(
                         "redirect {} {} to {}",
                         ok.status,
-                        &original.url[..original.url.len().min(80)],
-                        &next.url[..next.url.len().min(80)]
+                        &original.url[..original.url.floor_char_boundary(80)],
+                        &next.url[..next.url.floor_char_boundary(80)]
                     ));
                     follow(next, hop + 1, then);
                     return;
@@ -220,8 +220,8 @@ fn follow(request: Request, hop: usize, then: Continuation) {
                 host::log(format!(
                     "redirect {} {} leaves the site for {}, not followed",
                     ok.status,
-                    &original.url[..original.url.len().min(80)],
-                    &next.url[..next.url.len().min(80)]
+                    &original.url[..original.url.floor_char_boundary(80)],
+                    &next.url[..next.url.floor_char_boundary(80)]
                 ));
             }
             then(scope, response)

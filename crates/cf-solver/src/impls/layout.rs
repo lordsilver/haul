@@ -133,7 +133,10 @@ fn structural_path(dom: &Dom, node: NodeId) -> String {
             }
             sibling = dom.node(other).prev;
         }
-        path = format!("/{}[{position}]{path}", &local[..local.len().min(3)]);
+        path = format!(
+            "/{}[{position}]{path}",
+            &local[..local.floor_char_boundary(3)]
+        );
         current = dom.parent_element(id);
         if current.is_none() {
             return String::new();

@@ -139,14 +139,18 @@ pub fn idle_totals() -> (f64, f64) {
     IDLE.with(|idle| idle.get())
 }
 
+/// Runs the V8 event loop until `done()` returns true, `deadline` elapses, the
+/// session halts, or no timers, network requests, workers, or platform tasks
+/// remain. Returns `true` when the loop exited because nothing remains to wait
+/// on (completely idle).
 pub fn run_until<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     deadline: Instant,
     mut done: impl FnMut() -> bool,
-) {
+) -> bool {
     loop {
         if done() || Instant::now() >= deadline || crate::session::current_halted() {
-            return;
+            return false;
         }
         if pump_platform(scope) {
             crate::impls::node::run_insertion_steps(scope);
@@ -187,7 +191,7 @@ pub fn run_until<'s>(
         let wait = next_timer_wait();
         let pending = net::pending() + crate::impls::worker_thread::active();
         if wait.is_none() && pending == 0 && !pump_platform(scope) {
-            return;
+            return true;
         }
         let limit = deadline.saturating_duration_since(Instant::now());
         let wait = wait

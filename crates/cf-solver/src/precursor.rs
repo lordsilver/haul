@@ -31,7 +31,7 @@ pub fn injection(html: &str, page_url: &str) -> Option<Injection> {
         match byte {
             b'{' => depth += 1,
             b'}' => {
-                depth -= 1;
+                depth = depth.checked_sub(1)?;
                 if depth == 0 {
                     end = Some(index + 1);
                     break;
@@ -58,6 +58,7 @@ pub fn document(injection: &Injection) -> String {
 pub fn refresh(options: &Options, html: &str) -> Result<Refresh, Error> {
     let injection = injection(html, &options.url)
         .ok_or_else(|| Error::Document("no precursor script in the page".into()))?;
+    solve::initialise_engine(options.v8_flags.as_deref());
     let session = session::current();
     let started = Instant::now();
     let outgoing = match options.transport {
@@ -155,4 +156,14 @@ fn clearance_cookie(session: &Arc<Session>) -> Option<String> {
         .flatten()
         .find(|(name, _)| name == "cf_clearance")
         .map(|(_, value)| value.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::injection;
+
+    #[test]
+    fn stray_closing_brace_before_object_does_not_underflow() {
+        assert!(injection("window.__CF$cv$params=};", "https://site.example/").is_none());
+    }
 }

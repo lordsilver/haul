@@ -59,7 +59,8 @@ pub fn frame_connected<'s>(scope: &mut v8::PinScope<'s, '_>, node: NodeId) {
     let url = frame_url(node);
     host::log(format!(
         "frame connected parent {parent} src {:?}",
-        url.as_deref().map(|url| &url[..url.len().min(100)])
+        url.as_deref()
+            .map(|url| &url[..url.floor_char_boundary(100)])
     ));
     match url {
         Some(url) if isolated_host(&url) => navigate_isolated(scope, node, parent, url),
@@ -131,7 +132,10 @@ fn navigate_isolated<'s>(
 ) {
     crate::impls::scripts::delay_load(parent);
     let referrer = with(|host| host.realms[parent as usize].url.clone());
-    host::log(format!("isolated frame {}", &url[..url.len().min(110)]));
+    host::log(format!(
+        "isolated frame {}",
+        &url[..url.floor_char_boundary(110)]
+    ));
     let _ = scope;
     let request = Request {
         method: "GET".into(),

@@ -86,7 +86,7 @@ pub fn execute<'s>(
     host::log(format!(
         "script run realm {realm} {} bytes {}",
         source.len(),
-        &url[..url.len().min(100)]
+        &url[..url.floor_char_boundary(100)]
     ));
     if let Ok(directory) = std::env::var("CF_DUMP_SCRIPTS") {
         let name = format!(

@@ -166,7 +166,7 @@ h!(worker_constructor(scope, args, rv) {
     return Err(Throw::Dom("SecurityError", format!("Failed to construct 'Worker': Script at '{resolved}' cannot be accessed from origin '{}'.", with(|host| host.realms[owner as usize].origin.clone()))));
   }
   let id = host::adopt_this(scope, args.this(), Backing::Data(Box::new(WorkerData { owner, realm: None, inbox: Vec::new(), terminated: false, url: resolved.clone(), threaded: false })));
-  host::log(format!("worker created {}", &resolved[..resolved.len().min(90)]));
+  host::log(format!("worker created {}", &resolved[..resolved.floor_char_boundary(90)]));
   match blob {
     Some((bytes, _)) => {
       let source = String::from_utf8_lossy(&bytes).into_owned();

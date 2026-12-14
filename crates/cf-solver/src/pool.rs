@@ -5,6 +5,14 @@ use std::sync::{Arc, Condvar, Mutex};
 
 type Results = Arc<Mutex<Vec<Option<Result<Outcome, Error>>>>>;
 
+struct PermitGuard(Arc<(Mutex<usize>, Condvar)>);
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        release(&self.0);
+    }
+}
+
 pub fn solve_many(jobs: Vec<Options>, concurrency: usize) -> Vec<Result<Outcome, Error>> {
     let concurrency = concurrency.max(1);
     let total = jobs.len();
@@ -14,14 +22,14 @@ pub fn solve_many(jobs: Vec<Options>, concurrency: usize) -> Vec<Result<Outcome,
     for (index, options) in jobs.into_iter().enumerate() {
         acquire(&permits);
         let results = results.clone();
-        let permits = permits.clone();
+        let guard = PermitGuard(permits.clone());
         let handle = std::thread::Builder::new()
             .name(format!("cf-solve-{index}"))
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
+                let _permit = guard;
                 let outcome = crate::solve(&options);
                 results.lock().expect("results")[index] = Some(outcome);
-                release(&permits);
             })
             .expect("solve thread");
         threads.push(handle);

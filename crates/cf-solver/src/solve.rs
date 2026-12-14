@@ -311,7 +311,7 @@ fn round(
             }
             let slice = until.min(Instant::now() + Duration::from_millis(4));
             let was_clicked = clicked;
-            runtime::run_until(scope, slice, || {
+            let idle = runtime::run_until(scope, slice, || {
                 let messages = impls::trace::message_count();
                 let pending = net::pending();
                 if messages != seen_messages || pending != seen_pending {
@@ -332,8 +332,19 @@ fn round(
             stop_if_halted(started)?;
             if impls::interact::navigation_done().is_some()
                 || (!clicked && impls::trace::has_message("interactiveBegin"))
-                || stall.is_some_and(|limit| silence.elapsed() >= limit)
             {
+                break;
+            }
+            if idle {
+                if let Some(limit) = stall {
+                    return Err(Error::Stalled {
+                        limit,
+                        elapsed: started.elapsed(),
+                    });
+                }
+                break;
+            }
+            if stall.is_some_and(|limit| silence.elapsed() >= limit) {
                 break;
             }
         }
@@ -492,7 +503,7 @@ fn stop_if_halted(started: Instant) -> Result<(), Error> {
     }
 }
 
-fn initialise_engine(flags: Option<&str>) {
+pub(crate) fn initialise_engine(flags: Option<&str>) {
     static READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     READY.get_or_init(|| {
         v8::V8::set_flags_from_string("--no-freeze-flags-after-init");
@@ -616,12 +627,17 @@ mod tests {
     impl Transport for SilentPage {
         fn dispatch(&self, request: HttpRequest, reply: Reply) {
             if request.kind == "document" {
+                let body = if self.hang_request {
+                    b"<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt = {}; fetch('/hang');</script></body></html>".to_vec()
+                } else {
+                    b"<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt = {};</script></body></html>".to_vec()
+                };
                 reply.respond(HttpResponse::new(
                     403,
                     vec![("cf-mitigated".into(), "challenge".into())],
-                    b"<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt = {};</script></body></html>".to_vec(),
+                    body,
                 ));
-            } else if self.hang_request && request.context == "fetch" {
+            } else if self.hang_request && request.kind == "fetch" {
             } else {
                 reply.fail("stand-in transport: no answer");
             }
@@ -668,10 +684,14 @@ mod tests {
 
     #[test]
     fn without_a_stall_limit_a_silent_page_is_unsolved_err() {
-        let (result, _) = silent_solve(false, None);
+        let (result, elapsed) = silent_solve(false, None);
         assert!(
             matches!(result, Err(Error::Unsolved { .. })),
             "no stall limit gave {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "idle page without stall limit took {elapsed:?}, expected immediate exit"
         );
     }
 

@@ -109,8 +109,8 @@ pub fn enter(session: Arc<Session>) {
 /// conflicting one is refused.
 pub mod zone {
     use std::cell::RefCell;
-    use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     pub const WRAPPED_SYMBOL: &str = "_ZN6icu_788TimeZone13createDefaultEv";
 
@@ -119,7 +119,7 @@ pub mod zone {
     }
 
     static WRAPPED: AtomicBool = AtomicBool::new(false);
-    static PROCESS_ZONE: OnceLock<String> = OnceLock::new();
+    static PROCESS_ZONE: Mutex<Option<String>> = Mutex::new(None);
 
     #[cfg(not(windows))]
     mod wrap {
@@ -199,11 +199,13 @@ pub mod zone {
         if per_thread() {
             return Ok(());
         }
-        if PROCESS_ZONE.set(zone.to_string()).is_err() {
-            let active = PROCESS_ZONE.get().expect("time zone");
-            if active != zone {
+        let mut active = PROCESS_ZONE
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(current) = active.as_deref() {
+            if current != zone {
                 return Err(format!(
-                    "time zone is process wide (link with -Wl,--wrap={WRAPPED_SYMBOL} for one per session): {active} is already active, {zone} was asked for"
+                    "time zone is process wide (link with -Wl,--wrap={WRAPPED_SYMBOL} for one per session): {current} is already active, {zone} was asked for"
                 ));
             }
             return Ok(());
@@ -211,6 +213,7 @@ pub mod zone {
         if !v8::icu::set_default_time_zone(zone) {
             return Err(format!("time zone {zone} is unknown to ICU"));
         }
+        *active = Some(zone.to_string());
         Ok(())
     }
 }

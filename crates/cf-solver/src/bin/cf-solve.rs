@@ -63,7 +63,7 @@ fn main() -> ExitCode {
                             .map(|cookie| {
                                 format!(
                                     "{}... {} chars",
-                                    &cookie[..cookie.len().min(24)],
+                                    &cookie[..cookie.floor_char_boundary(24)],
                                     cookie.len()
                                 )
                             })
@@ -94,7 +94,7 @@ fn main() -> ExitCode {
             eprintln!("error {error}");
             if let Error::Unsolved { script_errors, .. } = &error {
                 for line in script_errors.iter().take(5) {
-                    eprintln!("error {}", &line[..line.len().min(400)]);
+                    eprintln!("error {}", &line[..line.floor_char_boundary(400)]);
                 }
             }
             ExitCode::FAILURE

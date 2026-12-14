@@ -588,10 +588,10 @@ async fn perform(
         eprintln!(
             "         {} {} headers {:?}",
             request.method,
-            &request.url[..request.url.len().min(80)],
+            &request.url[..request.url.floor_char_boundary(80)],
             headers
                 .iter()
-                .map(|(name, value)| format!("{name}={}", &value[..value.len().min(40)]))
+                .map(|(name, value)| format!("{name}={}", &value[..value.floor_char_boundary(40)]))
                 .collect::<Vec<_>>()
         );
     }
