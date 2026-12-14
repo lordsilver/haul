@@ -217,7 +217,7 @@ pub fn load_rules(rules: &str) {
 /// Whether the EasyList + EasyPrivacy engine is loaded and ready for
 /// subresource filtering.
 pub fn is_loaded() -> bool {
-    crate::lock::read(&ENGINE).is_some()
+    enabled() && crate::lock::read(&ENGINE).is_some()
 }
 
 /// Maps a CDP `Network.ResourceType` string to the type name `adblock-rust`
@@ -294,7 +294,7 @@ fn should_block_with(
     let Ok(req) = Request::new(url, page_url, cdp_resource_type(cdp_type), method) else {
         return false;
     };
-    engine.check_network_request(&req).filter.is_some()
+    engine.check_network_request(&req).should_block()
 }
 
 #[cfg(test)]
@@ -304,6 +304,7 @@ mod tests {
     fn test_engine() -> AdblockEngine {
         let rules = "\
 ||ads.example^$third-party
+@@||ads.example/allowed.js$third-party
 ||pop.example/loader.js$script
 ||site.example/download.js
 ||vikingfile.com/static/app.js
@@ -316,10 +317,17 @@ mod tests {
     #[test]
     fn blocks_third_party_ads_but_preserves_first_party_aliases_local_and_captchas() {
         let engine = test_engine();
-        // Third-party ad script & popup loader are blocked.
+        // Third-party ad script & popup loader are blocked, while @@ allowlist exceptions are respected.
         assert!(should_block_with(
             &engine,
             "https://ads.example/banner.js",
+            "https://site.example/f/abc123",
+            "Script",
+            "GET"
+        ));
+        assert!(!should_block_with(
+            &engine,
+            "https://ads.example/allowed.js",
             "https://site.example/f/abc123",
             "Script",
             "GET"

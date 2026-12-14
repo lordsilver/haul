@@ -239,7 +239,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         .iter()
         .find_map(|re| re.captures(&html)?[1].parse::<u64>().ok());
     if html.contains("must wait") || minutes.is_some() {
-        let seconds = minutes.map_or(300, |m| m * 60 + 5);
+        let seconds = minutes.map_or(300, |m| m.saturating_mul(60).saturating_add(5).min(86_400));
         return Err(ResolveError::Wait {
             seconds,
             message: "1fichier free cooldown".into(),

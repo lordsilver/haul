@@ -129,7 +129,7 @@ pub(crate) async fn look_batch(cx: &Cx<'_>, urls: &[&str]) -> Vec<Option<Look>> 
         return vec![Some(Look::Unknown); urls.len()];
     };
     if files.iter().any(|f| f.hash.is_some()) {
-        let mut by_hash: HashMap<String, Look> = files
+        let by_hash: HashMap<String, Look> = files
             .into_iter()
             .filter_map(|f| {
                 let hash = f.hash.clone()?;
@@ -139,7 +139,7 @@ pub(crate) async fn look_batch(cx: &Cx<'_>, urls: &[&str]) -> Vec<Option<Look>> 
         return parsed
             .into_iter()
             .map(|id| match id {
-                Some(h) => by_hash.remove(&h),
+                Some(h) => by_hash.get(&h).cloned(),
                 None => Some(Look::Unknown),
             })
             .collect();
@@ -158,12 +158,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
 
 pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
     match check(cx, url).await {
-        Ok(file) if file.exist => Look::Found(Probed {
-            name: file.name,
-            size: file.size,
-            checksum: None,
-        }),
-        Ok(_) => Look::Gone(DELETED.into()),
+        Ok(file) => look_of(file),
         Err(_) => Look::Unknown,
     }
 }

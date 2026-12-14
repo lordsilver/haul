@@ -295,8 +295,7 @@ pub(super) fn same_origin(base_url: &str, target: &url::Url) -> bool {
         && base.port_or_known_default() == target.port_or_known_default()
 }
 
-/// Whether `s` is safe to interpolate as a single URL path segment.
-pub(super) fn safe_path_segment(s: &str) -> bool {
+fn safe_segment_bytes(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."
@@ -304,6 +303,15 @@ pub(super) fn safe_path_segment(s: &str) -> bool {
         && !s
             .bytes()
             .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
+}
+
+/// Whether `s` is safe to interpolate as a single URL path segment.
+pub(super) fn safe_path_segment(s: &str) -> bool {
+    if !safe_segment_bytes(s) {
+        return false;
+    }
+    let decoded = percent_encoding::percent_decode_str(s).decode_utf8_lossy();
+    safe_segment_bytes(&decoded)
 }
 
 /// The allowance of the address `cx` reaches `host` from, for a host that
@@ -1196,5 +1204,22 @@ mod tests {
         assert!(asked.get() > 2);
         let stopped = sha.matches_steered(&file, &|| Steer::Stop).unwrap_err();
         assert_eq!(stopped.kind(), std::io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn path_segment_and_local_redirect_guards_catch_encoded_and_fqdn_forms() {
+        assert!(safe_path_segment("abc123"));
+        for bad in ["..", ".", "%2e", "%2e%2e", ".%2e", "%2E.", "a%2fb", "a%5cb"] {
+            assert!(!safe_path_segment(bad), "expected {bad} to be rejected");
+        }
+        assert!(http::is_loopback_or_link_local(
+            &url::Url::parse("http://localhost./api").unwrap()
+        ));
+        assert!(http::is_loopback_or_link_local(
+            &url::Url::parse("http://sub.localhost./api").unwrap()
+        ));
+        assert!(!http::is_loopback_or_link_local(
+            &url::Url::parse("https://site.example/file.bin").unwrap()
+        ));
     }
 }

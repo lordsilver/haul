@@ -17,12 +17,21 @@ use std::{
 use primp::Impersonate;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-type ClientKey = (Option<String>, bool);
+type ClientKey = (Option<String>, bool, bool);
 
-/// Cached impersonated clients keyed by `(proxy, follow_redirects)` so TLS
-/// configs, root certs and HTTP/2 pools are reused across requests.
+/// Cached impersonated clients keyed by `(proxy, follow_redirects, fresh)` so
+/// TLS configs, root certs and HTTP/2 pools are reused across requests.
 static CLIENTS: LazyLock<Mutex<HashMap<ClientKey, primp::Client>>> = LazyLock::new(Mutex::default);
 const MAX_CACHED_CLIENTS: usize = 16;
+
+/// Per-request deadline for quick metadata/HTML lookups.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// `primp::ClientBuilder` defaults to a 30-second total request deadline that
+/// aborts streaming file downloads mid-transfer. Use a long ceiling on the
+/// client and rely on `read_timeout` for transfers, while lookups set
+/// [`LOOKUP_TIMEOUT`] per request.
+const STREAM_TIMEOUT_CEILING: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// A response retrieved via Chrome 158 TLS/HTTP2 impersonation.
 pub(super) struct Impersonated {
@@ -37,14 +46,40 @@ fn should_try(url: &str) -> bool {
     url.starts_with("https://") && super::stand_in().is_none()
 }
 
-fn build_client(proxy: Option<&str>, follow_redirects: bool) -> Result<primp::Client, String> {
+fn safe_redirect_policy() -> primp::redirect::Policy {
+    primp::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let started_local = attempt
+            .previous()
+            .first()
+            .is_some_and(super::http::is_loopback_or_link_local);
+        if !started_local && super::http::is_loopback_or_link_local(attempt.url()) {
+            return attempt.error("refused redirect to local address");
+        }
+        attempt.follow()
+    })
+}
+
+fn build_client(
+    proxy: Option<&str>,
+    follow_redirects: bool,
+    fresh: bool,
+) -> Result<primp::Client, String> {
     let mut b = primp::Client::builder()
         .impersonate(Impersonate::ChromeV158)
         .impersonate_os(primp::ImpersonateOS::Windows)
-        .timeout(Duration::from_secs(15))
-        .connect_timeout(Duration::from_secs(10));
+        .timeout(STREAM_TIMEOUT_CEILING)
+        .connect_timeout(Duration::from_secs(if proxy.is_some() { 30 } else { 20 }))
+        .read_timeout(Duration::from_secs(60));
     if !follow_redirects {
         b = b.redirect(primp::redirect::Policy::none());
+    } else {
+        b = b.redirect(safe_redirect_policy());
+    }
+    if fresh {
+        b = b.pool_max_idle_per_host(0);
     }
     if let Some(proxy_url) = proxy {
         // Names resolved on the proxy, as Haul's own clients do.
@@ -69,12 +104,16 @@ fn copy_headers(src: &primp::header::HeaderMap) -> HeaderMap {
     out
 }
 
-fn cached_client(proxy: Option<&str>, follow_redirects: bool) -> Result<primp::Client, String> {
-    let key = (proxy.map(str::to_string), follow_redirects);
+fn cached_client(
+    proxy: Option<&str>,
+    follow_redirects: bool,
+    fresh: bool,
+) -> Result<primp::Client, String> {
+    let key = (proxy.map(str::to_string), follow_redirects, fresh);
     if let Some(client) = crate::lock::held(&CLIENTS).get(&key).cloned() {
         return Ok(client);
     }
-    let client = build_client(proxy, follow_redirects)?;
+    let client = build_client(proxy, follow_redirects, fresh)?;
     let mut cache = crate::lock::held(&CLIENTS);
     if cache.len() >= MAX_CACHED_CLIENTS {
         cache.clear();
@@ -89,15 +128,20 @@ fn cached_client(proxy: Option<&str>, follow_redirects: bool) -> Result<primp::C
 /// not to be sent so, or one that went nowhere.
 pub(super) async fn send(
     proxy: Option<&str>,
+    fresh: bool,
     request: &reqwest::Request,
 ) -> Option<reqwest::Response> {
     if !should_try(request.url().as_str()) {
         return None;
     }
-    let client = cached_client(proxy, true).ok()?;
+    let client = cached_client(proxy, true, fresh).ok()?;
+    let mut headers = request.headers().clone();
+    // Let primp send the User-Agent that matches its Chrome 158 TLS and
+    // Sec-CH-UA fingerprint rather than forwarding another browser's UA.
+    headers.remove(reqwest::header::USER_AGENT);
     let resp = client
         .request(request.method().clone(), request.url().as_str())
-        .headers(request.headers().clone())
+        .headers(headers)
         .send()
         .await
         .ok()?;
@@ -129,8 +173,8 @@ pub(super) async fn get_no_redirect(
     if !should_try(url) {
         return None;
     }
-    let client = cached_client(proxy, false).ok()?;
-    let mut req = client.get(url);
+    let client = cached_client(proxy, false, false).ok()?;
+    let mut req = client.get(url).timeout(LOOKUP_TIMEOUT);
     for &(k, v) in extra_headers {
         req = req.header(k, v);
     }
@@ -157,8 +201,8 @@ pub(super) async fn get_follow(
     if !should_try(url) {
         return None;
     }
-    let client = cached_client(proxy, true).ok()?;
-    let mut resp = client.get(url).send().await.ok()?;
+    let client = cached_client(proxy, true, false).ok()?;
+    let mut resp = client.get(url).timeout(LOOKUP_TIMEOUT).send().await.ok()?;
     let status = resp.status().as_u16();
     let final_url = resp.url().to_string();
     let headers = copy_headers(resp.headers());
@@ -191,8 +235,9 @@ mod tests {
         assert!(!should_try("http://127.0.0.1:8080/page"));
         assert!(!should_try("http://site.localhost:8080/page"));
         assert!(should_try("https://site.example/page"));
-        assert!(build_client(None, true).is_ok());
-        assert!(build_client(None, false).is_ok());
+        assert!(build_client(None, true, false).is_ok());
+        assert!(build_client(None, false, false).is_ok());
+        assert!(build_client(None, true, true).is_ok());
     }
 
     /// primp's answer read as reqwest's: its status, headers, final address

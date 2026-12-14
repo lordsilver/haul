@@ -74,8 +74,21 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
                     ..Entry::default()
                 }]);
             }
+            if matches!(imp.status, 429 | 503) {
+                return Err(ResolveError::Wait {
+                    seconds: super::retry_after(&imp.headers, 90),
+                    message: format!("{}: HTTP {}", host_of(url), imp.status),
+                });
+            }
             if matches!(imp.status, 404 | 410) {
                 return Err(ResolveError::gone(format!(
+                    "{}: HTTP {}",
+                    host_of(url),
+                    imp.status
+                )));
+            }
+            if imp.status >= 500 {
+                return Err(ResolveError::failed(format!(
                     "{}: HTTP {}",
                     host_of(url),
                     imp.status
@@ -152,6 +165,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
     // stands in the way. A HEAD gave no body to read it from.
     let gate = match cx
         .http
+        .for_page(url)
         .client
         .get(url)
         .header(ACCEPT_ENCODING, "identity")
@@ -369,25 +383,32 @@ fn is_html(r: &reqwest::Response) -> bool {
     r.status().as_u16() < 400 && is_html_type(r.headers())
 }
 
-/// What the headers of a file (or of an error) say of it.
-fn file_probed(r: &reqwest::Response) -> Option<Probed> {
-    let status = r.status().as_u16();
-    let name = disposition_name(r.headers()).or_else(|| {
-        r.status()
-            .is_success()
-            .then(|| guess_name(r.url().as_str()))
+fn file_probed_headers(
+    status: u16,
+    final_url: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<Probed> {
+    let name = disposition_name(headers).or_else(|| {
+        (200..300)
+            .contains(&status)
+            .then(|| guess_name(final_url))
             .flatten()
     })?;
     let size = match status {
-        206 => content_range(r.headers()).and_then(|(_, total)| total),
-        200 => content_length(r.headers()),
+        206 => content_range(headers).and_then(|(_, total)| total),
+        200 => content_length(headers),
         _ => None,
     };
     Some(Probed {
         name,
         size,
-        checksum: header_checksum(r.headers(), status == 200),
+        checksum: header_checksum(headers, status == 200),
     })
+}
+
+/// What the headers of a file (or of an error) say of it.
+fn file_probed(r: &reqwest::Response) -> Option<Probed> {
+    file_probed_headers(r.status().as_u16(), r.url().as_str(), r.headers())
 }
 
 /// The file a page's title names (`Download Archive.part1.rar - Host`).
@@ -477,6 +498,10 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
                     gate: gates::on_page(&page),
                 };
             }
+            if imp.status < 400 {
+                return file_probed_headers(imp.status, &real(&imp.url), &imp.headers).into();
+            }
+            return Look::Unknown;
         }
         return Look::Guarded(check_reason(url, r).await);
     }

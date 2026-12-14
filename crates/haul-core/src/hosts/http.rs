@@ -14,6 +14,7 @@ pub struct Http {
     /// The cookie jar both clients share.
     pub jar: Arc<reqwest::cookie::Jar>,
     pub(super) proxy: Option<String>,
+    pub(super) fresh: bool,
     /// Browser `User-Agent` overrides by site ([`site_of`]) for sites whose
     /// check a browser passed: Cloudflare's clearance holds only with the user
     /// agent it was given to. Applied per request on the shared client pools.
@@ -43,10 +44,16 @@ impl Http {
         let (client, request) = request.build_split();
         let request = request?;
         let site = site_of(request.url().as_str());
-        let cleared = crate::lock::held(&self.as_browser).contains_key(&site);
+        // A browser hand-off attaches its own Cookie + User-Agent directly to
+        // the request; keep it on plain reqwest just like `as_browser` so a
+        // browser's clearance is never sent with primp's Chrome 158 handshake.
+        let browser_handed = request.headers().contains_key(reqwest::header::COOKIE)
+            && request.headers().contains_key(reqwest::header::USER_AGENT);
+        let cleared = browser_handed || crate::lock::held(&self.as_browser).contains_key(&site);
         let gated = !cleared && crate::lock::held(&self.gated).contains(&site);
         if gated
-            && let Some(answer) = super::impersonate::send(self.proxy.as_deref(), &request).await
+            && let Some(answer) =
+                super::impersonate::send(self.proxy.as_deref(), self.fresh, &request).await
         {
             return Ok(answer);
         }
@@ -58,7 +65,7 @@ impl Http {
         let Some(again) = again else {
             return Ok(answer);
         };
-        match super::impersonate::send(self.proxy.as_deref(), &again).await {
+        match super::impersonate::send(self.proxy.as_deref(), self.fresh, &again).await {
             Some(other) if !super::generic::challenged(other.headers()) => {
                 tracing::info!(
                     site,
@@ -89,6 +96,7 @@ impl Http {
             user_agent: user_agent.to_string(),
             jar,
             proxy: proxy.map(str::to_string),
+            fresh,
             as_browser: Arc::default(),
             gated: Arc::default(),
         })
@@ -196,7 +204,7 @@ impl From<reqwest::Client> for Client {
     }
 }
 
-fn is_loopback_or_link_local(url: &url::Url) -> bool {
+pub(super) fn is_loopback_or_link_local(url: &url::Url) -> bool {
     match url.host() {
         Some(url::Host::Ipv4(v4)) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
         Some(url::Host::Ipv6(v6)) => {
@@ -208,6 +216,7 @@ fn is_loopback_or_link_local(url: &url::Url) -> bool {
                     .is_some_and(|v4| v4.is_loopback() || v4.is_link_local() || v4.is_unspecified())
         }
         Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.');
             d.eq_ignore_ascii_case("localhost") || d.to_ascii_lowercase().ends_with(".localhost")
         }
         None => false,
