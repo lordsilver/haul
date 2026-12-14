@@ -1102,6 +1102,8 @@ fn drive_loop(
     let mut last_pressed: Option<String> = None;
     // The CutCaptcha widget on the page, when it has one.
     let mut cut = cut::Widget::default();
+    // A checkbox reCAPTCHA or hCaptcha on the page, pressed once.
+    let mut gate = GateStep::Resting;
     // Times the page was brought back from another site.
     let mut sent_back = 0;
     let mut refused = cdp.refused;
@@ -1259,6 +1261,9 @@ fn drive_loop(
                 continue;
             }
         }
+        // A checkbox gate is pressed once, and left alone after: a
+        // puzzle it opens is for a person, never pressed again.
+        let _ = checkbox_gate(cdp, s, p, &mut gate);
         // A CutCaptcha widget that does not pass by itself is ticked, and
         // its jigsaw solved, here.
         if let Some(did) = cut.step(cdp, s) {
@@ -2837,6 +2842,105 @@ const WALK_STEP_AT: &str = r#"((key) => {
   }
   return { x, y };
 })(KEY)"#;
+
+/// A checkbox reCAPTCHA or hCaptcha still waiting for its answer: its
+/// widget, its response field and whether the field is filled. A
+/// puzzle the widget opened in place (its frame grown past the
+/// checkbox's, or a challenge frame beside the widget) is no checkbox
+/// to press.
+const CHECKBOX_GATE: &str = r#"(() => {
+  const field = document.querySelector('[name=g-recaptcha-response], [name=h-captcha-response]');
+  if (!field) return null;
+  const widget = document.querySelector('.g-recaptcha, .h-captcha') ||
+    document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"]');
+  if (!widget) return null;
+  const box = widget.getBoundingClientRect();
+  // Off the page's viewport a press is lost: bring the widget into view,
+  // as a person scrolls to it, and read its place again. The press point
+  // is where the widget's checkbox is read: its own clickable when it is
+  // in this document, else the box's left edge, where the vendors draw
+  // theirs.
+  const at = (b) => {
+    const el = widget.querySelector('.recaptcha-checkbox, [role="checkbox"]');
+    if (el) { const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, w: b.width, h: b.height }; }
+    return { x: b.x + 24, y: b.y + b.height / 2, w: b.width, h: b.height };
+  };
+  if (box.top < 0 || box.bottom > innerHeight) {
+    widget.scrollIntoView({ block: 'center', behavior: 'instant' });
+    const a = at(widget.getBoundingClientRect());
+    return { answered: Boolean(field.value), puzzle: false, x: a.x, y: a.y, w: a.w, h: a.h };
+  }
+  const grown = box.width > 400 || box.height > 400 ||
+    [...document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')]
+      .some((f) => f !== widget && f.getBoundingClientRect().height > 340);
+  const a = at(box);
+  return { answered: Boolean(field.value), puzzle: grown && !field.value, x: a.x, y: a.y, w: a.w, h: a.h };
+})()"#;
+
+/// What a checkbox gate waits for next: pressed once, then its answer
+/// watched for, and a puzzle it opens never pressed.
+#[derive(Debug, Default, PartialEq, Clone, Copy)]
+enum GateStep {
+    /// Nothing: no gate, its answer in, or its press already made and
+    /// its answer still coming.
+    #[default]
+    Resting,
+    /// Its checkbox at these coordinates, pressed once.
+    Press(f64, f64),
+    /// A puzzle stands where the checkbox was: leave the page to a
+    /// person.
+    Puzzle,
+}
+
+/// One turn at a checkbox gate on the page, in a walk or a download press
+/// alike: press it once, then wait for its answer, which the pending
+/// captcha of [`WALK_STEPS`] and [`LIST_DOWNLOADS`] already wait for.
+/// What was done, for the signals.
+fn checkbox_gate(cdp: &mut Cdp, s: Option<&str>, p: &Pass<'_>, gate: &mut GateStep) -> GateStep {
+    let seen = match cdp.evaluate_apart(CHECKBOX_GATE, s) {
+        Ok(seen) => seen,
+        Err(_) => return GateStep::Resting,
+    };
+    if seen["answered"].as_bool() == Some(true) || seen.is_null() {
+        *gate = GateStep::Resting;
+        return GateStep::Resting;
+    }
+    if seen["puzzle"].as_bool() == Some(true) {
+        let now = GateStep::Puzzle;
+        if *gate != now {
+            haul_core::debug::emit(
+                "pass",
+                json!({ "event": "gate", "id": p.item, "url": p.url, "gate": "reCAPTCHA/hCaptcha", "step": "puzzle" }),
+            );
+        }
+        *gate = now;
+        return now;
+    }
+    if let GateStep::Press(_, _) = gate {
+        // Pressed once; its answer comes in its own time, and a puzzle
+        // opens over the checkbox without another press.
+        return GateStep::Resting;
+    }
+    let (Some(x), Some(y)) = (seen["x"].as_f64(), seen["y"].as_f64()) else {
+        return GateStep::Resting;
+    };
+    // An invisible widget has no box to press: its form's submit (the
+    // walk's own step) carries the challenge, as a person's would.
+    let pressed =
+        if seen["w"].as_f64().unwrap_or(0.0) > 4.0 && seen["h"].as_f64().unwrap_or(0.0) > 4.0 {
+            click_at(cdp, s, x, y).is_ok()
+        } else {
+            false
+        };
+    if pressed {
+        haul_core::debug::emit(
+            "pass",
+            json!({ "event": "gate", "id": p.item, "url": p.url, "gate": "reCAPTCHA/hCaptcha", "step": "checkbox" }),
+        );
+        *gate = GateStep::Press(x, y);
+    }
+    GateStep::Resting
+}
 
 /// One move of the walk ([`Pass::walk`]) on the page as it is now: a step
 /// pressed, the page loaded again for a new captcha, or nothing yet. Once

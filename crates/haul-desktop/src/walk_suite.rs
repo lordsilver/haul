@@ -168,6 +168,24 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        name: "a checkbox widget pressed once frees the download",
+        start: "files.localhost/checkbox",
+        lists: false,
+        expect: Expect::File("/get/archive.part1.rar"),
+        floor: 1,
+        within: 18,
+        gap: false,
+    },
+    Scenario {
+        name: "a checkbox that opens a puzzle stops for a person",
+        start: "files.localhost/puzzle",
+        lists: false,
+        expect: Expect::File("/nothing/at-all.rar"),
+        floor: 1,
+        within: 30,
+        gap: true,
+    },
+    Scenario {
         name: "a captcha that answers itself, needed by the next page",
         start: "short.localhost/captcha",
         lists: true,
@@ -571,6 +589,39 @@ document.addEventListener('click', () => confirm('Leave this made-up page?'), {{
   };
   document.querySelector('textarea').value = 'made-up-answer';
 }, 2000)</script>"#,
+        ),
+        ("files.localhost", "GET", "/checkbox") => html(
+            r#"<title>archive.part1.rar</title><h1>archive.part1.rar</h1><p style="height:400px"></p>
+<div class="h-captcha" style="width:300px;height:76px;background:#eee"><span id="box" role="checkbox" style="display:inline-block;width:24px;height:24px;background:#fff;border:1px solid #888"></span> I'm not a robot</div>
+<textarea hidden name="h-captcha-response"></textarea>
+<button id="free" disabled style="font-size:20px;padding:10px 30px">Download</button>
+<script>
+let pressed = 0;
+document.getElementById('box').addEventListener('click', () => {
+  pressed++;
+  if (pressed > 1) return;
+  setTimeout(() => {
+    document.querySelector('[name=h-captcha-response]').value = 'made-up-answer';
+    const free = document.getElementById('free');
+    free.disabled = false;
+    free.onclick = () => { location.href = 'http://cdn.localhost:{P}/get/archive.part1.rar'; };
+  }, 1000);
+});
+</script>"#,
+        ),
+        ("files.localhost", "GET", "/puzzle") => html(
+            r#"<title>archive.part1.rar</title><h1>archive.part1.rar</h1><p style="height:400px"></p>
+<div class="h-captcha" id="widget" style="width:300px;height:76px;background:#eee"><span id="box" role="checkbox" style="display:inline-block;width:24px;height:24px;background:#fff;border:1px solid #888"></span> I'm not a robot</div>
+<textarea hidden name="h-captcha-response"></textarea>
+<button id="free" disabled style="font-size:20px;padding:10px 30px">Download</button>
+<script>
+let pressed = 0;
+document.getElementById('box').addEventListener('click', () => {
+  pressed++;
+  document.getElementById('widget').style.cssText = 'width:480px;height:480px;background:#222';
+  document.getElementById('free').textContent = `Select the made-up squares (${pressed})`;
+});
+</script>"#,
         ),
         ("files.localhost", "GET", "/f/abc123") => html(&format!(
             r#"<title>archive.part1.rar</title><h1>archive.part1.rar</h1><p>3 MB</p>

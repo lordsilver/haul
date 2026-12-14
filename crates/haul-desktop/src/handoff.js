@@ -524,11 +524,40 @@
       return points;
     };
     let rest = 0;
+    // A checkbox reCAPTCHA or hCaptcha on the page, pressed once by
+    // whoever drives the browser (chromium.rs presses its checkbox at
+    // its coordinates, as it presses a download button: the checkbox
+    // lives in the widget's own frame, which this page cannot reach).
+    // Until its answer field fills, nothing here is pressed: a widget
+    // that answers with a puzzle leaves the field empty, this pass
+    // presses nothing more, and the page goes to a person. A widget
+    // whose checkbox is in this page (a same-document stand-in) is
+    // pressed here, once. The field is polled: the vendors fire no
+    // input or change when they fill it.
+    let pressedGate = 0;
+    const gatePending = () => {
+      const field = document.querySelector('[name="g-recaptcha-response"], [name="h-captcha-response"]');
+      if (field?.value) return false;
+      const widget = document.querySelector('.g-recaptcha, .h-captcha, iframe[src*="recaptcha"], iframe[src*="hcaptcha"]');
+      if (!widget || field === null) return false;
+      const now = Date.now();
+      if (!pressedGate) {
+        pressedGate = now;
+        // In this page, its checkbox is this page's to press, once.
+        widget.querySelector?.('.recaptcha-checkbox, [role="checkbox"]')?.click();
+      }
+      // A pass that never answers is a puzzle for a person, not a
+      // checkbox to press again and again: stop asking the walk to
+      // keep this page open past the bound.
+      return now - pressedGate < 45000;
+    };
     window.__haulPressing = false;
     setInterval(() => {
       if (handed || Date.now() < rest || checking() || listingWait()) return;
-      // A gate only a person passes: nothing to press until they have.
-      if (document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], .g-recaptcha, .h-captcha')) {
+      // A gate whose answer has not come, or the puzzle it opened:
+      // nothing to press until a person has answered it (or the field
+      // fills, and the page's own callback proceeds).
+      if (gatePending()) {
         window.__haulPressing = false;
         return;
       }
