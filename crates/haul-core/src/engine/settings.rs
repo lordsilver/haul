@@ -790,6 +790,11 @@ impl Engine {
     /// timer and limit as a failed download: never when no such try is left,
     /// or no page could pass without a person.
     pub(super) fn page_retry_at(&self, st: &State, it: &Item, now: Instant) -> Option<Instant> {
+        // A puzzle the last pass found is still there: asking again on a
+        // timer spends a walk on the same picture (issue #86).
+        if it.page_puzzle {
+            return None;
+        }
         let on = self.cfg().retry_failed_minutes > 0;
         let wait = PAGE_TRIES.get(it.auto_retries as usize).filter(|_| on)?;
         (self.pages_pass() && !self.pages_to_pass(st, it).is_empty()).then(|| now + *wait)

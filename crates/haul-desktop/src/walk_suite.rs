@@ -35,6 +35,8 @@ enum Expect {
     Listed(&'static [&'static str]),
     /// The page handed over a file whose address ends so.
     File(&'static str),
+    /// The walk stopped for a person: a puzzle it would not press.
+    WantsPerson,
 }
 
 struct Scenario {
@@ -180,10 +182,10 @@ const SCENARIOS: &[Scenario] = &[
         name: "a checkbox that opens a puzzle stops for a person",
         start: "files.localhost/puzzle",
         lists: false,
-        expect: Expect::File("/nothing/at-all.rar"),
+        expect: Expect::WantsPerson,
         floor: 1,
-        within: 30,
-        gap: true,
+        within: 12,
+        gap: false,
     },
     Scenario {
         name: "a captcha that answers itself, needed by the next page",
@@ -1014,6 +1016,7 @@ fn walk_one(
                 .collect::<Vec<_>>()
                 .join(" "),
         ),
+        (Expect::WantsPerson, Ok(Outcome::WantsPerson(_))) => (true, "wants a person".into()),
         (_, Ok(Outcome::WantsPerson(look))) => (false, format!("wants a person: {}", look.page)),
         (_, other) => (false, format!("{other:?}")),
     };

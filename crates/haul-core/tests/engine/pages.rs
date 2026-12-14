@@ -1105,6 +1105,41 @@ async fn a_page_that_cannot_pass_by_itself_is_not_tried_again() {
     assert_eq!(s.items[0].retry_in, 0, "another look shows the same");
 }
 
+/// A pass that found a puzzle where the checkbox was pressed: the answer
+/// is a picture, so the same page on a timer shows the same puzzle. The
+/// person is told at once, no try of its own is scheduled, and a manual
+/// retry starts the count over (issue #86).
+#[tokio::test]
+async fn a_puzzle_is_not_passed_again_on_a_timer() {
+    let t = Setup::new().await;
+    let engine = Engine::start(through_stand_in(&t)).await.unwrap();
+    engine.set_pages_pass(true);
+    let id = ddownload_waiting_its_pass(&engine, "http://ddownload.com/dd/abc123").await;
+    assert!(engine.page_puzzle(&id), "the person is told");
+    let s = wait_for(&engine, "the row under Needs you", |s| {
+        s.items[0].status.as_str() == "captcha"
+    })
+    .await;
+    assert_eq!(s.items[0].retry_in, 0, "a puzzle shows the same picture");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        engine.snapshot().items[0].retry_in,
+        0,
+        "still no try of its own"
+    );
+    // The person retrying by hand puts its page back in turn.
+    assert!(engine.item_action(&id, ItemAction::RetryManual));
+    let s = engine.snapshot();
+    assert!(
+        s.items[0]
+            .error
+            .contains("it wants a pass")
+            || s.items[0].status.as_str() != "captcha",
+        "manual retry clears the puzzle: {}",
+        s.items[0].error
+    );
+}
+
 /// The gate the browser finds on the page is the one the row names, as what
 /// it loaded is surer than Haul's read of the page's code.
 #[tokio::test]

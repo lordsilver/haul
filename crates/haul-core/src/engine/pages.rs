@@ -404,6 +404,30 @@ impl Engine {
         tell
     }
 
+    /// As [`Engine::page_wants_person`], for a pass that found a puzzle
+    /// where the checkbox was pressed: its answer is a picture, so the
+    /// same page asked again on a timer shows the same puzzle. No try of
+    /// its own: the person is told at once, and the page is passed again
+    /// only when they act (the puzzle is forgotten with the retries,
+    /// [`Item::reset_retries`]).
+    pub fn page_puzzle(&self, id: &str) -> bool {
+        if self.looked_up_nothing(id) {
+            return false;
+        }
+        if let Some(it) = self.lock().items.get_mut(id) {
+            it.page_puzzle = true;
+            it.auto_retries = AUTO_RETRIES;
+            it.page_tried.extend(it.manual_urls.iter().cloned());
+        }
+        let tell = self.page_wants_person(id);
+        let mut st = self.lock();
+        if let Some(it) = st.items.get_mut(id) {
+            it.retry_at = None;
+        }
+        self.touch(&mut st);
+        tell
+    }
+
     /// A person has item `id`'s page open in Haul's window, which is theirs
     /// to finish: the next try of its own starts counting again from now,
     /// and one just come due goes back to them without using up a try.

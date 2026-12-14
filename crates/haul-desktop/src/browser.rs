@@ -389,7 +389,14 @@ impl Browser {
                     if let Some(png) = look.shot {
                         let _ = std::fs::write(&shot, png);
                     }
-                    if engine.page_wants_person(&id) && first_ask_in_a_while(&host) {
+                    // A puzzle is a picture no retry answers: told at once,
+                    // and not passed again on a timer (issue #86).
+                    let told = if look.puzzle {
+                        engine.page_puzzle(&id)
+                    } else {
+                        engine.page_wants_person(&id)
+                    };
+                    if told && first_ask_in_a_while(&host) {
                         let body = match gate {
                             Some(g) => format!(
                                 "It shows {}, which did not pass by itself: open it in Haul, solve it, and the download goes on.",

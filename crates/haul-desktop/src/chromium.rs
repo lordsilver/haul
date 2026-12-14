@@ -1262,8 +1262,15 @@ fn drive_loop(
             }
         }
         // A checkbox gate is pressed once, and left alone after: a
-        // puzzle it opens is for a person, never pressed again.
-        let _ = checkbox_gate(cdp, s, p, &mut gate);
+        // puzzle it opens is for a person, never pressed again. The
+        // puzzle is diagnosed at the press, so reloading to ask again
+        // only spends the walk's clock on the same picture (issue #86):
+        // the pass ends here, and the engine does not retry it on a timer.
+        if checkbox_gate(cdp, s, p, &mut gate) == GateStep::Puzzle {
+            let mut seen = look(cdp, s);
+            seen.puzzle = true;
+            return Ok(Outcome::WantsPerson(seen));
+        }
         // A CutCaptcha widget that does not pass by itself is ticked, and
         // its jigsaw solved, here.
         if let Some(did) = cut.step(cdp, s) {
@@ -2473,6 +2480,9 @@ pub struct Look {
     pub page: String,
     /// A PNG of it, when the browser gave one.
     pub shot: Option<Vec<u8>>,
+    /// A puzzle stood where the checkbox was pressed: the verdict is a
+    /// picture, so the engine does not pass the page again on a timer.
+    pub puzzle: bool,
 }
 
 const LOOK: &str = r#"JSON.stringify({
@@ -3124,7 +3134,11 @@ fn look(cdp: &mut Cdp, s: Option<&str>) -> Look {
                 .decode(a["data"].as_str()?)
                 .ok()
         });
-    Look { page, shot }
+    Look {
+        page,
+        shot,
+        puzzle: false,
+    }
 }
 
 #[cfg(test)]
