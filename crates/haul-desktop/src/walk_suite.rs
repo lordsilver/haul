@@ -913,7 +913,7 @@ fn walk_one(
     scenario: &Scenario,
     exe: &Path,
     port: u16,
-    profiles: &Path,
+    profile: &Path,
     base: f32,
 ) -> (String, Option<String>, f32, serde_json::Value) {
     let url = format!(
@@ -937,7 +937,7 @@ fn walk_one(
         exe,
         item: &item,
         url: &url,
-        profile: profiles.join(&item),
+        profile: profile.to_path_buf(),
         proxy: None,
         scripts: &scripts,
         show_after: Duration::from_secs(30),
@@ -1051,12 +1051,13 @@ fn every_scenario_is_walked_to_where_it_leads() {
         .position(|s| s.name == NOTHING_TO_WALK)
         .expect("the scenario with nothing to walk");
     let began = Instant::now();
+    let first_profile = profiles.join("worker-0");
     walk_one(
         nothing,
         &SCENARIOS[nothing],
         &found.exe,
         port,
-        &profiles,
+        &first_profile,
         0.0,
     );
     let base = began.elapsed().as_secs_f32();
@@ -1064,8 +1065,10 @@ fn every_scenario_is_walked_to_where_it_leads() {
     let done: Mutex<Vec<Walked>> = Mutex::default();
     let started = Instant::now();
     std::thread::scope(|scope| {
-        for _ in 0..AT_ONCE {
-            scope.spawn(|| {
+        let (next, done, only, exe) = (&next, &done, &only, &found.exe);
+        for worker in 0..AT_ONCE {
+            let profile = profiles.join(format!("worker-{worker}"));
+            scope.spawn(move || {
                 loop {
                     let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let Some(scenario) = SCENARIOS.get(at) else {
@@ -1075,8 +1078,8 @@ fn every_scenario_is_walked_to_where_it_leads() {
                         continue;
                     }
                     let (line, wrong, over, json) =
-                        walk_one(at, scenario, &found.exe, port, &profiles, base);
-                    haul_core::lock::held(&done).push((at, line, wrong, over, json));
+                        walk_one(at, scenario, exe, port, &profile, base);
+                    haul_core::lock::held(done).push((at, line, wrong, over, json));
                 }
             });
         }
@@ -1121,14 +1124,16 @@ fn every_scenario_is_walked_to_where_it_leads() {
     );
 }
 
-/// Scenarios walked at once.
-const AT_ONCE: usize = 4;
+/// Scenarios walked at once (matching [`MAX_WARM_BROWSERS`], so each worker
+/// keeps one warm browser across scenarios instead of launching and evicting
+/// a fresh browser per scenario).
+const AT_ONCE: usize = MAX_WARM_BROWSERS;
 
 /// The scenario that only starts and stops the browser.
 const NOTHING_TO_WALK: &str = "a last page that links where it leads";
 
 /// How many times the browser's start and stop a scenario's limit allows
-/// for, with four browsers starting at once.
+/// for, with the suite's browsers starting at once.
 const SLACK: f32 = 3.0;
 
 /// A scenario's place, its line of the scorecard, what went wrong, and the

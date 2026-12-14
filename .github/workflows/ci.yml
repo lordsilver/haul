@@ -150,11 +150,6 @@ jobs:
         uses: jdx/mr-boxington-action@v1
       - name: Clippy
         run: mbx clippy --locked --workspace --all-targets
-      # What may slow the walk suite's fresh browser profiles on the runner.
-      - name: Show Windows Defender's state
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Get-MpComputerStatus | Select-Object AMServiceEnabled, AntivirusEnabled, RealTimeProtectionEnabled, OnAccessProtectionEnabled, IoavProtectionEnabled | Format-List
       - name: Test
         run: mbx nextest run --locked --workspace
       # `cargo test` / `cargo nextest` writes the UI's TypeScript types from the
