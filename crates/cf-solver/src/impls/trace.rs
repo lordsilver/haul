@@ -52,6 +52,10 @@ pub fn has_message(event: &str) -> bool {
     })
 }
 
+pub fn message_count() -> usize {
+    MESSAGES.with(|messages| messages.borrow().len())
+}
+
 pub fn forced_key(label: &str) -> Option<Vec<u8>> {
     FORCED.with(|forced| forced.borrow().get(label).cloned())
 }

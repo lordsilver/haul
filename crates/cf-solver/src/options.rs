@@ -8,6 +8,7 @@ use std::time::Duration;
 pub const DEFAULT_TUNNEL: &str = "socks5h://127.0.0.1:1080";
 pub const DEFAULT_WAIT: Duration = Duration::from_secs(20);
 pub const DEFAULT_ROUNDS: usize = 3;
+pub const DEFAULT_STALL: Duration = Duration::from_secs(15);
 
 #[derive(Clone)]
 pub struct Options {
@@ -25,6 +26,7 @@ pub struct Options {
     pub max_rounds: usize,
     pub request_timeout: Option<Duration>,
     pub document_wait: Option<Duration>,
+    pub stall_limit: Option<Duration>,
     pub traffic: Option<Arc<Traffic>>,
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -45,6 +47,7 @@ impl fmt::Debug for Options {
             .field("max_rounds", &self.max_rounds)
             .field("request_timeout", &self.request_timeout)
             .field("document_wait", &self.document_wait)
+            .field("stall_limit", &self.stall_limit)
             .field("traffic", &self.traffic.is_some())
             .field("cancel", &self.cancel.is_some())
             .field("transport", &self.transport.is_some())
@@ -69,6 +72,7 @@ impl Options {
             max_rounds: DEFAULT_ROUNDS,
             request_timeout: None,
             document_wait: None,
+            stall_limit: Some(DEFAULT_STALL),
             traffic: None,
             cancel: None,
         }
@@ -133,6 +137,13 @@ impl Options {
     /// How long the first page request may take before the solve gives up on the exit.
     pub fn with_document_wait(mut self, wait: Duration) -> Self {
         self.document_wait = Some(wait);
+        self
+    }
+
+    /// If the page goes silent for this long — no messages, no pending requests, no navigation
+    /// — the solve stops with `Error::Stalled`.
+    pub fn with_stall_limit(mut self, limit: Duration) -> Self {
+        self.stall_limit = Some(limit);
         self
     }
 

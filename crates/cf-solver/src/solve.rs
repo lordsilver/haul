@@ -10,7 +10,7 @@ use crate::{
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 struct Round {
     status: u16,
@@ -295,13 +295,58 @@ fn round(
     impls::performance::document_response(realm, &page);
     impls::scripts::load_document(scope, realm, &html);
     stop_if_halted(started)?;
+    let stall = options.stall_limit;
+    let mut silence = Instant::now();
+    let mut seen_messages = impls::trace::message_count();
+    let mut seen_pending = net::pending();
     let mut clicked = false;
     loop {
-        runtime::run_until(scope, deadline, || {
-            (!clicked && impls::trace::has_message("interactiveBegin"))
-                || impls::interact::navigation_done().is_some()
-        });
+        loop {
+            let until = match stall {
+                Some(limit) => deadline.min(silence + limit),
+                None => deadline,
+            };
+            if Instant::now() >= until {
+                break;
+            }
+            let slice = until.min(Instant::now() + Duration::from_millis(4));
+            let was_clicked = clicked;
+            runtime::run_until(scope, slice, || {
+                let messages = impls::trace::message_count();
+                let pending = net::pending();
+                if messages != seen_messages || pending != seen_pending {
+                    seen_messages = messages;
+                    seen_pending = pending;
+                    silence = Instant::now();
+                }
+                (!was_clicked && impls::trace::has_message("interactiveBegin"))
+                    || impls::interact::navigation_done().is_some()
+            });
+            let messages = impls::trace::message_count();
+            let pending = net::pending();
+            if messages != seen_messages || pending != seen_pending {
+                seen_messages = messages;
+                seen_pending = pending;
+                silence = Instant::now();
+            }
+            stop_if_halted(started)?;
+            if impls::interact::navigation_done().is_some()
+                || (!clicked && impls::trace::has_message("interactiveBegin"))
+                || stall.is_some_and(|limit| silence.elapsed() >= limit)
+            {
+                break;
+            }
+        }
         stop_if_halted(started)?;
+        if let Some(limit) = stall
+            && silence.elapsed() >= limit
+            && impls::interact::navigation_done().is_none()
+        {
+            return Err(Error::Stalled {
+                limit,
+                elapsed: started.elapsed(),
+            });
+        }
         if !clicked
             && impls::trace::has_message("interactiveBegin")
             && impls::interact::navigation_done().is_none()
@@ -310,6 +355,9 @@ fn round(
             let context = host::context_of(scope, realm);
             let scope = &mut v8::ContextScope::new(scope, context);
             impls::interact::click_prompt(scope);
+            silence = Instant::now();
+            seen_messages = impls::trace::message_count();
+            seen_pending = net::pending();
             continue;
         }
         break;
@@ -551,8 +599,81 @@ fn fingerprint() -> Fingerprint {
 
 #[cfg(test)]
 mod tests {
-    use super::{initialise_engine, isolate_with_heap, new_isolate};
+    use super::{initialise_engine, isolate_with_heap, new_isolate, solve};
+    use crate::error::Error;
+    use crate::http::{HttpRequest, HttpResponse, Reply, Transport};
+    use crate::options::Options;
     use crate::session::{self, Session};
+    use std::sync::Arc;
+    #[cfg(not(windows))]
+    use std::sync::Barrier;
+    use std::time::{Duration, Instant};
+
+    struct SilentPage {
+        hang_request: bool,
+    }
+
+    impl Transport for SilentPage {
+        fn dispatch(&self, request: HttpRequest, reply: Reply) {
+            if request.kind == "document" {
+                reply.respond(HttpResponse::new(
+                    403,
+                    vec![("cf-mitigated".into(), "challenge".into())],
+                    b"<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt = {};</script></body></html>".to_vec(),
+                ));
+            } else if self.hang_request && request.context == "fetch" {
+            } else {
+                reply.fail("stand-in transport: no answer");
+            }
+        }
+    }
+
+    fn silent_solve(hang_request: bool, stall: Option<Duration>) -> (Result<(), Error>, Duration) {
+        initialise_engine(None);
+        let mut options = Options::new("https://site.example/")
+            .with_transport(Arc::new(SilentPage { hang_request }))
+            .with_wait(Duration::from_secs(10))
+            .with_max_rounds(1);
+        options.stall_limit = stall;
+        let started = Instant::now();
+        let result = solve(&options).map(|_| ());
+        (result, started.elapsed())
+    }
+
+    #[test]
+    fn a_silent_page_stalls() {
+        let (result, elapsed) = silent_solve(false, Some(Duration::from_millis(300)));
+        assert!(
+            matches!(result, Err(Error::Stalled { .. })),
+            "silent page gave {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stall took {elapsed:?}, expected a fail-fast well under the 10s wait"
+        );
+    }
+
+    #[test]
+    fn a_hung_request_stalls() {
+        let (result, elapsed) = silent_solve(true, Some(Duration::from_millis(300)));
+        assert!(
+            matches!(result, Err(Error::Stalled { .. })),
+            "hung request gave {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stall took {elapsed:?}, expected a fail-fast well under the 10s wait"
+        );
+    }
+
+    #[test]
+    fn without_a_stall_limit_a_silent_page_is_unsolved_err() {
+        let (result, _) = silent_solve(false, None);
+        assert!(
+            matches!(result, Err(Error::Unsolved { .. })),
+            "no stall limit gave {result:?}"
+        );
+    }
 
     #[cfg(not(windows))]
     const PROBE: &str = "[Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(Date.UTC(2026, 0, 15)).getTimezoneOffset(), new Date(Date.UTC(2026, 6, 15)).toString(), new Date(Date.UTC(2026, 0, 15, 12)).toLocaleTimeString('en-GB', { hour: '2-digit' })].join('|')";
