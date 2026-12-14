@@ -34,7 +34,7 @@ use serde::Serialize;
 use sha1::{Digest, Sha1};
 
 use super::{
-    Cx, Entry, ResolveError, StopOnDrop, Unwrapped, gone_or_broken, group_named, guess_name,
+    Cx, Entry, ResolveError, StopOnDrop, Unwrapped, gone_or_broken, group_listed, guess_name,
     is_text_html, page_text, rate_limited,
 };
 use crate::container;
@@ -485,13 +485,12 @@ pub(super) fn shown(html: &str) -> Option<Unwrapped> {
         .into_iter()
         .zip(names)
         .filter(|(url, _)| seen.insert(url.clone()))
+        .map(|(url, name)| {
+            let size = sizes.get(&url).copied();
+            (url, name, size)
+        })
         .collect();
-    let mut files = group_named(links);
-    for file in &mut files {
-        file.listed_size = std::iter::once(&file.url)
-            .chain(&file.mirrors)
-            .find_map(|u| sizes.get(u).copied());
-    }
+    let files = group_listed(links);
     Some(Unwrapped {
         title: heading(html),
         files,
@@ -546,20 +545,7 @@ fn table_rows(html: &str) -> Vec<Row> {
 /// (2147483648 bytes show as `2.00 GB`). Handles thousands separators when
 /// both `,` and `.` appear (`1,024.50` or `1.024,50`).
 fn shown_size(number: &str, unit: &str) -> Option<u64> {
-    let normalized = match (number.rfind('.'), number.rfind(',')) {
-        (Some(dot), Some(comma)) if dot > comma => number.replace(',', ""),
-        (Some(_), Some(_)) => number.replace('.', "").replace(',', "."),
-        _ => number.replace(',', "."),
-    };
-    let number: f64 = normalized.parse().ok()?;
-    let power = match unit.to_ascii_uppercase().as_str() {
-        "" => 0,
-        "K" => 1,
-        "M" => 2,
-        "G" => 3,
-        _ => 4,
-    };
-    Some((number * 1024f64.powi(power)) as u64).filter(|size| *size > 0)
+    super::names::parse_shown_size(number, unit)
 }
 
 /// Whether a page shows the container's links rather than its gate.

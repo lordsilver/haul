@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 
 use super::{
-    Cx, ResolveError, StopOnDrop, Unwrapped, gone_or_broken, group_mirrors, page_text, rate_limited,
+    Cx, Listed, ResolveError, StopOnDrop, Unwrapped, gone_or_broken, group_listed,
+    html_links::VaultLink, page_text, rate_limited,
 };
 
 /// One vault at a time: a burst of solves from one address is refused, and
@@ -110,20 +111,55 @@ fn unhex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// The links on the solved page, in order, without the site's navigation.
-fn target_links(html: &str) -> Vec<String> {
+/// The links on the solved page, in order, with any per-link label and size
+/// shown beside them, without the site's navigation.
+fn target_entries(html: &str) -> Vec<VaultLink> {
     let mut seen = HashSet::new();
-    super::html_links::vault(html)
+    super::html_links::vault_links(html)
         .into_iter()
-        .map(|link| {
-            if link.starts_with("//") {
-                format!("https:{link}")
-            } else {
-                link
+        .map(|mut entry| {
+            if entry.url.starts_with("//") {
+                entry.url = format!("https:{}", entry.url);
             }
+            entry
         })
-        .filter(|url| super::is_http(url) && seen.insert(url.clone()))
+        .filter(|entry| super::is_http(&entry.url) && seen.insert(entry.url.clone()))
         .collect()
+}
+
+/// Builds `Unwrapped` from a solved vault page: preserves raw labels/sizes in
+/// `listing`, validates labels through `hint_labels`, and merges named entries
+/// whose listed sizes agree.
+fn unwrap_page(html: &str, entries: Vec<VaultLink>) -> Unwrapped {
+    let raw_labels: Vec<Option<String>> = entries.iter().map(|e| e.label.clone()).collect();
+    let names = super::names::hint_labels(raw_labels);
+    let listing: Vec<Listed> = entries
+        .iter()
+        .enumerate()
+        .map(|(at, e)| Listed {
+            urls: vec![e.url.clone()],
+            at: at as u32 + 1,
+            label: e.label.clone(),
+            listed_size: e.listed_size,
+            listed_alive: None,
+        })
+        .collect();
+    let grouped = entries
+        .into_iter()
+        .zip(names)
+        .map(|(e, name)| (e.url, name, e.listed_size))
+        .collect();
+    Unwrapped {
+        title: title(html),
+        files: group_listed(grouped),
+        listing,
+        ..Unwrapped::default()
+    }
+}
+
+#[cfg(test)]
+fn target_links(html: &str) -> Vec<String> {
+    target_entries(html).into_iter().map(|e| e.url).collect()
 }
 
 /// The vault a link points at: every `/<vault>/<host>` link of one vault
@@ -159,13 +195,9 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
     }
     let html = super::read_text_bounded(r, super::HTML_LIMIT).await?;
     // A session that passed this vault's gate before is shown its links.
-    let shown = target_links(&html);
+    let shown = target_entries(&html);
     if !shown.is_empty() {
-        return Ok(Unwrapped {
-            title: title(&html),
-            files: group_mirrors(shown),
-            ..Unwrapped::default()
-        });
+        return Ok(unwrap_page(&html, shown));
     }
     let Some(csrf) = CSRF.captures(&html).map(|c| c[1].to_string()) else {
         return Err(ResolveError::person(
@@ -263,17 +295,13 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
         )));
     }
     let solved = super::read_text_bounded(r, super::HTML_LIMIT).await?;
-    let urls = target_links(&solved);
-    if urls.is_empty() {
+    let entries = target_entries(&solved);
+    if entries.is_empty() {
         return Err(ResolveError::failed(
             "solved without links (expired, or the page changed)",
         ));
     }
-    Ok(Unwrapped {
-        title: title(&solved),
-        files: group_mirrors(urls),
-        ..Unwrapped::default()
-    })
+    Ok(unwrap_page(&solved, entries))
 }
 
 #[cfg(test)]
@@ -384,5 +412,70 @@ mod tests {
             ]
         );
         assert!(target_links("<a href=\"https://x.example/\">x</a>").is_empty());
+    }
+
+    #[test]
+    fn vault_table_metadata_merges_named_entries_and_keeps_size_mismatches_apart() {
+        let html = r#"
+            <div class="folder-title"><h1>Example.Set</h1></div>
+            <ul class="list-group">
+              <li class="list-group-item">
+                <span>Example.Set.part1.rar</span>
+                <span class="badge">4.50 GB</span>
+                <a class="target-link" href="https://pixeldrain.com/u/pd01">Download</a>
+              </li>
+              <li class="list-group-item">
+                <span>Example.Set.part2.rar</span>
+                <span class="badge">2.00 GB</span>
+                <a class="target-link" href="https://pixeldrain.com/u/pd02">Download</a>
+              </li>
+              <li class="list-group-item">
+                <a class="target-link" href="https://buzzheavier.com/bh01" title="Example.Set.part1.rar" data-size="4.50 GB">Open</a>
+              </li>
+              <li class="list-group-item">
+                <a class="target-link" href="https://buzzheavier.com/bh02" data-filename="Example.Set.part1.rar" data-size="2.00 GB">Open</a>
+              </li>
+              <li class="list-group-item">
+                <a class="target-link" href="https://freedl.ink/fd01">1</a>
+              </li>
+            </ul>
+        "#;
+        let entries = target_entries(html);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].label.as_deref(), Some("Example.Set.part1.rar"));
+        assert!(entries[0].listed_size.is_some());
+        assert_eq!(entries[4].label, None);
+
+        let unwrapped = unwrap_page(html, entries);
+        assert_eq!(unwrapped.listing.len(), 5);
+        // pd01 + bh01 share name and compatible 4.50 GB size -> merged into one Entry.
+        let part1 = unwrapped
+            .files
+            .iter()
+            .find(|e| e.url == "https://pixeldrain.com/u/pd01")
+            .unwrap();
+        assert_eq!(part1.name.as_deref(), Some("Example.Set.part1.rar"));
+        assert_eq!(part1.mirrors, ["https://buzzheavier.com/bh01"]);
+        // bh02 claimed part1.rar at 2.00 GB (mismatched listed_size) -> NOT merged into part1!
+        assert!(
+            !part1
+                .mirrors
+                .iter()
+                .any(|m| m == "https://buzzheavier.com/bh02")
+        );
+        assert!(
+            unwrapped
+                .files
+                .iter()
+                .any(|e| e.url == "https://buzzheavier.com/bh02")
+        );
+        // Anonymous freedl link stays ungrouped with name = None.
+        let anon = unwrapped
+            .files
+            .iter()
+            .find(|e| e.url == "https://freedl.ink/fd01")
+            .unwrap();
+        assert_eq!(anon.name, None);
+        assert!(anon.mirrors.is_empty());
     }
 }

@@ -86,7 +86,6 @@ macro_rules! resolves {
     };
 }
 
-resolves!(Buzzheavier, buzzheavier);
 resolves!(Rapidgator, rapidgator);
 resolves!(Nitroflare, nitroflare);
 
@@ -113,6 +112,7 @@ macro_rules! looks {
 }
 
 looks!(Drive, drive);
+looks!(Buzzheavier, buzzheavier);
 looks!(Vikingfile, vikingfile);
 looks!(Rootz, rootz);
 looks!(Ddownload, ddownload);

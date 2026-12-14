@@ -370,6 +370,68 @@ async fn buzzheavier_redirects_rate_limits_and_gone_files() {
     ));
 }
 
+#[tokio::test]
+async fn buzzheavier_look_identifies_named_gone_and_unknown_files() {
+    let app = Router::new()
+        .route(
+            "/{id}",
+            get(|Path(id): Path<String>| async move {
+                match id.as_str() {
+                    "titled" => (
+                        [(axum::http::header::CONTENT_TYPE, "text/html")],
+                        "<title>Example.Set.part3.rar</title>",
+                    )
+                        .into_response(),
+                    "gonepage" => StatusCode::NOT_FOUND.into_response(),
+                    _ => (
+                        [(axum::http::header::CONTENT_TYPE, "text/html")],
+                        "<title>Buzzheavier</title>",
+                    )
+                        .into_response(),
+                }
+            }),
+        )
+        .route(
+            "/{id}/download",
+            get(|Path(id): Path<String>| async move {
+                match id.as_str() {
+                    "gonedl" => StatusCode::GONE.into_response(),
+                    "redir" => (
+                        StatusCode::NO_CONTENT,
+                        [("hx-redirect", "/dl/Example.Set.part4.rar")],
+                    )
+                        .into_response(),
+                    _ => StatusCode::NO_CONTENT.into_response(),
+                }
+            }),
+        );
+    let base = serve(app).await;
+    let cfg = config(&base);
+    let (http, tokens) = (http(), Tokens::default());
+    let cx = context(&http, &cfg, &tokens);
+
+    match buzzheavier::look(&cx, "https://buzzheavier.com/titled").await {
+        Look::Found(p) => assert_eq!(p.name, "Example.Set.part3.rar"),
+        other => panic!("expected Found from title, got {other:?}"),
+    }
+    match buzzheavier::look(&cx, "https://buzzheavier.com/redir").await {
+        Look::Found(p) => assert_eq!(p.name, "Example.Set.part4.rar"),
+        other => panic!("expected Found from redirect, got {other:?}"),
+    }
+    assert!(matches!(
+        buzzheavier::look(&cx, "https://buzzheavier.com/gonepage").await,
+        Look::Gone(_)
+    ));
+    assert!(matches!(
+        buzzheavier::look(&cx, "https://buzzheavier.com/gonedl").await,
+        Look::Gone(_)
+    ));
+    assert_eq!(
+        buzzheavier::look(&cx, "https://buzzheavier.com/opaque").await,
+        Look::Unknown
+    );
+}
+
 /// A rate limit that carries a check of its own, on any site, is a wait
 /// for the host rather than a box for a person (plan PASS-07).
 #[tokio::test]

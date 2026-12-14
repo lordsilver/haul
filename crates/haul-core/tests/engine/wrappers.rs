@@ -1153,3 +1153,291 @@ async fn containers_per_host_named_by_ids_keep_one_on_disk() {
     assert_eq!(s.archives.len(), 1);
     assert_eq!(s.archives[0].name, "Folder.rar");
 }
+
+/// Multi-part vault with named parts plus anonymous opaque and gated host
+/// links: intake yields one archive of 5 parts, anonymous links attach under
+/// `ArchiveView.unassigned` (never as top-level raw-URL rows or counted in
+/// `counts.all`), and starting the wrapper starts only the 5 confirmed parts.
+#[tokio::test]
+async fn same_wrapper_anonymous_links_group_under_release_without_polluting_queue() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.add_text("https://fileguard.cc/vault/mixed-5", "");
+    let s = wait_for(&engine, "archive and unassigned probes settled", |s| {
+        s.wrappers
+            .first()
+            .is_some_and(|w| w.status.as_str() == "done")
+            && s.archives.len() == 1
+            && s.archives[0].ids.len() == 5
+            && s.archives[0]
+                .unassigned
+                .iter()
+                .all(|u| u.state != haul_core::engine::UnassignedState::Checking)
+            && s.archives[0].unassigned.len() == 2
+    })
+    .await;
+    assert_eq!(s.counts.all, 5, "only the 5 confirmed parts are counted");
+    assert_eq!(s.counts.paused, 5);
+    assert_eq!(s.counts.failed, 0);
+    assert_eq!(s.wrapper_cards[0].files, 5);
+    assert_eq!(s.wrapper_cards[0].to_start, 5);
+    assert!(
+        s.items
+            .iter()
+            .filter(|i| i.list.is_some())
+            .all(|i| i.archive.is_some()),
+        "no anonymous raw-URL top-level rows in any list"
+    );
+    let bh = s.archives[0]
+        .unassigned
+        .iter()
+        .find(|u| u.host == "buzzheavier.com")
+        .expect("buzzheavier unassigned group");
+    assert_eq!(bh.links, 5);
+    assert_eq!(bh.state, haul_core::engine::UnassignedState::Unidentified);
+    let gated = s.archives[0]
+        .unassigned
+        .iter()
+        .find(|u| u.host == "localhost")
+        .expect("gated unassigned group");
+    assert_eq!(gated.links, 5);
+    assert_eq!(gated.state, haul_core::engine::UnassignedState::Gated);
+
+    // Starting the wrapper starts only the 5 confirmed parts, not the 10
+    // unassigned copies.
+    let w_id = s.wrappers[0].id.clone();
+    assert_eq!(engine.start_wrapper(&w_id), Some(5));
+    let s = wait_for(&engine, "all 5 confirmed parts downloaded", |s| {
+        s.counts.done == 5 && s.counts.active == 0
+    })
+    .await;
+    assert_eq!(s.counts.failed, 0);
+    assert_eq!(s.counts.attention, 0);
+    // Clearing completed also cleans up the release's leftover unassigned copies.
+    engine.clear_done();
+    let s = engine.snapshot();
+    assert!(s.items.is_empty() && s.wrappers.is_empty(), "{s:#?}");
+}
+
+/// Probe-to-merge regression test (#82): wrapper lists 5 parts ×
+/// {pixeldrain(named), buzzheavier(anonymous)}; buzzheavier probe later names
+/// part3 -> one part3 row holding both links.
+#[tokio::test]
+async fn anonymous_wrapper_link_named_by_probe_folds_into_its_part_row() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.add_text("https://fileguard.cc/vault/probe-merge-5", "");
+    let s = wait_for(
+        &engine,
+        "part3 holds both pixeldrain and buzzheavier",
+        |s| {
+            s.archives.len() == 1
+                && s.archives[0].ids.len() == 5
+                && s.items
+                    .iter()
+                    .find(|i| i.name == "Example.Set.part3.rar")
+                    .is_some_and(|i| i.mirrors.len() == 2)
+                && s.archives[0]
+                    .unassigned
+                    .iter()
+                    .all(|u| u.state != haul_core::engine::UnassignedState::Checking)
+        },
+    )
+    .await;
+    let part3: Vec<_> = s
+        .items
+        .iter()
+        .filter(|i| i.name == "Example.Set.part3.rar")
+        .collect();
+    assert_eq!(part3.len(), 1, "exactly one part3 row");
+    let links = engine.debug_links(&part3[0].id);
+    assert!(
+        links.iter().any(|u| u.contains("pixeldrain.com/u/ex3")),
+        "{links:?}"
+    );
+    assert!(
+        links
+            .iter()
+            .any(|u| u.contains("buzzheavier.com/name-part3")),
+        "{links:?}"
+    );
+    assert_eq!(s.archives[0].unassigned.len(), 1);
+    assert_eq!(s.archives[0].unassigned[0].host, "buzzheavier.com");
+    assert_eq!(s.archives[0].unassigned[0].links, 1);
+}
+
+/// Dead host copy rollup (#82 addendum): 5 deleted anonymous buzzheavier links
+/// roll up into one dead-copy fact on the release/archive with zero Failed
+/// rows and zero `Event::Failed` notifications.
+#[tokio::test]
+async fn dead_anonymous_host_copy_rolls_up_without_failed_rows() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    let mut events = engine.subscribe();
+    engine.add_text("https://fileguard.cc/vault/dead-host-5", "");
+    let s = wait_for(&engine, "all 5 dead buzzheavier links rolled up", |s| {
+        s.archives.len() == 1
+            && s.archives[0].ids.len() == 5
+            && s.archives[0].unassigned.iter().any(|u| {
+                u.host == "buzzheavier.com"
+                    && u.state == haul_core::engine::UnassignedState::Dead
+                    && u.links == 5
+            })
+    })
+    .await;
+    assert_eq!(s.counts.all, 5);
+    assert_eq!(s.counts.failed, 0, "no Failed-view noise");
+    assert!(
+        s.items
+            .iter()
+            .all(|i| i.list != Some(haul_core::engine::List::Failed)),
+        "no failed rows in any list"
+    );
+    let dead = &s.archives[0].unassigned[0];
+    assert!(
+        dead.reason.contains("the file was deleted"),
+        "reason: {}",
+        dead.reason
+    );
+    assert!(
+        s.wrapper_cards[0]
+            .notes
+            .iter()
+            .any(|n| n == "buzzheavier copy is gone (5 links)"),
+        "card notes: {:?}",
+        s.wrapper_cards[0].notes
+    );
+    while let Ok(ev) = events.try_recv() {
+        assert!(!matches!(ev, Event::Failed { .. }), "unexpected {ev:?}");
+    }
+}
+
+/// Wrong-attachment safety (#82): a deliberately mislabelled vault fixture
+/// (wrong part name and wrong byte size) must not poison any part row —
+/// mismatched links route to `Conflict` under the archive instead.
+#[tokio::test]
+async fn mislabelled_vault_links_route_to_conflict_without_poisoning_parts() {
+    let t = Setup::new().await;
+    let mut cfg = t.config();
+    // Prefer buzzheavier so part1 tries the mislabelled mirror first on start,
+    // verifying it detaches to Conflict and fails over cleanly to pixeldrain.
+    cfg.preferred_hosts = vec!["buzzheavier.com".into()];
+    let engine = t.engine_with(cfg).await;
+    engine.add_text("https://fileguard.cc/vault/shuffled", "");
+    let s = wait_for(
+        &engine,
+        "archive ready with wrongsize quarantined on probe",
+        |s| {
+            s.archives.len() == 1
+                && s.archives[0].ids.len() == 3
+                && s.archives[0].unassigned.iter().any(|u| {
+                    u.host == "pixeldrain.com"
+                        && u.state == haul_core::engine::UnassignedState::Conflict
+                })
+        },
+    )
+    .await;
+    // part2 must keep SIZE and only hold pixeldrain/ex2 (wrongsize quarantined).
+    let part2 = s
+        .items
+        .iter()
+        .find(|i| i.name == "Example.Set.part2.rar")
+        .expect("part2");
+    assert_eq!(part2.size, SIZE as u64);
+    assert_eq!(
+        engine.debug_links(&part2.id),
+        ["https://pixeldrain.com/u/ex2"]
+    );
+    // Starting the archive hits buzzheavier/wrong-part on part1, detaches it
+    // into Conflict without poisoning part1, and downloads all 3 parts cleanly
+    // from pixeldrain.
+    assert_eq!(engine.start_wrapper(&s.wrappers[0].id), Some(3));
+    let s = wait_for(&engine, "all 3 parts finished cleanly", |s| {
+        s.counts.done == 3
+            && s.archives[0].unassigned.iter().any(|u| {
+                u.host == "buzzheavier.com"
+                    && u.state == haul_core::engine::UnassignedState::Conflict
+            })
+    })
+    .await;
+    let part1 = s
+        .items
+        .iter()
+        .find(|i| i.name == "Example.Set.part1.rar")
+        .expect("part1");
+    assert_eq!(part1.mirrors, ["pixeldrain.com"]);
+    assert_eq!(
+        engine.debug_links(&part1.id),
+        ["https://pixeldrain.com/u/ex1"]
+    );
+    assert!(s.archives[0].unassigned.iter().any(|u| {
+        u.host == "buzzheavier.com"
+            && u.state == haul_core::engine::UnassignedState::Conflict
+            && u.reason.contains("Example.Set.part3.rar")
+    }));
+    assert!(s.archives[0].unassigned.iter().any(|u| {
+        u.host == "pixeldrain.com"
+            && u.state == haul_core::engine::UnassignedState::Conflict
+            && u.reason.contains("expected")
+    }));
+    assert_eq!(t.downloaded("Example.Set.part1.rar"), content("ex1", SIZE));
+    assert_eq!(t.downloaded("Example.Set.part2.rar"), content("ex2", SIZE));
+    assert_eq!(t.downloaded("Example.Set.part3.rar"), content("ex3", SIZE));
+}
+
+/// Scheduling priority and resolve-time merge (#82 + addendum): confirmed part
+/// rows take download slots ahead of unassigned copies, and an explicitly
+/// started unassigned copy that resolves to part3 folds into the part3 row
+/// instead of downloading a duplicate file.
+#[tokio::test]
+async fn confirmed_parts_schedule_before_unassigned_and_resolve_folds_duplicate() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine
+        .update_settings(json!({"max_total": 1}).as_object().unwrap())
+        .unwrap();
+    engine.add_text("https://fileguard.cc/vault/resolve-merge", "");
+    let s = wait_for(
+        &engine,
+        "archive ready with 1 unidentified buzzheavier link",
+        |s| {
+            s.archives.len() == 1
+                && s.archives[0].ids.len() == 5
+                && s.archives[0].unassigned.len() == 1
+                && s.archives[0].unassigned[0].state
+                    == haul_core::engine::UnassignedState::Unidentified
+        },
+    )
+    .await;
+    let anon_id = s.archives[0].unassigned[0].ids[0].clone();
+    let part3_id = s
+        .items
+        .iter()
+        .find(|i| i.name == "Example.Set.part3.rar")
+        .unwrap()
+        .id
+        .clone();
+    // Pause globally, queue the anonymous row BEFORE starting the confirmed
+    // parts, then unpause: confirmed parts must still run ahead of the
+    // unassigned copy, and when the unassigned copy later resolves to part3 it
+    // folds away cleanly without writing a duplicate file.
+    engine.set_paused(true);
+    engine.item_action(&anon_id, ItemAction::Resume);
+    assert_eq!(engine.start_wrapper(&s.wrappers[0].id), Some(5));
+    engine.set_paused(false);
+    let s = wait_for(&engine, "all 5 parts done and anon folded away", |s| {
+        s.counts.done == 5 && s.archives[0].unassigned.is_empty()
+    })
+    .await;
+    assert_eq!(s.items.len(), 5, "duplicate row folded away");
+    assert!(s.items.iter().any(|i| i.id == part3_id));
+    // Confirmed part1 (ex1) started before the unassigned buzzheavier resolve.
+    let first_part = t.server.at("/api/file/ex1").expect("ex1 downloaded");
+    let anon_resolve = t.server.requests("/buzz/resolve-part3/download");
+    assert_eq!(anon_resolve.len(), 2, "probed once then resolved once");
+    assert!(
+        t.server.requests("/files/Example.Set.part3.rar").is_empty(),
+        "dedupe aborted duplicate transfer before fetching bytes"
+    );
+    assert!(first_part < t.server.at("/api/file/ex5").unwrap());
+}

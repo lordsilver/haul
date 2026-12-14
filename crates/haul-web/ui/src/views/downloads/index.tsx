@@ -32,7 +32,7 @@ import { plural } from '@/lib/format';
 import { type ListKey, go } from '@/lib/route';
 import { clearSelection, keepOnly, pickedNow, selectAll, useSelection } from '@/lib/selection';
 import { toast } from '@/lib/toast';
-import { ArchiveRow } from '@/views/downloads/archive-row';
+import { ArchiveRow, UnassignedRow } from '@/views/downloads/archive-row';
 import { entriesOf, inList, matchesQuery, orderOf, useExpanded } from '@/views/downloads/entries';
 import { COLUMNS, ItemRow, type RowContext } from '@/views/downloads/row';
 
@@ -433,17 +433,22 @@ export function Downloads({
                   searching={Boolean(query)}
                 />,
                 ...(open
-                  ? e.members.map((it) => (
-                      <ItemRow
-                        key={it.id}
-                        it={it}
-                        ctx={ctx}
-                        order={orderRef}
-                        picked={picked.has(it.id)}
-                        selecting={selecting}
-                        member
-                      />
-                    ))
+                  ? [
+                      ...e.members.map((it) => (
+                        <ItemRow
+                          key={it.id}
+                          it={it}
+                          ctx={ctx}
+                          order={orderRef}
+                          picked={picked.has(it.id)}
+                          selecting={selecting}
+                          member
+                        />
+                      )),
+                      ...e.archive.unassigned.map((u) => (
+                        <UnassignedRow key={`${e.key}:${u.state}:${u.host}`} u={u} off={ctx.off} />
+                      )),
+                    ]
                   : []),
               ];
             })}

@@ -193,9 +193,41 @@ pub fn list_of(status: RowState) -> List {
     }
 }
 
+names! {
+    /// Where a host's unassigned copies of an archive stand.
+    UnassignedState {
+        /// Background lookup or browser check is still running.
+        Checking = "checking",
+        /// Link could not be identified yet; waits without competing for slots.
+        Unidentified = "unidentified",
+        /// Host page is behind a captcha or browser check.
+        Gated = "gated",
+        /// Every link of this host's copy is gone or dead.
+        Dead = "dead",
+        /// Mislabelled or mismatched link quarantined from a part row.
+        Conflict = "conflict",
+    }
+}
+
+/// Anonymous same-wrapper links (or quarantined conflicts) belonging to an
+/// archive's release, rolled up per host. Never counted as confirmed mirrors
+/// or in progress/left-bytes math.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export)]
+pub struct UnassignedHost {
+    pub host: String,
+    /// Number of unassigned links on this host.
+    pub links: usize,
+    /// Underlying item ids, for removing or inspecting them.
+    pub ids: Vec<String>,
+    pub state: UnassignedState,
+    /// Rolled-up reason (e.g. "the file was deleted", gate text, or mismatch).
+    pub reason: String,
+}
+
 /// `message` without the `host: ` errors start with, when the host shows
 /// beside it already.
-fn without_host(message: &str, host: &str) -> String {
+pub(super) fn without_host(message: &str, host: &str) -> String {
     message
         .strip_prefix(host)
         .and_then(|m| m.strip_prefix(": "))
@@ -389,6 +421,9 @@ pub struct ArchiveView {
     pub extract_error: String,
     pub extract_progress: Option<f32>,
     pub commands: Vec<Command>,
+    /// Anonymous same-wrapper copies (and mislabelled conflicts) belonging to
+    /// this archive's release, rolled up per host.
+    pub unassigned: Vec<UnassignedHost>,
 }
 
 /// Whether a file's name is only an id an uploader gave it (a UUID, or a
@@ -559,6 +594,7 @@ pub(super) fn archives(
             extract_progress: first.extract_progress,
             commands,
             ids: set.ids,
+            unassigned: Vec::new(),
         });
         for id in &out.last().expect("just pushed").ids {
             if let Some(&i) = index.get(id) {
@@ -709,9 +745,10 @@ pub(super) fn wrapper_cards(wrappers: &[WrapperView], items: &[ItemView]) -> Vec
             // A link still being looked up is not a file of the card yet.
             let (checking, files): (Vec<&ItemView>, Vec<&ItemView>) = of_card
                 .into_iter()
-                // A file of a cut that is gone is the card's note, not
-                // one of its files.
-                .filter(|it| !(it.tentative && it.gone && !it.looking_up))
+                // Dead unstarted cuts and unassigned/tentative copies are not
+                // files to start on the card; only active lookups count under
+                // `checking`.
+                .filter(|it| !(it.tentative && !it.looking_up))
                 .partition(|it| it.looking_up);
             // A paste that lists no links (a description) is a
             // note on a card that has anything else going on or found,
@@ -905,6 +942,7 @@ pub(super) fn counts(
             }
         } else {
             if !i.looking_up
+                && !i.unassigned
                 && matches!(
                     i.status,
                     RowState::Queued | RowState::Resolving | RowState::Checking
@@ -1259,6 +1297,7 @@ mod tests {
             source_name: None,
             download_from: None,
             tentative: false,
+            unassigned: false,
             looking_up: false,
             looking_now: false,
             queue: None,

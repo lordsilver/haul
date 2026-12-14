@@ -39,7 +39,7 @@ pub(super) struct ArchiveSet {
 pub(super) fn archives(items: &IndexMap<String, Item>) -> Vec<ArchiveSet> {
     let mut sets: IndexMap<(String, names::Form, String), Vec<(PartName, String)>> =
         IndexMap::new();
-    for it in items.values().filter(|it| !it.wrapper) {
+    for it in items.values().filter(|it| !it.wrapper && !it.conflict) {
         let Some(part) = it.key_name().and_then(|n| PartName::parse(&n)) else {
             continue;
         };

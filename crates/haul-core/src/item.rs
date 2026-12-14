@@ -447,6 +447,11 @@ pub(crate) struct Item {
     /// own name for the file, when it is looked up, does not replace it.
     #[serde(skip)]
     pub named: bool,
+    /// Quarantined from a wrapper's part row because its host reported a
+    /// conflicting part number or byte size: stays attached to its release
+    /// as a conflict copy and never merges into or poisons a part row.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub conflict: bool,
 }
 
 impl Item {
@@ -486,14 +491,36 @@ impl Item {
     }
 
     /// Two parts of the same archive can have identical sizes. A link
-    /// pointing at another part must not supply this row's checksum.
+    /// pointing at another part must not supply this row's checksum or bytes.
     pub(crate) fn part_conflict(&self, reported: &str) -> Option<String> {
         use crate::parts::PartName;
         let name = self.name.as_deref()?;
         let wanted = PartName::parse(&name_key(name))?;
         let got = PartName::parse(&name_key(reported))?;
-        (wanted.key() == got.key() && wanted.number != got.number)
+        (wanted.form == got.form && wanted.number != got.number)
             .then(|| format!("mirror names {reported}, expected {name}"))
+    }
+
+    /// Whether a mirror's reported name or exact byte size conflicts with
+    /// what this row already expects.
+    pub(crate) fn mirror_conflict(
+        &self,
+        reported_name: Option<&str>,
+        reported_size: Option<u64>,
+    ) -> Option<String> {
+        if let Some(reason) = reported_name.and_then(|n| self.part_conflict(n)) {
+            return Some(reason);
+        }
+        if self.size > 0
+            && let Some(size) = reported_size.filter(|s| *s > 0)
+            && size != self.size
+        {
+            return Some(format!(
+                "mirror reports {size} bytes, expected {}",
+                self.size
+            ));
+        }
+        None
     }
 
     /// Takes in what a host says of its file. Its name stands in for one
@@ -631,6 +658,7 @@ impl Item {
     /// host and `a b.rar` on another are one file.
     pub fn same_file(&self, name: &str, size: u64) -> bool {
         !self.wrapper
+            && !self.conflict
             && self
                 .key_name()
                 .is_some_and(|own| name_key(&own) == name_key(name))
@@ -694,8 +722,37 @@ mod tests {
             String::new(),
         );
         assert!(row.part_conflict("Example Set.part2.rar").is_some());
+        assert!(row.part_conflict("0123abcd.part03.rar").is_some());
         assert!(row.part_conflict("example_set.part1.rar").is_none());
+        assert!(row.part_conflict("0123abcd.part01.rar").is_none());
         assert!(row.part_conflict("archive.rar").is_none());
+    }
+
+    #[test]
+    fn mirror_conflict_catches_other_part_and_size_mismatch() {
+        let mut row = Item::new(
+            ["https://files.example/abc"],
+            Some("Example.Set.part01.rar".into()),
+            String::new(),
+        );
+        row.size = 5000;
+        assert!(
+            row.mirror_conflict(Some("Example.Set.part03.rar"), Some(5000))
+                .is_some()
+        );
+        assert!(
+            row.mirror_conflict(Some("Example.Set.part01.rar"), Some(3000))
+                .is_some()
+        );
+        assert!(row.mirror_conflict(None, Some(3000)).is_some());
+        assert!(
+            row.mirror_conflict(Some("Example.Set.part01.rar"), Some(5000))
+                .is_none()
+        );
+        assert!(
+            row.mirror_conflict(Some("Example.Set.part01.rar"), None)
+                .is_none()
+        );
     }
 
     /// The form of a row in `queue.json`, checked against what this version

@@ -59,6 +59,7 @@ impl Engine {
                     "fates": it.fates,
                     "looking_up": self.look_up_page(&st, it),
                     "named": it.named,
+                    "conflict": it.conflict,
                     "page_retrying": it.page_retrying(),
                     "prefer": it.prefer,
                     "error": it.error,

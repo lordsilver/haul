@@ -443,6 +443,7 @@ pub fn wraps_host(name: &str) -> bool {
 }
 /// A vault can sort each host's opaque IDs independently. Equal counts
 /// alone say nothing about which archive part an ID points at.
+#[cfg(test)]
 fn group_mirrors(urls: Vec<String>) -> Vec<Entry> {
     group_named(urls.into_iter().map(|url| (url, None)).collect())
 }
@@ -451,26 +452,48 @@ fn group_mirrors(urls: Vec<String>) -> Vec<Entry> {
 /// single-file listing (one link per host and no conflicting names) can
 /// attach anonymous mirrors straight away. Otherwise their own lookups
 /// name them before the engine merges them.
+#[cfg(test)]
 fn group_named(links: Vec<(String, Option<String>)>) -> Vec<Entry> {
-    let (nested, links): (Vec<_>, Vec<_>) = links.into_iter().partition(|(u, _)| wraps(u));
+    group_listed(
+        links
+            .into_iter()
+            .map(|(url, label)| (url, label, None))
+            .collect(),
+    )
+}
+
+/// As [`group_named`], carrying each row's rounded `listed_size` when the
+/// wrapper shows one. Two entries whose labels match but whose listed sizes
+/// clearly disagree are never merged onto one part row.
+fn group_listed(links: Vec<(String, Option<String>, Option<u64>)>) -> Vec<Entry> {
+    let (nested, links): (Vec<_>, Vec<_>) = links.into_iter().partition(|(u, _, _)| wraps(u));
     let mut hosts = HashSet::new();
     let files: Vec<Entry> = links
         .into_iter()
-        .map(|(url, label)| Entry {
+        .map(|(url, label, listed_size)| Entry {
             name: label.or_else(|| guess_name(&url)),
+            listed_size,
             url,
             deferred: true,
             ..Entry::default()
         })
         .collect();
+    let single_sizes_agree = {
+        let mut first_size = None;
+        files.iter().filter_map(|e| e.listed_size).all(|s| {
+            let base = *first_size.get_or_insert(s);
+            names::about_the_same_size(base, s)
+        })
+    };
     let single = files.iter().all(|e| hosts.insert(host_of(&e.url)))
         && files
             .iter()
             .filter_map(|e| e.name.as_deref().map(name_key))
             .collect::<HashSet<_>>()
             .len()
-            <= 1;
-    let mut by_name: HashMap<String, usize> = HashMap::new();
+            <= 1
+        && single_sizes_agree;
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     let mut out: Vec<Entry> = Vec::new();
     for file in files {
         let key = if single {
@@ -479,8 +502,15 @@ fn group_named(links: Vec<(String, Option<String>)>) -> Vec<Entry> {
             file.name.as_deref().map(name_key)
         };
         if let Some(key) = key {
-            let at = *by_name.entry(key).or_insert(out.len());
-            if let Some(first) = out.get_mut(at) {
+            let slots = by_name.entry(key).or_default();
+            let compatible = slots.iter().copied().find(|&at| {
+                out[at]
+                    .listed_size
+                    .zip(file.listed_size)
+                    .is_none_or(|(a, b)| names::about_the_same_size(a, b))
+            });
+            if let Some(at) = compatible {
+                let first = &mut out[at];
                 first.mirrors.push(file.url);
                 first.name = first
                     .name
@@ -488,12 +518,16 @@ fn group_named(links: Vec<(String, Option<String>)>) -> Vec<Entry> {
                     .into_iter()
                     .chain(file.name)
                     .reduce(better_name);
+                if first.listed_size.is_none() {
+                    first.listed_size = file.listed_size;
+                }
                 continue;
             }
+            slots.push(out.len());
         }
         out.push(file);
     }
-    out.extend(nested.into_iter().map(|(url, _)| Entry {
+    out.extend(nested.into_iter().map(|(url, _, _)| Entry {
         url,
         deferred: true,
         ..Entry::default()

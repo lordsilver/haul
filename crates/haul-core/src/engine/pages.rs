@@ -213,9 +213,20 @@ impl Engine {
                     .lock()
                     .items
                     .get(id)
-                    .and_then(|it| it.part_conflict(&file.file_name()?));
+                    .and_then(|it| it.mirror_conflict(file.file_name().as_deref(), file.size));
                 if let Some(reason) = conflict {
-                    self.page_failed(id, &reason);
+                    let page = self.page_for(id);
+                    let quarantined = page.as_deref().is_some_and(|p| {
+                        let mut st = self.lock();
+                        let q = self.quarantine_conflict(&mut st, id, p, reason.clone());
+                        if q {
+                            self.publish(st);
+                        }
+                        q
+                    });
+                    if !quarantined {
+                        self.page_failed(id, &reason);
+                    }
                     return Ok(());
                 }
                 self.set_direct(id, &file.url, file.headers, file.name)

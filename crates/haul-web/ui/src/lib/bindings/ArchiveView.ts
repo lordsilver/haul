@@ -3,6 +3,7 @@ import type { Command } from "./Command";
 import type { Extract } from "./Extract";
 import type { RowState } from "./RowState";
 import type { Tally } from "./Tally";
+import type { UnassignedHost } from "./UnassignedHost";
 
 /**
  * An archive in parts, as one row over its parts.
@@ -50,4 +51,9 @@ download_from: string | null, package: string,
 /**
  * The wrapper its first part came from, and that wrapper's name.
  */
-source: string | null, source_name: string | null, extract: Extract, extract_error: string, extract_progress: number | null, commands: Array<Command>, };
+source: string | null, source_name: string | null, extract: Extract, extract_error: string, extract_progress: number | null, commands: Array<Command>, 
+/**
+ * Anonymous same-wrapper copies (and mislabelled conflicts) belonging to
+ * this archive's release, rolled up per host.
+ */
+unassigned: Array<UnassignedHost>, };

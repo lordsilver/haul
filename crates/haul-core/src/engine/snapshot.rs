@@ -103,6 +103,9 @@ pub struct ItemView {
     /// A copied page being looked at for links: in no list until it shows
     /// some ([`Engine::add_from_clipboard`]).
     pub tentative: bool,
+    /// An anonymous same-wrapper link (or quarantined conflict) attached to a
+    /// release's archive rather than shown as a top-level download row.
+    pub unassigned: bool,
     /// A wrapper's file nothing named yet, whose page the desktop app opens
     /// out of sight to learn what it is ([`Engine::looks_up`]): in no list,
     /// as a page on trial, until it is named (and joins the same file on
@@ -525,62 +528,158 @@ impl Engine {
             })
             .collect();
         let unpacked = self.unpack_progress();
+        let in_sets = unpack::archives(&st.items);
+        let unassigned = super::unassigned_archives(&st, &cfg, &in_sets);
         let items: Vec<ItemView> = st
             .items
             .values()
             .filter(|it| !it.wrapper)
-            .map(|it| ItemView {
-                id: it.id.clone(),
-                name: display_name(it),
-                package: it.package.clone(),
-                status: row_state(it, passing(it)),
-                error: it.error.clone(),
-                size: it.size,
-                done: it.done,
-                speed: it.speed,
-                host: it.host.clone(),
-                mirrors: it.mirrors.iter().map(|m| m.host.to_string()).collect(),
-                wait: wait(it),
-                retry_in: retry_in(it),
-                open_urls: open_urls(it),
-                open_hosts: open_hosts(it),
-                path: it.path.clone(),
-                existing: it.existing,
-                verifying: it.verifying,
-                source: it.source.clone(),
-                also_from: it.also_from.clone(),
-                extract: it.extract,
-                extract_error: it.extract_error.clone(),
-                extract_progress: unpacked.filter(|_| it.extract == Extract::Extracting),
-                list: None,
-                not_started: false,
-                shown_host: String::new(),
-                preferred_host: false,
-                other_hosts: 0,
-                error_shown: String::new(),
-                reason: String::new(),
-                again: 0,
-                failed_hosts: it
-                    .failed
-                    .iter()
-                    .chain(&it.gone)
-                    .map(|m| hosts::host_of(m))
-                    .collect(),
-                gone: all_gone(it),
-                slowed: it.slowed.as_ref().map(|s| {
-                    let by = if s.sure { "Slowed by" } else { "Slow from" };
-                    format!("{by} {}: {}", s.host, s.why)
-                }),
-                commands: Vec::new(),
-                archive: None,
-                source_name: None,
-                download_from: it.prefer.clone(),
-                tentative: it.tentative || being_read(it) || looking_up(it) || dead(it),
-                looking_up: looking_up(it),
-                looking_now: self.look_up_page(&st, it).is_some(),
-                queue: queue(it),
+            .map(|it| {
+                let is_unassigned = unassigned.contains_key(&it.id);
+                ItemView {
+                    id: it.id.clone(),
+                    name: display_name(it),
+                    package: it.package.clone(),
+                    status: row_state(it, passing(it)),
+                    error: it.error.clone(),
+                    size: it.size,
+                    done: it.done,
+                    speed: it.speed,
+                    host: it.host.clone(),
+                    mirrors: it.mirrors.iter().map(|m| m.host.to_string()).collect(),
+                    wait: wait(it),
+                    retry_in: retry_in(it),
+                    open_urls: open_urls(it),
+                    open_hosts: open_hosts(it),
+                    path: it.path.clone(),
+                    existing: it.existing,
+                    verifying: it.verifying,
+                    source: it.source.clone(),
+                    also_from: it.also_from.clone(),
+                    extract: it.extract,
+                    extract_error: it.extract_error.clone(),
+                    extract_progress: unpacked.filter(|_| it.extract == Extract::Extracting),
+                    list: None,
+                    not_started: false,
+                    shown_host: String::new(),
+                    preferred_host: false,
+                    other_hosts: 0,
+                    error_shown: String::new(),
+                    reason: String::new(),
+                    again: 0,
+                    failed_hosts: it
+                        .failed
+                        .iter()
+                        .chain(&it.gone)
+                        .map(|m| hosts::host_of(m))
+                        .collect(),
+                    gone: all_gone(it),
+                    slowed: it.slowed.as_ref().map(|s| {
+                        let by = if s.sure { "Slowed by" } else { "Slow from" };
+                        format!("{by} {}: {}", s.host, s.why)
+                    }),
+                    commands: Vec::new(),
+                    archive: None,
+                    source_name: None,
+                    download_from: it.prefer.clone(),
+                    tentative: it.tentative
+                        || being_read(it)
+                        || looking_up(it)
+                        || dead(it)
+                        || is_unassigned,
+                    unassigned: is_unassigned,
+                    looking_up: looking_up(it),
+                    looking_now: self.look_up_page(&st, it).is_some(),
+                    queue: queue(it),
+                }
             })
             .collect();
+        // Roll up unassigned copies per (archive, host, conflict) so each host
+        // appears once under its archive rather than as N top-level URL or
+        // Failed rows.
+        let mut unassigned_groups: HashMap<(String, String, bool), Vec<&Item>> = HashMap::new();
+        for it in st.items.values() {
+            if let Some(archive_key) = unassigned.get(&it.id) {
+                let host = it
+                    .mirrors
+                    .first()
+                    .map(|m| m.host.to_string())
+                    .unwrap_or_default();
+                unassigned_groups
+                    .entry((archive_key.clone(), host, it.conflict))
+                    .or_default()
+                    .push(it);
+            }
+        }
+        let mut unassigned_by_archive: HashMap<String, Vec<views::UnassignedHost>> = HashMap::new();
+        for ((archive_key, host, is_conflict), group) in unassigned_groups {
+            let total = group.len();
+            let gone_count = group
+                .iter()
+                .filter(|it| {
+                    all_gone(it)
+                        || (it.status == Status::Error
+                            && !it.mirrors.is_empty()
+                            && it.mirrors.iter().all(|m| it.failed.contains(m.as_str())))
+                })
+                .count();
+            let checking_any = group.iter().any(|it| !it.probed || looking_up(it));
+            let gated_any = group
+                .iter()
+                .any(|it| matches!(it.trouble, Trouble::Needs(_)) || it.status == Status::Captcha);
+            let state = if is_conflict {
+                views::UnassignedState::Conflict
+            } else if gone_count == total {
+                views::UnassignedState::Dead
+            } else if checking_any {
+                views::UnassignedState::Checking
+            } else if gated_any {
+                views::UnassignedState::Gated
+            } else {
+                views::UnassignedState::Unidentified
+            };
+            let first_err = group
+                .iter()
+                .find(|it| !it.error.is_empty())
+                .map(|it| views::without_host(&it.error, &host))
+                .unwrap_or_default();
+            let reason = match state {
+                views::UnassignedState::Conflict
+                | views::UnassignedState::Dead
+                | views::UnassignedState::Gated => first_err,
+                views::UnassignedState::Checking | views::UnassignedState::Unidentified => {
+                    if gone_count > 0 {
+                        format!("{gone_count} of {total} gone")
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            unassigned_by_archive
+                .entry(archive_key)
+                .or_default()
+                .push(views::UnassignedHost {
+                    host,
+                    links: total,
+                    ids: group.iter().map(|it| it.id.clone()).collect(),
+                    state,
+                    reason,
+                });
+        }
+        let state_rank = |s: views::UnassignedState| match s {
+            views::UnassignedState::Conflict => 0u8,
+            views::UnassignedState::Checking => 1,
+            views::UnassignedState::Unidentified => 2,
+            views::UnassignedState::Gated => 3,
+            views::UnassignedState::Dead => 4,
+        };
+        for list in unassigned_by_archive.values_mut() {
+            list.sort_by(|a, b| {
+                state_rank(a.state)
+                    .cmp(&state_rank(b.state))
+                    .then(a.host.cmp(&b.host))
+            });
+        }
         let route = |name: &str| {
             st.routes.get(name).copied().unwrap_or(if has_proxy {
                 Route::Proxy
@@ -684,12 +783,22 @@ impl Engine {
                 .then_with(|| a.needs_account.cmp(&b.needs_account))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        let in_sets = unpack::archives(&st.items);
         // Each card's notes: a cut of its release every link of which is
-        // gone (plan CARD-05), by the card's first wrapper.
+        // gone (plan CARD-05), and any dead unassigned host copy rolled up per
+        // (release, host), by the card's first wrapper.
         let release_of: HashMap<String, String> = wrappers
             .iter()
             .map(|w| (w.id.clone(), super::friction::release_of(&st.items, &w.id)))
+            .collect();
+        let archive_root: HashMap<String, String> = in_sets
+            .iter()
+            .filter_map(|set| {
+                let first = set.ids.first()?;
+                Some((
+                    set.key.clone(),
+                    super::friction::release_of(&st.items, first),
+                ))
+            })
             .collect();
         let roots: HashSet<&String> = release_of.values().collect();
         let mut cards_of: HashMap<String, (Option<views::CardSummary>, Vec<views::HostParts>)> =
@@ -700,6 +809,32 @@ impl Engine {
                 let root = root.clone();
                 let plan = super::release_plan(&st, &cfg, &root);
                 let (summary, hosts, only_off) = card_of_release(&st, &cfg, &root, &plan);
+                let live_hosts: HashSet<&str> = hosts
+                    .iter()
+                    .filter(|h| h.alive > 0)
+                    .map(|h| h.host.as_str())
+                    .collect();
+                let mut dead_host_notes: Vec<String> = Vec::new();
+                for (archive_key, groups) in &unassigned_by_archive {
+                    if archive_root.get(archive_key).map(String::as_str) != Some(root.as_str()) {
+                        continue;
+                    }
+                    for g in groups {
+                        if g.state == views::UnassignedState::Dead
+                            && !live_hosts.contains(g.host.as_str())
+                        {
+                            let short = g.host.rsplit_once('.').map_or(g.host.as_str(), |(n, _)| n);
+                            let note = if g.links > 1 {
+                                format!("{short} copy is gone ({} links)", g.links)
+                            } else {
+                                format!("{short} copy is gone")
+                            };
+                            if !dead_host_notes.contains(&note) {
+                                dead_host_notes.push(note);
+                            }
+                        }
+                    }
+                }
                 cards_of.insert(root.clone(), (summary, hosts));
                 let mut notes: Vec<String> = Vec::new();
                 if only_off {
@@ -722,6 +857,7 @@ impl Engine {
                     })
                     .collect();
                 notes.extend(gone);
+                notes.extend(dead_host_notes);
                 (root, notes)
             })
             .collect();
@@ -731,7 +867,12 @@ impl Engine {
         let mut items = items;
         views::hosts(&mut hosts);
         views::items(&mut items, &hosts, &wrappers, cfg.recycle_on_remove);
-        let archives = views::archives(&mut items, &hosts, in_sets);
+        let mut archives = views::archives(&mut items, &hosts, in_sets);
+        for a in &mut archives {
+            if let Some(groups) = unassigned_by_archive.remove(&a.key) {
+                a.unassigned = groups;
+            }
+        }
         let mut wrapper_cards = views::wrapper_cards(&wrappers, &items);
         for card in &mut wrapper_cards {
             let root = card.ids.first().and_then(|id| release_of.get(id));
@@ -793,10 +934,12 @@ pub(super) fn card_of_release(
     root: &str,
     plan: &super::identity::Plan,
 ) -> (Option<views::CardSummary>, Vec<views::HostParts>, bool) {
+    let sets = unpack::archives(&st.items);
+    let unassigned = super::unassigned_archives(st, cfg, &sets);
     let rows: Vec<&Item> = st
         .items
         .values()
-        .filter(|it| !it.wrapper && !it.tentative)
+        .filter(|it| !it.wrapper && !it.tentative && !unassigned.contains_key(&it.id))
         .filter(|it| super::friction::release_of(&st.items, &it.id) == root)
         .filter(|it| !(it.unstarted && it.done == 0 && all_gone(it)))
         .collect();

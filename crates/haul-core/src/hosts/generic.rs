@@ -412,7 +412,7 @@ fn file_probed(r: &reqwest::Response) -> Option<Probed> {
 }
 
 /// The file a page's title names (`Download Archive.part1.rar - Host`).
-fn named_in_title(page: &str) -> Option<String> {
+pub(super) fn named_in_title(page: &str) -> Option<String> {
     OG_TITLE
         .iter()
         .chain(std::iter::once(&*TITLE))

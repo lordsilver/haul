@@ -21,6 +21,11 @@ download_from: string | null,
  */
 tentative: boolean, 
 /**
+ * An anonymous same-wrapper link (or quarantined conflict) attached to a
+ * release's archive rather than shown as a top-level download row.
+ */
+unassigned: boolean, 
+/**
  * A wrapper's file nothing named yet, whose page the desktop app opens
  * out of sight to learn what it is ([`Engine::looks_up`]): in no list,
  * as a page on trial, until it is named (and joins the same file on

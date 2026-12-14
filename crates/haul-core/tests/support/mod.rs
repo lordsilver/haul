@@ -776,6 +776,15 @@ pub(super) async fn start_server() -> (Server, u16) {
             get(|| async { ([(header::CONTENT_TYPE, "text/html")], "<html><title>Please solve the captcha</title></html>") }),
         )
         .route(
+            "/gated/{name}",
+            get(|| async {
+                (
+                    [(header::CONTENT_TYPE, "text/html")],
+                    r#"<html><title>Download</title><form><div class="g-recaptcha"></div></form></html>"#,
+                )
+            }),
+        )
+        .route(
             "/twin/{id}",
             // Another vault listing kept.bin under another link; its proof
             // of work is answered as the main vault's is.
@@ -887,6 +896,133 @@ pub(super) async fn start_server() -> (Server, u16) {
                                  <a class="target-link" href="https://gofile.io/d/same">1</a>
                                  <a class="target-link" href="https://gofile.io/d/dead">2</a>
                                  <a class="target-link" href="https://gofile.io/d/shy">3</a>
+                               </div>"#
+                                .to_string(),
+                        );
+                    }
+                    if id == "mixed-5" {
+                        // Five named parts on pixeldrain plus five anonymous
+                        // opaque links on buzzheavier and five gated pages on
+                        // another host.
+                        return (
+                            [(header::CONTENT_TYPE, "text/html")],
+                            format!(
+                                r#"<div class="folder-title"><h1>Example.Set</h1></div>
+                                   <div class="link-group" data-host="pixeldrain.com">
+                                     <a class="target-link" href="https://pixeldrain.com/u/ex1">1</a>
+                                     <a class="target-link" href="https://pixeldrain.com/u/ex2">2</a>
+                                     <a class="target-link" href="https://pixeldrain.com/u/ex3">3</a>
+                                     <a class="target-link" href="https://pixeldrain.com/u/ex4">4</a>
+                                     <a class="target-link" href="https://pixeldrain.com/u/ex5">5</a>
+                                   </div>
+                                   <div class="link-group" data-host="buzzheavier.com">
+                                     <a class="target-link" href="https://buzzheavier.com/opaque1">1</a>
+                                     <a class="target-link" href="https://buzzheavier.com/opaque2">2</a>
+                                     <a class="target-link" href="https://buzzheavier.com/opaque3">3</a>
+                                     <a class="target-link" href="https://buzzheavier.com/opaque4">4</a>
+                                     <a class="target-link" href="https://buzzheavier.com/opaque5">5</a>
+                                   </div>
+                                   <div class="link-group" data-host="localhost">
+                                     <a class="target-link" href="http://localhost:{port}/gated/g1">1</a>
+                                     <a class="target-link" href="http://localhost:{port}/gated/g2">2</a>
+                                     <a class="target-link" href="http://localhost:{port}/gated/g3">3</a>
+                                     <a class="target-link" href="http://localhost:{port}/gated/g4">4</a>
+                                     <a class="target-link" href="http://localhost:{port}/gated/g5">5</a>
+                                   </div>"#
+                            ),
+                        );
+                    }
+                    if id == "probe-merge-5" {
+                        // Five named parts on pixeldrain plus two anonymous
+                        // buzzheavier links: one whose probe names part3, and
+                        // one that stays opaque.
+                        return (
+                            [(header::CONTENT_TYPE, "text/html")],
+                            r#"<div class="folder-title"><h1>Example.Set</h1></div>
+                               <div class="link-group" data-host="pixeldrain.com">
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex1">1</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex2">2</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex3">3</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex4">4</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex5">5</a>
+                               </div>
+                               <div class="link-group" data-host="buzzheavier.com">
+                                 <a class="target-link" href="https://buzzheavier.com/name-part3">1</a>
+                                 <a class="target-link" href="https://buzzheavier.com/opaque1">2</a>
+                               </div>"#
+                                .to_string(),
+                        );
+                    }
+                    if id == "dead-host-5" {
+                        // Five named parts on pixeldrain plus five deleted
+                        // anonymous links on buzzheavier.
+                        return (
+                            [(header::CONTENT_TYPE, "text/html")],
+                            r#"<div class="folder-title"><h1>Example.Set</h1></div>
+                               <div class="link-group" data-host="pixeldrain.com">
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex1">1</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex2">2</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex3">3</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex4">4</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex5">5</a>
+                               </div>
+                               <div class="link-group" data-host="buzzheavier.com">
+                                 <a class="target-link" href="https://buzzheavier.com/dead1">1</a>
+                                 <a class="target-link" href="https://buzzheavier.com/dead2">2</a>
+                                 <a class="target-link" href="https://buzzheavier.com/dead3">3</a>
+                                 <a class="target-link" href="https://buzzheavier.com/dead4">4</a>
+                                 <a class="target-link" href="https://buzzheavier.com/dead5">5</a>
+                               </div>"#
+                                .to_string(),
+                        );
+                    }
+                    if id == "shuffled" {
+                        // Mislabelled vault: buzzheavier/wrong-part is labelled
+                        // as part1 (actually part3), and pixeldrain/wrongsize
+                        // is anonymous but probes to part2 with a different size.
+                        return (
+                            [(header::CONTENT_TYPE, "text/html")],
+                            r#"<div class="folder-title"><h1>Example.Set</h1></div>
+                               <ul class="list-group">
+                                 <li class="list-group-item">
+                                   <span>Example.Set.part1.rar</span>
+                                   <a class="target-link" href="https://pixeldrain.com/u/ex1">Download</a>
+                                 </li>
+                                 <li class="list-group-item">
+                                   <span>Example.Set.part2.rar</span>
+                                   <a class="target-link" href="https://pixeldrain.com/u/ex2">Download</a>
+                                 </li>
+                                 <li class="list-group-item">
+                                   <span>Example.Set.part3.rar</span>
+                                   <a class="target-link" href="https://pixeldrain.com/u/ex3">Download</a>
+                                 </li>
+                                 <li class="list-group-item">
+                                   <span>Example.Set.part1.rar</span>
+                                   <a class="target-link" href="https://buzzheavier.com/wrong-part">Download</a>
+                                 </li>
+                                 <li class="list-group-item">
+                                   <a class="target-link" href="https://pixeldrain.com/u/wrongsize">1</a>
+                                 </li>
+                               </ul>"#
+                                .to_string(),
+                        );
+                    }
+                    if id == "resolve-merge" {
+                        // Five named parts on pixeldrain plus one anonymous
+                        // link that stays unknown on probe and names part3 only
+                        // when resolved.
+                        return (
+                            [(header::CONTENT_TYPE, "text/html")],
+                            r#"<div class="folder-title"><h1>Example.Set</h1></div>
+                               <div class="link-group" data-host="pixeldrain.com">
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex1">1</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex2">2</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex3">3</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex4">4</a>
+                                 <a class="target-link" href="https://pixeldrain.com/u/ex5">5</a>
+                               </div>
+                               <div class="link-group" data-host="buzzheavier.com">
+                                 <a class="target-link" href="https://buzzheavier.com/resolve-part3">1</a>
                                </div>"#
                                 .to_string(),
                         );
@@ -1211,12 +1347,69 @@ pub(super) async fn start_server() -> (Server, u16) {
                     let of = if id.starts_with("badhash") { "another" } else { id.as_str() };
                     sha256_hex(&content(of, SIZE))
                 });
-                let name = match id.as_str() {
-                    "vol1" => "r.part1.rar".to_string(),
-                    "vol2" => "r.part2.rar".to_string(),
-                    _ => format!("{id}.bin"),
+                let (name, size) = match id.as_str() {
+                    "vol1" => ("r.part1.rar".to_string(), SIZE),
+                    "vol2" => ("r.part2.rar".to_string(), SIZE),
+                    "ex1" => ("Example.Set.part1.rar".to_string(), SIZE),
+                    "ex2" => ("Example.Set.part2.rar".to_string(), SIZE),
+                    "ex3" => ("Example.Set.part3.rar".to_string(), SIZE),
+                    "ex4" => ("Example.Set.part4.rar".to_string(), SIZE),
+                    "ex5" => ("Example.Set.part5.rar".to_string(), SIZE),
+                    "wrongsize" => ("Example.Set.part2.rar".to_string(), SIZE + 512),
+                    _ => (format!("{id}.bin"), SIZE),
                 };
-                Json(json!({"name": name, "size": SIZE, "hash_sha256": hash}))
+                Json(json!({"name": name, "size": size, "hash_sha256": hash}))
+            }),
+        )
+        .route(
+            "/buzz/{id}",
+            get(|State(s): State<Server>, UrlPath(id): UrlPath<String>, headers: HeaderMap| async move {
+                log(&s, &format!("/buzz/{id}"), &headers);
+                if id.starts_with("dead") {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                if id == "name-part3" || id == "wrong-part" {
+                    return (
+                        [(header::CONTENT_TYPE, "text/html")],
+                        "<title>Example.Set.part3.rar</title>",
+                    )
+                        .into_response();
+                }
+                (
+                    [(header::CONTENT_TYPE, "text/html")],
+                    "<title>Buzzheavier</title>",
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/buzz/{id}/download",
+            get(|State(s): State<Server>, UrlPath(id): UrlPath<String>, headers: HeaderMap| async move {
+                log(&s, &format!("/buzz/{id}/download"), &headers);
+                if id.starts_with("dead") {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                if id == "wrong-part" {
+                    return (
+                        StatusCode::NO_CONTENT,
+                        [("hx-redirect", "/files/Example.Set.part3.rar")],
+                    )
+                        .into_response();
+                }
+                if id == "resolve-part3" {
+                    // Opaque during probe (first call); names part3 on resolve
+                    // (second call) so we exercise resolve-time dedupe too.
+                    let calls = s.requests("/buzz/resolve-part3/download").len();
+                    if calls <= 1 {
+                        return StatusCode::NO_CONTENT.into_response();
+                    }
+                    return (
+                        StatusCode::NO_CONTENT,
+                        [("hx-redirect", "/files/Example.Set.part3.rar")],
+                    )
+                        .into_response();
+                }
+                StatusCode::NO_CONTENT.into_response()
             }),
         )
         .route(
@@ -1412,6 +1605,7 @@ impl Setup {
             download_dir: Some(self.root.join("dl")),
             endpoints: Endpoints {
                 pixeldrain: self.ip.clone(),
+                buzzheavier: format!("{}/buzz", self.ip),
                 onefichier_site: self.ip.clone(),
                 mega: self.ip.clone(),
                 rootz: self.ip.clone(),

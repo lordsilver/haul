@@ -18,6 +18,7 @@ export function item(over: Partial<ItemView> = {}): ItemView {
     mirrors: ['host.example'],
     download_from: null,
     tentative: false,
+    unassigned: false,
     looking_up: false,
     looking_now: false,
     queue: null,
@@ -76,6 +77,7 @@ export function archive(over: Partial<ArchiveView> = {}): ArchiveView {
     extract_error: '',
     extract_progress: null,
     commands: [],
+    unassigned: [],
     ...over,
   };
 }

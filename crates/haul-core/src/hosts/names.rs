@@ -278,3 +278,51 @@ pub fn better_name(a: String, b: String) -> String {
     };
     if rank(&b) < rank(&a) { b } else { a }
 }
+
+/// `2.00` `G` in bytes. Wrapper tables count in 1024s, whatever they call
+/// them (`2147483648` bytes show as `2.00 GB`). Handles thousands separators
+/// when both `,` and `.` appear (`1,024.50` or `1.024,50`).
+pub(super) fn parse_shown_size(number: &str, unit: &str) -> Option<u64> {
+    let normalized = match (number.rfind('.'), number.rfind(',')) {
+        (Some(dot), Some(comma)) if dot > comma => number.replace(',', ""),
+        (Some(_), Some(_)) => number.replace('.', "").replace(',', "."),
+        _ => number.replace(',', "."),
+    };
+    let number: f64 = normalized.parse().ok()?;
+    let power = match unit.to_ascii_uppercase().as_str() {
+        "" => 0,
+        "K" => 1,
+        "M" => 2,
+        "G" => 3,
+        "T" => 4,
+        _ => return None,
+    };
+    let bytes = number * 1024f64.powi(power);
+    if !bytes.is_finite() || bytes <= 0.0 || bytes >= u64::MAX as f64 {
+        return None;
+    }
+    Some(bytes as u64).filter(|size| *size > 0)
+}
+
+static SHOWN_SIZE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(\d[\d.,]*)\s*([KMGT]?)i?B\b").unwrap());
+
+/// A human-readable byte size anywhere in `text` (`4.50 GB`, `512 MiB`,
+/// `1,024.50 MB`), or a plain positive integer when `raw_bytes` is true.
+pub(super) fn find_shown_size(text: &str, raw_bytes: bool) -> Option<u64> {
+    if let Some(c) = SHOWN_SIZE.captures(text) {
+        return parse_shown_size(&c[1], &c[2]);
+    }
+    if raw_bytes {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return trimmed.parse::<u64>().ok().filter(|s| *s > 0);
+        }
+    }
+    None
+}
+
+/// Whether two sizes a wrapper page rounded can be one file's: within 2%.
+pub(crate) fn about_the_same_size(a: u64, b: u64) -> bool {
+    a.abs_diff(b).saturating_mul(50) <= a.max(b)
+}

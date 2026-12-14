@@ -221,11 +221,19 @@ impl Engine {
     /// Needs you, not those whose page the browser passes first.
     pub fn waiting_for_person(&self) -> (Vec<String>, Vec<String>) {
         let st = self.lock();
+        let cfg = self.cfg();
+        let sets = super::unpack::archives(&st.items);
+        let unassigned = super::unassigned_archives(&st, &cfg, &sets);
         let now = Instant::now();
         let (wrappers, downloads): (Vec<_>, Vec<_>) = st
             .items
             .values()
-            .filter(|it| it.status == Status::Captcha && !it.tentative && !it.unread)
+            .filter(|it| {
+                it.status == Status::Captcha
+                    && !it.tentative
+                    && !it.unread
+                    && !unassigned.contains_key(&it.id)
+            })
             .filter(|it| !matches!(it.trouble, crate::item::Trouble::Browser(_)))
             .filter(|it| !self.passing(&st, it, now))
             .partition(|it| it.wrapper);
@@ -273,16 +281,20 @@ impl Engine {
             })
             .collect();
         // A slow site can have many mirrors queued for the first release.
-        // Give releases still missing files a turn before extra copies.
-        // A started file always keeps its place ahead of optional mirrors.
+        // Give releases still missing files a turn before extra copies, and
+        // keep unassigned copies behind confirmed rows.
+        let cfg = self.cfg();
+        let sets = super::unpack::archives(&st.items);
+        let unassigned = super::unassigned_archives(st, &cfg, &sets);
         let mut optional = HashMap::new();
         waiting.sort_by_cached_key(|w| {
             let it = &st.items[&w.id];
-            it.wrapper
+            let opt_wrapper = it.wrapper
                 && it.source.is_some()
                 && *optional
                     .entry(super::friction::release_of(&st.items, &w.id))
-                    .or_insert_with(|| !self.release_needs(st, &w.id))
+                    .or_insert_with(|| !self.release_needs(st, &w.id));
+            (unassigned.contains_key(&w.id), opt_wrapper)
         });
         // Lookups by need (plan LOOK-05): first those of releases with a
         // part no live link serves, then the rest.

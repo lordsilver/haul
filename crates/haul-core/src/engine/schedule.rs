@@ -156,9 +156,12 @@ impl Engine {
             // What downloads now against max_active_gb, by full size.
             let size_cap = self.size_cap();
             let mut busy = super::transfer::running_size(&st, None);
+            let cfg = self.cfg();
+            let sets = super::unpack::archives(&st.items);
+            let unassigned = super::unassigned_archives(&st, &cfg, &sets);
             // Downloads with data on disk go first, the nearest to done
-            // first; the rest keep the queue's order.
-            // (By bytes on disk where the size is not known yet.)
+            // first; confirmed rows always go before unassigned copies so
+            // anonymous mirrors never take slots ahead of confirmed parts.
             // Only the rows that could start now; the loop checks again,
             // since a pick changes rows as it goes.
             let startable = |i: &Item| {
@@ -167,7 +170,7 @@ impl Engine {
                     && !i.running()
                     && i.not_before.is_none_or(|t| now >= t)
             };
-            let mut ids: Vec<(String, f64, u64)> = st
+            let mut ids: Vec<(String, bool, f64, u64)> = st
                 .items
                 .values()
                 .filter(|i| startable(i))
@@ -177,16 +180,16 @@ impl Engine {
                     } else {
                         0.0
                     };
-                    (i.id.clone(), near, i.done)
+                    (i.id.clone(), unassigned.contains_key(&i.id), near, i.done)
                 })
                 .collect();
             ids.sort_by(|a, b| {
-                (b.2 > 0)
-                    .cmp(&(a.2 > 0))
-                    .then(b.1.total_cmp(&a.1))
-                    .then(b.2.cmp(&a.2))
+                a.1.cmp(&b.1)
+                    .then((b.3 > 0).cmp(&(a.3 > 0)))
+                    .then(b.2.total_cmp(&a.2))
+                    .then(b.3.cmp(&a.3))
             });
-            for (id, _, _) in ids {
+            for (id, is_unassigned, _, _) in ids {
                 if running >= st.max_total {
                     break;
                 }
@@ -229,9 +232,10 @@ impl Engine {
                         let it = &st.items[&id];
                         if it.status != before {
                             changed = true;
-                            // A copied page on trial, or a file nobody
-                            // started, is nobody's download yet.
-                            if it.tentative || it.unstarted {
+                            // A copied page on trial, a file nobody started,
+                            // or an unassigned copy of a release is nobody's
+                            // standalone download failure/ask.
+                            if it.tentative || it.unstarted || is_unassigned {
                                 continue;
                             }
                             if it.status == Status::Captcha && !it.page_retrying() {

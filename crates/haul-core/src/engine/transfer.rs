@@ -86,6 +86,8 @@ enum Fail {
     },
     NeedsUser(Need, String),
     Error(String),
+    /// The mirror's reported filename or exact byte size conflicts with this row.
+    Conflict(String),
     /// The host says the file is no more.
     Gone(String),
     /// The connection broke mid-transfer; worth resuming on the same mirror.
@@ -227,10 +229,35 @@ impl Engine {
         };
         {
             let mut st = self.lock();
-            let it = st.items.get_mut(id).ok_or(Fail::Cancelled)?;
-            if let Some(reason) = entry.name.as_deref().and_then(|n| it.part_conflict(n)) {
-                return Err(Fail::Error(reason));
+            if let Some(it) = st.items.get(id) {
+                if let Some(reason) = it.mirror_conflict(entry.name.as_deref(), entry.size) {
+                    return Err(Fail::Conflict(reason));
+                }
+                if it.source.is_some()
+                    && it.name.is_none()
+                    && let Some(reported_name) = entry.name.as_deref()
+                    && let Some(reported_size) = entry.size.filter(|s| *s > 0)
+                {
+                    let root = super::friction::release_of(&st.items, id);
+                    let wanted_key = hosts::name_key(reported_name);
+                    if let Some(other) = st.items.values().find(|o| {
+                        o.id != id
+                            && !o.wrapper
+                            && !o.conflict
+                            && o.size > 0
+                            && o.size != reported_size
+                            && super::friction::release_of(&st.items, &o.id) == root
+                            && o.key_name()
+                                .is_some_and(|n| hosts::name_key(&n) == wanted_key)
+                    }) {
+                        return Err(Fail::Conflict(format!(
+                            "mirror reports {reported_size} bytes for {reported_name}, expected {}",
+                            other.size
+                        )));
+                    }
+                }
             }
+            let it = st.items.get_mut(id).ok_or(Fail::Cancelled)?;
             it.learn(
                 entry.name.as_deref(),
                 false,
@@ -398,6 +425,14 @@ impl Engine {
                         Trouble::Other,
                     );
                 }
+                Err(Fail::Conflict(reason)) => {
+                    if !drop_tentative_row(&mut st, id, "conflicted")
+                        && !self.quarantine_conflict(&mut st, id, url, reason.clone())
+                        && let Some(e) = self.fail_mirror(&mut st, id, url, host, reason, false)
+                    {
+                        events.push(e);
+                    }
+                }
                 Err(
                     Fail::Error(message) | Fail::Transient(message) | Fail::Busy { message, .. },
                 ) => {
@@ -548,15 +583,15 @@ impl Engine {
         if it.status == Status::Error && !it.unstarted {
             self.plan_auto_retry(it, Instant::now());
         }
+        let is_unassigned = super::is_unassigned_row(st, &self.cfg(), id);
         let it = &st.items[id];
-        // Told only of a file the person started.
-        (it.status == Status::Error && !it.unstarted && !noted_quietly(st, it)).then(|| {
-            Event::Failed {
+        // Told only of a confirmed file the person started.
+        (it.status == Status::Error && !it.unstarted && !is_unassigned && !noted_quietly(st, it))
+            .then(|| Event::Failed {
                 id: id.to_string(),
                 name: display_name(it),
                 error: it.error.clone(),
-            }
-        })
+            })
     }
 
     /// Downloads row `id`'s file from `entry` into its partial file, going on
@@ -783,8 +818,11 @@ impl Engine {
             let mut st = self.lock();
             let it = st.items.get_mut(id).ok_or(Fail::Cancelled)?;
             let disposition = hosts::disposition_name(resp.headers());
-            if let Some(reason) = disposition.as_deref().and_then(|n| it.part_conflict(n)) {
-                return Err(Fail::Error(reason));
+            if let Some(reason) = it.mirror_conflict(
+                disposition.as_deref(),
+                (!checking).then_some(total).flatten(),
+            ) {
+                return Err(Fail::Conflict(reason));
             }
             let unnamed = it.name.is_none();
             if unnamed {
@@ -1233,6 +1271,9 @@ fn log_outcome(id: &str, url: &str, result: &Result<Outcome, Fail>) {
             tracing::info!(item = id, url, allowed, "host busy: {message}")
         }
         Err(Fail::Error(message)) => tracing::warn!(item = id, url, "attempt failed: {message}"),
+        Err(Fail::Conflict(message)) => {
+            tracing::warn!(item = id, url, "mirror conflict: {message}")
+        }
         Err(Fail::Gone(message)) => tracing::info!(item = id, url, "gone: {message}"),
         Err(Fail::Local { message, .. }) => {
             tracing::warn!(item = id, url, "this computer: {message}")

@@ -61,7 +61,8 @@ pub use settings::{SettingError, SettingsView};
 pub use snapshot::{HostView, InQueue, ItemView, PoolView, QuotaView, Snapshot, WrapperView};
 pub use views::{
     Alert, ArchiveView, CardSummary, Command, Counts, HostGroup, HostParts, List, Passing,
-    PoolSource, PoolSummary, RowState, SiteKind, Tally, WrapperCard, WrapperState,
+    PoolSource, PoolSummary, RowState, SiteKind, Tally, UnassignedHost, UnassignedState,
+    WrapperCard, WrapperState,
 };
 
 /// The waits between saves of a changed queue, longer after each that failed.
@@ -1944,7 +1945,11 @@ impl Engine {
                 .items
                 .get(&id)
                 .and_then(|it| self.probe_url(it))
-                .filter(|m| hosts::tells_size(m) || hosts::known(&m.host).is_none())
+                .filter(|m| {
+                    hosts::tells_size(m)
+                        || hosts::known(&m.host).is_none()
+                        || m.host.as_ref() == "buzzheavier.com"
+                })
                 .map(|m| m.host.to_string());
             host.map_or(Duration::ZERO, |h| {
                 let now = Instant::now();
@@ -2065,11 +2070,30 @@ impl Engine {
                 .lock()
                 .items
                 .get(&id)
-                .filter(|it| it.named)
-                .and_then(|it| it.part_conflict(&info.name));
+                .filter(|it| it.name.is_some())
+                .and_then(|it| it.mirror_conflict(Some(&info.name), info.size));
             if let Some(reason) = conflict {
                 tracing::warn!(item = %id, "{reason}");
-                self.fail_unstarted(&id, url, reason, false);
+                let mut re_probe = false;
+                {
+                    let mut st = self.lock();
+                    if self.quarantine_conflict(&mut st, &id, url, reason.clone()) {
+                        if let Some(it) = st.items.get_mut(&id) {
+                            if !it.conflict && wants_size(it) {
+                                re_probe = true;
+                            } else {
+                                it.probed = true;
+                            }
+                        }
+                        self.touch(&mut st);
+                    } else {
+                        drop(st);
+                        self.fail_unstarted(&id, url, reason, false);
+                    }
+                }
+                if re_probe {
+                    self.spawn_probe(id);
+                }
                 self.0.wake.notify_one();
                 return;
             }
@@ -2096,6 +2120,24 @@ impl Engine {
         // page's text had been pasted, whatever file its title names.
         // Behind a check the desktop app passes, a page shows its links
         // only once passed.
+        // Remember a gate or browser check seen on an unstarted anonymous link
+        // so the release can report it as gated without asking the user yet.
+        let gate_note = match (&looked, &url) {
+            (hosts::Look::Guarded(reason), Some(_)) => Some((hosts::Need::Check, reason.clone())),
+            (
+                hosts::Look::Page {
+                    named: None,
+                    links,
+                    gate: Some(gate),
+                    ..
+                },
+                Some(url),
+            ) if links.is_empty() => match hosts::gated_page(url, Some(*gate)) {
+                ResolveError::NeedsUser(need, msg) => Some((need, msg)),
+                _ => None,
+            },
+            _ => None,
+        };
         let (found, listed, guarded) = match looked {
             hosts::Look::Page {
                 title,
@@ -2106,6 +2148,20 @@ impl Engine {
             hosts::Look::Guarded(_) | hosts::Look::Loading => (None, None, self.pages_pass()),
             looked => (looked.found(), None, false),
         };
+        if let Some((need, msg)) = gate_note
+            && found.is_none()
+            && listed.is_none()
+        {
+            let mut st = self.lock();
+            if let Some(it) = st.items.get_mut(&id)
+                && !it.wrapper
+                && it.unstarted
+                && it.name.is_none()
+                && !it.tentative
+            {
+                it.set_error(msg, Trouble::Needs(need));
+            }
+        }
         // A page that lists links is a wrapper of them: its links join the
         // queue under it, not started, as a wrapper's files do.
         if let (Some((title, links, password)), Some(url)) = (listed, &url) {
@@ -2157,10 +2213,56 @@ impl Engine {
         let learned = found.is_some();
         {
             let mut st = self.lock();
-            let Some(it) = st.items.get_mut(id) else {
+            let Some(it) = st.items.get(id) else {
                 return;
             };
             if let Some(found) = found {
+                // An anonymous wrapper link that reports a name already held
+                // in the same release with a different exact byte size must
+                // route to conflict rather than create a duplicate part row.
+                if let Some(found_size) = found.size.filter(|s| *s > 0)
+                    && it.source.is_some()
+                    && it.name.is_none()
+                    && !it.wrapper
+                {
+                    let root = friction::release_of(&st.items, id);
+                    let wanted_key = hosts::name_key(&found.name);
+                    let conflicting = st.items.values().find(|o| {
+                        o.id != id
+                            && !o.wrapper
+                            && !o.conflict
+                            && o.size > 0
+                            && o.size != found_size
+                            && friction::release_of(&st.items, &o.id) == root
+                            && o.key_name()
+                                .is_some_and(|n| hosts::name_key(&n) == wanted_key)
+                    });
+                    if let Some(other) = conflicting {
+                        let expected = other.size;
+                        let host = it
+                            .mirrors
+                            .first()
+                            .map(|m| m.host.to_string())
+                            .unwrap_or_default();
+                        let reason = format!(
+                            "{host}: mirror reports {found_size} bytes for {}, expected {expected}",
+                            found.name
+                        );
+                        tracing::warn!(item = %id, "{reason}");
+                        if let Some(it) = st.items.get_mut(id) {
+                            it.conflict = true;
+                            it.probed = true;
+                            it.status = Status::Paused;
+                            it.unstarted = true;
+                            it.set_error(reason, Trouble::Other);
+                        }
+                        self.publish(st);
+                        return;
+                    }
+                }
+                let Some(it) = st.items.get_mut(id) else {
+                    return;
+                };
                 // A copied link that turns out to be a file is a download.
                 it.tentative = false;
                 it.learn(Some(&found.name), true, found.size, found.checksum);
@@ -2431,6 +2533,67 @@ impl Engine {
             }
         }
         self.0.wake.notify_one();
+    }
+
+    /// Detaches a mirror whose reported filename or exact byte size conflicts
+    /// with what row `id` expects, routing it to a conflict copy on the same
+    /// release instead of leaving it able to poison the part row. Returns
+    /// whether the conflict was quarantined (otherwise the caller falls back
+    /// to failing the mirror as usual).
+    fn quarantine_conflict(&self, st: &mut State, id: &str, url: &str, reason: String) -> bool {
+        let Some(it) = st.items.get(id) else {
+            return false;
+        };
+        let host = hosts::host_of(url);
+        let msg = format!("{host}: {reason}");
+        if it.mirrors.len() > 1 {
+            let (source, also_from, package) =
+                (it.source.clone(), it.also_from.clone(), it.package.clone());
+            let at = st.items.get_index_of(id).map_or(st.items.len(), |i| i + 1);
+            let it = st.items.get_mut(id).expect("checked above");
+            let before = it.mirrors.len();
+            it.mirrors.retain(|m| m.as_str() != url);
+            if it.mirrors.len() == before {
+                return false;
+            }
+            it.failed.remove(url);
+            it.gone.remove(url);
+            it.manual_urls.remove(url);
+            it.page_tried.remove(url);
+            it.slow_on.remove(url);
+            if it.host == host {
+                it.host.clear();
+            }
+            if !it.unstarted && !matches!(it.status, Status::Done | Status::Paused) {
+                it.status = Status::Queued;
+            }
+            if source.is_some() {
+                let mut detached = Item::new([url.to_string()], None, package);
+                detached.conflict = true;
+                detached.status = Status::Paused;
+                detached.unstarted = true;
+                detached.probed = true;
+                detached.source = source;
+                detached.also_from = also_from;
+                detached.set_error(msg, Trouble::Other);
+                let idx = at.min(st.items.len());
+                st.items.shift_insert(idx, detached.id.clone(), detached);
+            }
+            return true;
+        }
+        if it.source.is_some() && it.done == 0 {
+            let it = st.items.get_mut(id).expect("checked above");
+            it.conflict = true;
+            it.name = None;
+            it.named = false;
+            it.size = 0;
+            it.status = Status::Paused;
+            it.unstarted = true;
+            it.probed = true;
+            it.set_error(msg, Trouble::Other);
+            return true;
+        }
+        false
     }
 
     /// Fails mirror `url` of row `id` from outside an attempt (a lookup, an
@@ -2847,6 +3010,9 @@ impl Engine {
         let Some(it) = st.items.get(id) else {
             return false;
         };
+        if it.conflict {
+            return false;
+        }
         let Some(name) = it.name.clone() else {
             return false;
         };
@@ -2862,12 +3028,27 @@ impl Engine {
         }
         // A row that waits for the user (a wrapper's file, not started) joins
         // the row already there instead of taking it over, which keeps going;
-        // so does any row while another fetches the file.
+        // so does any row while another fetches the file, or a resolving
+        // untouched row that just discovered it duplicates an already-queued
+        // row (aborting the duplicate transfer instead of replacing the
+        // queued row).
         let waits = st.items[id].status == Status::Paused && !st.items[id].running();
+        let resolving_duplicate = st.items[id].running() && st.items[id].done == 0;
         let joins = if waits {
             others.first()
         } else {
-            others.iter().find(|o| st.items[*o].running())
+            others
+                .iter()
+                .find(|o| st.items[*o].running() || st.items[*o].done > 0)
+                .or_else(|| {
+                    resolving_duplicate
+                        .then(|| {
+                            others.iter().find(|o| {
+                                matches!(st.items[*o].status, Status::Queued | Status::Waiting)
+                            })
+                        })
+                        .flatten()
+                })
         };
         if let Some(other) = joins.cloned() {
             let extra: Vec<Mirror> = st.items[id]
@@ -2919,6 +3100,12 @@ impl Engine {
         }
         for other in others {
             let o = st.items.shift_remove(&other).expect("listed above");
+            if let Some(wrapper) = o.source.as_deref()
+                && st.items[id].listed_by(wrapper)
+                && let Some(found) = st.items.get_mut(wrapper).and_then(|w| w.found.as_mut())
+            {
+                found.files = found.files.saturating_sub(1);
+            }
             let other_size = o.size;
             st.items.get_mut(id).expect("checked above").absorb(o);
             let (from, to) = (self.part_path(&other), self.part_path(id));
@@ -3319,11 +3506,44 @@ impl Engine {
 
     /// Clears finished downloads off the list, and an unwrapped wrapper with
     /// none of its files left: a wrapper still waiting for a person, failed,
-    /// or with files to go stays in its section.
+    /// or with files to go stays in its section. Unassigned copies of a
+    /// release whose last confirmed file was just cleared go with it.
     pub fn clear_done(&self) {
         let mut st = self.lock();
+        let cleared_roots: HashSet<String> = st
+            .items
+            .values()
+            .filter(|i| i.status == Status::Done && !i.wrapper)
+            .map(|i| friction::release_of(&st.items, &i.id))
+            .collect();
         st.items
             .retain(|_, i| i.status != Status::Done || i.wrapper);
+        if !cleared_roots.is_empty() {
+            let live_roots: HashSet<String> = st
+                .items
+                .values()
+                .filter(|i| !i.wrapper && !i.conflict && i.name.is_some())
+                .map(|i| friction::release_of(&st.items, &i.id))
+                .collect();
+            let orphan_unassigned: Vec<String> = st
+                .items
+                .values()
+                .filter(|i| {
+                    !i.wrapper
+                        && i.source.is_some()
+                        && i.done == 0
+                        && (i.name.is_none() || i.conflict)
+                })
+                .filter(|i| {
+                    let root = friction::release_of(&st.items, &i.id);
+                    cleared_roots.contains(&root) && !live_roots.contains(&root)
+                })
+                .map(|i| i.id.clone())
+                .collect();
+            for id in orphan_unassigned {
+                st.items.shift_remove(&id);
+            }
+        }
         drop_spent_wrappers(&mut st.items);
         self.touch(&mut st);
     }
@@ -3344,9 +3564,18 @@ impl Engine {
         }
         // Of two live cuts of the release, the main one only (D-9).
         let plan = release_plan(st, cfg, &friction::release_of(&st.items, id));
+        let sets = unpack::archives(&st.items);
+        let unassigned = unassigned_archives(st, cfg, &sets);
         let mut started = 0;
         for it in st.items.values_mut() {
-            if plan.stands_by(&it.id) {
+            if plan.stands_by(&it.id) || unassigned.contains_key(&it.id) {
+                continue;
+            }
+            let dead_unstarted = it.unstarted
+                && it.done == 0
+                && !it.mirrors.is_empty()
+                && it.mirrors.iter().all(|m| it.gone.contains(m.as_str()));
+            if dead_unstarted {
                 continue;
             }
             if it.listed_by(id) && it.status == Status::Paused && !it.wrapper {
@@ -4144,6 +4373,112 @@ fn wants_size(it: &mut Item) -> bool {
         it.named = true;
     }
     wants
+}
+
+/// Maps each anonymous (or conflict-quarantined) wrapper link belonging to a
+/// release that has a confirmed archive to that archive's key. These rows
+/// stay attached to the release rather than appearing as interleaved
+/// top-level URL rows, competing for download slots, or spamming Failed.
+fn unassigned_archives(
+    st: &State,
+    cfg: &Config,
+    sets: &[unpack::ArchiveSet],
+) -> HashMap<String, String> {
+    if sets.is_empty() {
+        return HashMap::new();
+    }
+    let mut by_root: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut by_source: HashMap<String, Vec<usize>> = HashMap::new();
+    for (idx, set) in sets.iter().enumerate() {
+        let Some(first) = set.ids.first().and_then(|id| st.items.get(id)) else {
+            continue;
+        };
+        let all_dead_unstarted = set.ids.iter().all(|id| {
+            st.items.get(id).is_some_and(|p| {
+                p.unstarted
+                    && p.done == 0
+                    && !p.mirrors.is_empty()
+                    && p.mirrors.iter().all(|m| p.gone.contains(m.as_str()))
+            })
+        });
+        if all_dead_unstarted {
+            continue;
+        }
+        let root = friction::release_of(&st.items, &first.id);
+        by_root.entry(root).or_default().push(idx);
+        for id in &set.ids {
+            if let Some(part) = st.items.get(id) {
+                for w in part.source.iter().chain(&part.also_from) {
+                    let list = by_source.entry(w.clone()).or_default();
+                    if !list.contains(&idx) {
+                        list.push(idx);
+                    }
+                }
+            }
+        }
+    }
+    if by_root.is_empty() {
+        return HashMap::new();
+    }
+    let mut main_for_root: HashMap<String, usize> = HashMap::new();
+    for (root, indices) in &by_root {
+        let chosen = if indices.len() > 1 {
+            let plan = release_plan(st, cfg, root);
+            plan.main
+                .and_then(|m| plan.sets.get(m))
+                .and_then(|main_set| {
+                    let main_first = main_set.ids.first()?;
+                    indices
+                        .iter()
+                        .copied()
+                        .find(|&idx| sets[idx].ids.contains(main_first))
+                })
+                .unwrap_or(indices[0])
+        } else {
+            indices[0]
+        };
+        main_for_root.insert(root.clone(), chosen);
+    }
+    let mut out = HashMap::new();
+    for it in st.items.values() {
+        if it.wrapper
+            || it.source.is_none()
+            || it.done > 0
+            || it.status == Status::Done
+            || (it.name.is_some() && !it.conflict)
+        {
+            continue;
+        }
+        let root = friction::release_of(&st.items, &it.id);
+        let target = it
+            .source
+            .as_deref()
+            .and_then(|src| by_source.get(src))
+            .and_then(|list| list.first().copied())
+            .or_else(|| main_for_root.get(&root).copied());
+        if let Some(idx) = target {
+            out.insert(it.id.clone(), sets[idx].key.clone());
+        }
+    }
+    out
+}
+
+/// Whether row `id` is currently an unassigned copy attached to a confirmed
+/// archive in its release.
+fn is_unassigned_row(st: &State, cfg: &Config, id: &str) -> bool {
+    let Some(it) = st.items.get(id) else {
+        return false;
+    };
+    if it.wrapper
+        || it.source.is_none()
+        || it.done > 0
+        || it.status == Status::Done
+        || (it.name.is_some() && !it.conflict)
+    {
+        return false;
+    }
+    let sets = unpack::archives(&st.items);
+    unassigned_archives(st, cfg, &sets).contains_key(id)
 }
 
 /// The rows of release `root` (a row and everything found from it) as
