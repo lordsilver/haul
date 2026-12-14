@@ -9,14 +9,26 @@ Measured 2026-12-14 by probing every target domain — hosts, pastes and
 generic-route sites alike (apex and file-path shapes) with a Chrome user agent
 and scanning headers and bodies for shield markers, plus what the resolvers in
 `crates/haul-core/src/hosts/` and the `KNOWN` registry say. Shields change;
-treat the table as of that date.
+treat the table as of that date. Marks-based recognition for the other edge
+vendors (DataDome, Akamai, Imperva, HUMAN — in `gates.rs`) was added later and
+is unmeasured live: it rests on the vendors' documented shapes, and no target
+presents any of them today.
 
 ## What the whole target set presents
 
 - **Cloudflare is the only third-party edge shield.** No target shows any
   other edge product except Rootz's DDoS-Guard.
+- **The other vendors are recognised, not presented.** No target shows
+  DataDome, Akamai, Imperva or HUMAN today, but `gates.rs` now names each by
+  its marks (DataDome's challenge host and probe cookie, Akamai's bot-manager
+  cookies, Imperva's session cookies and probe script, HUMAN's cookies) and a
+  check page's header or deny line can name its shield. Recognition only: no
+  solver is attempted against any of them — the seam answers Cloudflare (and
+  AWS, below) checks, and a browser gets past these, if at all, on its own.
 - **No AWS WAF anywhere.** Two probe rounds over ~33 hostnames found no
   `x-amzn-waf-action`, `gokuProps`, `AwsWafIntegration` or `aws-waf-token`.
+  Should one appear, its shapes route to the solver/browser like Cloudflare's
+  — the same seam, not a new one.
 - **No standalone hCaptcha interstitial.** hCaptcha appears in exactly one
   place: Nitroflare's free download flow, which answers "a reCAPTCHA **or**
   hCaptcha" (see `nitroflare.rs`). The gate recogniser (`gates.rs`) already
@@ -86,7 +98,11 @@ walks other sites through the generic route. Probed 2026-12-14:
   Turnstile pre-clearance is accepted only on hostnames configured on the
   active zone.
 - Arbitrary pasted links fall through to the generic route, where anything can
-  appear at runtime; the solver seam keys solely on `cf-mitigated`.
+  appear at runtime; the solver seam keys on the check's own headers
+  (`cf-mitigated` for Cloudflare; AWS WAF shapes route the same way). A
+  DataDome/Akamai/Imperva/HUMAN page is named by its marks and its check page's
+  header or deny line, and routed to a browser like any other page gate —
+  recognition only, no solver attempt.
 - "Unverified" gates above mean the download flow was not exercised, not that
   nothing stands there.
 - Pages where a shield's script is merely embedded (the Datanodes, ControlC

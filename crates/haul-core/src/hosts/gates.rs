@@ -31,13 +31,25 @@ pub enum Gate {
     /// A ticketed download: the page mints a job and the client polls (or
     /// subscribes) until the file is staged and its link appears.
     Ticketed,
+    /// DataDome's edge check and challenge page.
+    DataDome,
+    /// Akamai Bot Manager's cookies and deny page.
+    Akamai,
+    /// Imperva's (Incapsula's) session cookies and probe script.
+    Imperva,
+    /// HUMAN's challenge cookies.
+    Human,
 }
 
 impl Gate {
     /// Whether the desktop app's browser gets past it with nobody's help:
     /// Turnstile usually lets one through, a proof of work is the browser's
     /// to compute, and CutCaptcha's checkbox and jigsaw are answered there
-    /// by Haul. Another picture or puzzle needs a person.
+    /// by Haul. The other edge shields (DataDome, Akamai, Imperva, HUMAN)
+    /// usually let a real browser through silently or with a press the
+    /// walk can do, on the same reasoning as Turnstile; a puzzle variant
+    /// will stall the walk back to a person. Another picture or puzzle
+    /// needs a person.
     pub fn passes_in_browser(self) -> bool {
         matches!(
             self,
@@ -46,6 +58,10 @@ impl Gate {
                 | Self::FriendlyCaptcha
                 | Self::Cutcaptcha
                 | Self::PressHold
+                | Self::DataDome
+                | Self::Akamai
+                | Self::Imperva
+                | Self::Human
         )
     }
 
@@ -61,6 +77,10 @@ impl Gate {
             Self::Cutcaptcha => "a CutCaptcha puzzle",
             Self::PressHold => "a press-and-hold check",
             Self::Ticketed => "a ticketed download (a job to poll)",
+            Self::DataDome => "DataDome",
+            Self::Akamai => "Akamai bot manager",
+            Self::Imperva => "Imperva",
+            Self::Human => "HUMAN challenge",
         }
     }
 }
@@ -114,6 +134,24 @@ const MARKS: &[(Gate, &[&str])] = &[
             "preparing your file",
         ],
     ),
+    // "datadome" matches prose as readily as a shield, like GeeTest's bare
+    // name above; markup comes first, so a page that merely talks about it
+    // is still named only when its loaded code says nothing earlier.
+    (
+        Gate::DataDome,
+        &["datadome", "captcha-delivery.com", "dd_testcookie"],
+    ),
+    // Akamai's bot-manager cookies: bm_sz is named in plenty of site code,
+    // but a page carrying it in its markup is carrying Akamai.
+    (Gate::Akamai, &["_abck", "ak_bmsc", "bm_sz"]),
+    (
+        Gate::Imperva,
+        &["visid_incap", "incap_ses_", "reese84"],
+    ),
+    // HUMAN coins its press-and-hold as px-captcha, which PressHold above
+    // already claims; first marked wins, so a px-captcha page is a
+    // press-and-hold whatever else it carries.
+    (Gate::Human, &["_px3", "_pxvid", "_pxhd"]),
 ];
 
 /// The gate `page` shows, when it shows one Haul knows. A page's own code
@@ -319,6 +357,34 @@ mod tests {
                 r#"{"job_id":"abc123","status":"queued","poll_after_ms":2000}"#,
                 Gate::Ticketed,
             ),
+            (
+                r#"<script src="https://geo.captcha-delivery.com/c.js"></script>"#,
+                Gate::DataDome,
+            ),
+            (
+                r#"<script>document.cookie = "datadome=xyz; path=/";</script>"#,
+                Gate::DataDome,
+            ),
+            (
+                r#"<script>document.cookie = "_abck=xyz; path=/";</script>"#,
+                Gate::Akamai,
+            ),
+            (
+                r#"<meta name="bm_sz" content="xyz">"#,
+                Gate::Akamai,
+            ),
+            (
+                r#"<script>var s = "visid_incap_123";</script>"#,
+                Gate::Imperva,
+            ),
+            (
+                r#"<script src="https://files.example.com/reese84.js"></script>"#,
+                Gate::Imperva,
+            ),
+            (
+                r#"<script>document.cookie = "_px3=xyz; path=/";</script>"#,
+                Gate::Human,
+            ),
         ];
         for (page, gate) in cases {
             assert_eq!(detect(page), Some(gate), "{page}");
@@ -382,6 +448,32 @@ mod tests {
             assert!(!gate.passes_in_browser(), "{}", gate.name());
         }
         assert!(Gate::PressHold.passes_in_browser());
+        // The other edge shields usually let a real browser through with
+        // nobody asked, as Turnstile does.
+        for gate in [Gate::DataDome, Gate::Akamai, Gate::Imperva, Gate::Human] {
+            assert!(gate.passes_in_browser(), "{}", gate.name());
+        }
+    }
+
+    #[test]
+    fn a_px_captcha_is_a_press_and_hold_whatever_its_cookies_say() {
+        // HUMAN's control is the press-and-hold PressHold already claims,
+        // so px-captcha wins over HUMAN's cookies on the same page.
+        let page = r#"<script>var p = "_px3=xyz";</script><div id="px-captcha">Press &amp; Hold</div>"#;
+        assert_eq!(detect(page), Some(Gate::PressHold));
+    }
+
+    #[test]
+    fn two_shields_at_once_is_not_alone() {
+        // Both shields marked in the same tier (inline code, since
+        // neither loads a script tag here): not alone.
+        let page = r#"<script>var a = "captcha-delivery.com";</script><script>var s = "visid_incap_123";</script>"#;
+        assert_eq!(detect_alone(page), None);
+        // One shield alone is named.
+        assert_eq!(
+            detect_alone(r#"<script src="https://geo.captcha-delivery.com/c.js"></script>"#),
+            Some(Gate::DataDome)
+        );
     }
 
     #[test]

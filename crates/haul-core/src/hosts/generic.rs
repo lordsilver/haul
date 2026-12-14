@@ -240,16 +240,41 @@ pub(super) async fn guarded_by(url: &str, r: reqwest::Response) -> ResolveError 
 }
 
 async fn check_reason(url: &str, mut r: reqwest::Response) -> String {
+    // The headers name the shield for free, before the body is read.
+    let headers = r.headers().clone();
     let page = tokio::time::timeout(std::time::Duration::from_secs(1), read(&mut r, PEEK))
         .await
         .unwrap_or_default();
-    let kind = challenge_kind(&String::from_utf8_lossy(&page))
+    let page = String::from_utf8_lossy(&page);
+    if let Some(shield) = shield_name(&headers, &page) {
+        return format!(
+            "{} is behind a browser check ({shield})",
+            host_of(url)
+        );
+    }
+    let kind = challenge_kind(&page)
         .map(|k| format!(", {k}"))
         .unwrap_or_default();
     format!(
         "{} is behind a browser check (Cloudflare's{kind})",
         host_of(url)
     )
+}
+
+/// The other edge shield a check page shows itself to be, when it does:
+/// DataDome stamps its `x-datadome` header on the refusal, and Akamai's
+/// deny page carries its `Reference #` line. Cloudflare's own check has
+/// neither, so its row keeps saying Cloudflare. No solver is attempted for
+/// these: the seam answers Cloudflare checks only, and a browser that
+/// gets past one does so on its own.
+fn shield_name(headers: &reqwest::header::HeaderMap, page: &str) -> Option<&'static str> {
+    if headers.contains_key("x-datadome") {
+        return Some("DataDome");
+    }
+    if page.contains("Reference #") {
+        return Some("Akamai");
+    }
+    None
 }
 
 /// The solver's per-round deadline: a round ends the moment its page
@@ -1254,5 +1279,25 @@ mod challenge_tests {
         for (page, want) in cases {
             assert_eq!(challenge_kind(page).as_deref(), want, "{page}");
         }
+    }
+}
+
+#[cfg(test)]
+mod shield_tests {
+    use reqwest::header::HeaderMap;
+
+    use super::shield_name;
+
+    #[test]
+    fn a_check_page_names_another_shield_when_it_shows_one() {
+        let mut datadome = HeaderMap::new();
+        datadome.insert("x-datadome", "protected".parse().unwrap());
+        assert_eq!(shield_name(&datadome, ""), Some("DataDome"));
+        assert_eq!(shield_name(&HeaderMap::new(), "Reference #18.abc123.1700000000.abc"), Some("Akamai"));
+        // A Cloudflare check carries neither, so the row keeps its name.
+        assert_eq!(
+            shield_name(&HeaderMap::new(), "<title>Just a moment...</title>"),
+            None
+        );
     }
 }
