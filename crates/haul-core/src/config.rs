@@ -422,7 +422,64 @@ pub fn write_keys(
         let key: Vec<&str> = key.iter().map(String::as_str).collect();
         text = with_key(&text, &key, value.clone())?;
     }
-    store::write_atomic(path, text.as_bytes())
+    store::write_atomic_private(path, text.as_bytes())
+}
+
+/// Advances TOML multiline string delimiter state (`"""` or `'''`) across `line`.
+fn advance_multiline(line: &str, state: &mut Option<&'static str>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(delim) = *state {
+            if delim == "\"\"\"" && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if line[i..].starts_with(delim) {
+                *state = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+        } else {
+            if bytes[i] == b'#' {
+                break;
+            }
+            if line[i..].starts_with("\"\"\"") {
+                *state = Some("\"\"\"");
+                i += 3;
+                continue;
+            }
+            if line[i..].starts_with("'''") {
+                *state = Some("'''");
+                i += 3;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            i += 1;
+        }
+    }
 }
 
 /// `text` with one key set or removed.
@@ -433,7 +490,8 @@ fn with_key(text: &str, key: &[&str], value: Option<toml_edit::Value>) -> io::Re
         ([name], Some(value)) => {
             if !doc.contains_key(name)
                 && let Some(enabled) = enable_commented(&text, name, &value)
-                && let Ok(parsed) = enabled.parse()
+                && let Ok(parsed) = enabled.parse::<toml_edit::DocumentMut>()
+                && parsed.contains_key(name)
             {
                 doc = parsed;
             } else {
@@ -443,7 +501,8 @@ fn with_key(text: &str, key: &[&str], value: Option<toml_edit::Value>) -> io::Re
         ([name], None) => {
             // Commenting the line out keeps the explanation above it.
             if let Some(disabled) = disable_line(&text, name)
-                && let Ok(parsed) = disabled.parse()
+                && let Ok(parsed) = disabled.parse::<toml_edit::DocumentMut>()
+                && !parsed.contains_key(name)
             {
                 doc = parsed;
             } else {
@@ -451,16 +510,29 @@ fn with_key(text: &str, key: &[&str], value: Option<toml_edit::Value>) -> io::Re
             }
         }
         ([table, name], Some(value)) => {
-            if !doc.contains_table(table)
+            let has_table_like = doc
+                .get(table)
+                .and_then(toml_edit::Item::as_table_like)
+                .is_some();
+            if !has_table_like
                 && let Some(enabled) = enable_table(&text, table, name, &value)
-                && let Ok(parsed) = enabled.parse()
+                && let Ok(parsed) = enabled.parse::<toml_edit::DocumentMut>()
+                && parsed
+                    .get(table)
+                    .and_then(toml_edit::Item::as_table_like)
+                    .is_some_and(|t| t.contains_key(name))
             {
                 doc = parsed;
             } else {
-                if !doc.contains_table(table) {
+                if !has_table_like {
                     doc[*table] = toml_edit::table();
                 }
-                doc[*table][*name] = toml_edit::Item::Value(value);
+                if let Some(t) = doc
+                    .get_mut(table)
+                    .and_then(toml_edit::Item::as_table_like_mut)
+                {
+                    t.insert(name, toml_edit::Item::Value(value));
+                }
             }
         }
         ([table, name], None) => {
@@ -481,23 +553,27 @@ fn with_key(text: &str, key: &[&str], value: Option<toml_edit::Value>) -> io::Re
 fn enable_commented(text: &str, key: &str, value: &toml_edit::Value) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut found = false;
+    let mut multiline = None;
     for line in text.split_inclusive('\n') {
+        let inside = multiline.is_some();
         let trimmed = line.trim_start();
-        if !found && trimmed.starts_with('[') {
+        if !inside && !found && trimmed.starts_with('[') {
             // Past the top-level keys: a line further down belongs to a table.
             return None;
         }
-        let commented = trimmed
-            .strip_prefix('#')
-            .map(str::trim_start)
-            .and_then(|rest| rest.strip_prefix(key))
-            .is_some_and(|rest| rest.trim_start().starts_with('='));
+        let commented = !inside
+            && trimmed
+                .strip_prefix('#')
+                .map(str::trim_start)
+                .and_then(|rest| rest.strip_prefix(key))
+                .is_some_and(|rest| rest.trim_start().starts_with('='));
         if !found && commented {
             out.push_str(&format!("{key} = {}\n", value.to_string().trim()));
             found = true;
         } else {
             out.push_str(line);
         }
+        advance_multiline(line, &mut multiline);
     }
     found.then_some(out)
 }
@@ -508,11 +584,14 @@ fn enable_table(text: &str, table: &str, name: &str, value: &toml_edit::Value) -
     let header = format!("[{table}]");
     let mut out = String::with_capacity(text.len() + 64);
     let mut found = false;
+    let mut multiline = None;
     for line in text.split_inclusive('\n') {
-        let commented = line
-            .trim_start()
-            .strip_prefix('#')
-            .is_some_and(|rest| rest.trim() == header);
+        let inside = multiline.is_some();
+        let commented = !inside
+            && line
+                .trim_start()
+                .strip_prefix('#')
+                .is_some_and(|rest| rest.trim() == header);
         if !found && commented {
             let key = toml_edit::Key::new(name);
             out.push_str(&format!(
@@ -524,6 +603,7 @@ fn enable_table(text: &str, table: &str, name: &str, value: &toml_edit::Value) -
         } else {
             out.push_str(line);
         }
+        advance_multiline(line, &mut multiline);
     }
     found.then_some(out)
 }
@@ -532,14 +612,17 @@ fn enable_table(text: &str, table: &str, name: &str, value: &toml_edit::Value) -
 fn disable_line(text: &str, key: &str) -> Option<String> {
     let mut out = String::with_capacity(text.len() + 2);
     let mut found = false;
+    let mut multiline = None;
     for line in text.split_inclusive('\n') {
+        let inside = multiline.is_some();
         let trimmed = line.trim_start();
-        if !found && trimmed.starts_with('[') {
+        if !inside && !found && trimmed.starts_with('[') {
             return None;
         }
-        let set = trimmed
-            .strip_prefix(key)
-            .is_some_and(|rest| rest.trim_start().starts_with('='));
+        let set = !inside
+            && trimmed
+                .strip_prefix(key)
+                .is_some_and(|rest| rest.trim_start().starts_with('='));
         if !found && set {
             out.push_str("# ");
             out.push_str(trimmed);
@@ -547,6 +630,7 @@ fn disable_line(text: &str, key: &str) -> Option<String> {
         } else {
             out.push_str(line);
         }
+        advance_multiline(line, &mut multiline);
     }
     found.then_some(out)
 }

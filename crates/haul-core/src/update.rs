@@ -2,12 +2,19 @@
 //! this build, with what the desktop app needs to install it (its setup
 //! program, whose download is checked against the digest GitHub gives).
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncWriteExt, BufWriter};
 
 use crate::hosts::Http;
+
+/// Upper bound on a downloaded installer size (256 MiB).
+const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Where releases are published: the repository this build came from.
 pub const REPOSITORY: &str = "lordsilver/haul";
@@ -68,15 +75,43 @@ struct ReleaseAsset {
     digest: Option<String>,
 }
 
-/// `a.b.c` as numbers, a leading `v` and anything after `-` or `+` left out.
-fn version(v: &str) -> Option<(u64, u64, u64)> {
-    let core = v.trim().trim_start_matches('v').split(['-', '+']).next()?;
-    let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
-    Some((
-        parts.next()??,
-        parts.next().flatten().unwrap_or(0),
-        parts.next().flatten().unwrap_or(0),
-    ))
+/// `a.b.c` as `(major, minor, patch, stable)`, a leading `v` stripped.
+/// Prereleases (`-rc.1`, etc.) sort below the matching stable release, and
+/// malformed numeric components return `None`.
+fn version(v: &str) -> Option<(u64, u64, u64, bool)> {
+    let trimmed = v.trim().trim_start_matches('v');
+    let without_build = trimmed.split('+').next()?;
+    let (core, pre) = match without_build.split_once('-') {
+        Some((c, p)) => (c, !p.is_empty()),
+        None => (without_build, false),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = match parts.next() {
+        Some(p) => p.parse::<u64>().ok()?,
+        None => 0,
+    };
+    let patch = match parts.next() {
+        Some(p) => p.parse::<u64>().ok()?,
+        None => 0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, !pre))
+}
+
+fn allowed_installer_url(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url) else {
+        return false;
+    };
+    if u.scheme() == "https" {
+        return true;
+    }
+    u.scheme() == "http"
+        && u.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]"
+        })
 }
 
 /// Whether release `tag` is newer than `current`.
@@ -91,13 +126,14 @@ pub async fn latest(http: &Http, api: &str, current: &str) -> Result<Option<Upda
         .client
         .get(format!("{api}/repos/{REPOSITORY}/releases/latest"))
         .header("Accept", "application/vnd.github+json")
+        .timeout(Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
     if !r.status().is_success() {
         return Err(format!("GitHub answered {}", r.status()));
     }
-    let release: Release = r.json().await.map_err(|e| e.to_string())?;
+    let release: Release = r.json().await.map_err(|e| e.without_url().to_string())?;
     if release.draft || release.prerelease || !newer(&release.tag_name, current) {
         return Ok(None);
     }
@@ -106,11 +142,13 @@ pub async fn latest(http: &Http, api: &str, current: &str) -> Result<Option<Upda
         .iter()
         .find(|a| a.name.ends_with("-setup.exe") && a.name.contains("windows"))
         .and_then(|a| {
-            Some(Asset {
-                name: a.name.clone(),
-                url: a.browser_download_url.clone(),
-                sha256: sha256_of(a.digest.as_deref()?)?,
-            })
+            allowed_installer_url(&a.browser_download_url).then(|| {
+                Some(Asset {
+                    name: a.name.clone(),
+                    url: a.browser_download_url.clone(),
+                    sha256: sha256_of(a.digest.as_deref()?)?,
+                })
+            })?
         });
     Ok(Some(Update {
         version: release.tag_name.trim_start_matches('v').to_string(),
@@ -138,6 +176,7 @@ fn sha256_of(digest: &str) -> Option<String> {
 }
 
 /// Whether `bytes` are what the hexadecimal SHA-256 `want` says.
+#[cfg(test)]
 fn matches_sha256(bytes: &[u8], want: &str) -> bool {
     crate::hosts::to_hex(&Sha256::digest(bytes)) == want
 }
@@ -148,25 +187,69 @@ pub async fn fetch_installer(http: &Http, update: &Update, dir: &Path) -> Result
     let Some(installer) = &update.installer else {
         return Err("this release has no setup program to install".into());
     };
-    let bytes = http
-        .client
-        .get(&installer.url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?
-        .bytes()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !matches_sha256(&bytes, &installer.sha256) {
-        return Err(format!("{} does not match its checksum", installer.name));
+    if !allowed_installer_url(&installer.url) {
+        return Err("refusing non-HTTPS installer URL".into());
     }
     tokio::fs::create_dir_all(dir)
         .await
         .map_err(|e| e.to_string())?;
     // The name as GitHub sent it, made a plain file name in `dir`.
     let path = dir.join(crate::paths::safe(&installer.name));
-    tokio::fs::write(&path, &bytes)
+    let mut tmp_os = path.as_os_str().to_owned();
+    tmp_os.push(".tmp");
+    let tmp = PathBuf::from(tmp_os);
+
+    let mut resp = http
+        .client
+        .get(&installer.url)
+        .timeout(Duration::from_secs(600))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.without_url().to_string())?;
+    let file = tokio::fs::File::create(&tmp)
+        .await
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut written = 0u64;
+    let download: Result<(), String> = async {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
+            written = written.saturating_add(chunk.len() as u64);
+            if written > MAX_INSTALLER_BYTES {
+                return Err(format!(
+                    "{} exceeds the installer size limit",
+                    installer.name
+                ));
+            }
+            hasher.update(&chunk);
+            writer
+                .write_all(&chunk)
+                .await
+                .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        }
+        writer
+            .flush()
+            .await
+            .map_err(|e| format!("{}: {e}", tmp.display()))?;
+        Ok(())
+    }
+    .await;
+    drop(writer);
+    if let Err(e) = download {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e);
+    }
+    let got = crate::hosts::to_hex(&hasher.finalize());
+    if got != installer.sha256 {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("{} does not match its checksum", installer.name));
+    }
+    tokio::fs::rename(&tmp, &path)
         .await
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(path)
@@ -194,6 +277,8 @@ mod tests {
         assert!(!newer("v0.15.3", "0.15.3"));
         assert!(!newer("v0.15.2", "0.15.3"));
         assert!(!newer("nightly", "0.15.3"));
+        assert!(!newer("v1.bad.3", "0.15.3"));
+        assert!(newer("v0.15.4", "0.15.4-rc.1"));
         assert!(newer("v0.16", "0.15.9"));
     }
 

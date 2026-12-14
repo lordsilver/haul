@@ -42,12 +42,17 @@ impl Server {
     /// The proxy address for this server with the service's credentials:
     /// port 1080, unless the host name carries a port of its own.
     pub fn proxy(&self, user: &str, password: &str) -> String {
-        let port = if self.host.contains(':') { "" } else { ":1080" };
+        let host = if self.host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{}]:1080", self.host)
+        } else if self.host.contains(':') {
+            self.host.clone()
+        } else {
+            format!("{}:1080", self.host)
+        };
         format!(
-            "socks5://{}:{}@{}{port}",
+            "socks5://{}:{}@{host}",
             utf8_percent_encode(user, USERINFO),
             utf8_percent_encode(password, USERINFO),
-            self.host
         )
     }
 }
@@ -82,17 +87,30 @@ pub async fn nordvpn_servers(
 ) -> Result<Vec<Server>, String> {
     let url =
         format!("{api}/v1/servers?limit=1000&filters[servers_technologies][identifier]=socks");
-    let list: Vec<NordServer> = http
+    let resp = http
         .get(url)
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| format!("NordVPN's server list: {}", e.without_url()))?
+        .map_err(|e| format!("NordVPN's server list: {}", e.without_url()))?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "NordVPN's server list: HTTP {}",
+            resp.status().as_u16()
+        ));
+    }
+    let list: Vec<NordServer> = resp
         .json()
         .await
         .map_err(|e| format!("NordVPN's server list: {}", e.without_url()))?;
     let mut servers: Vec<Server> = list
         .into_iter()
+        .filter(|s| {
+            !s.hostname.is_empty()
+                && !s.hostname.bytes().any(|b| {
+                    b <= b' ' || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')
+                })
+        })
         .filter_map(|s| {
             let place = s.locations.into_iter().next()?;
             Some(Server {
@@ -104,7 +122,7 @@ pub async fn nordvpn_servers(
             })
         })
         .collect();
-    servers.sort_by_key(|s| (s.load, s.host.clone()));
+    servers.sort_by(|a, b| a.load.cmp(&b.load).then_with(|| a.host.cmp(&b.host)));
     Ok(servers)
 }
 
@@ -173,6 +191,9 @@ pub async fn nordvpn_check(api: &str, proxy: &str, user_agent: &str) -> Checked 
             };
         }
     };
+    if !response.status().is_success() {
+        return Checked::Down(format!("HTTP {}", response.status().as_u16()));
+    }
     match response.json::<Insights>().await {
         Ok(i) if i.protected => Checked::Works(i.ip),
         Ok(i) => Checked::Down(format!("NordVPN does not call {} protected", i.ip)),

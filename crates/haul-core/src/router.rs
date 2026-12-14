@@ -10,7 +10,11 @@
 //! with another address. A command of the user's own covers any other
 //! router.
 
-use std::{net::Ipv4Addr, sync::LazyLock, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr},
+    sync::LazyLock,
+    time::Duration,
+};
 
 use regex::Regex;
 use serde::Serialize;
@@ -38,14 +42,60 @@ pub struct Router {
 
 static MODEL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)<modelName>([^<]*)</modelName>").unwrap());
-static SERVICE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?s)<service>\s*<serviceType>([^<]*)</serviceType>.*?<controlURL>([^<]*)</controlURL>",
-    )
-    .unwrap()
-});
+static SERVICE_TYPE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<serviceType>([^<]*)</serviceType>").unwrap());
+static CONTROL_URL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<controlURL>([^<]*)</controlURL>").unwrap());
 static LOCATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?im)^location:\s*(\S+)").unwrap());
+static DIGEST_PARAM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b([a-z0-9_-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^,\s]+))"#).unwrap()
+});
+
+/// Parses `<service>` blocks without ever bridging across `</service>`.
+fn parse_services(xml: &str) -> Vec<(String, String)> {
+    xml.split("</service>")
+        .filter_map(|chunk| {
+            let start = chunk.rfind("<service>")?;
+            let block = &chunk[start..];
+            let kind = SERVICE_TYPE.captures(block)?[1].trim().to_string();
+            let control = CONTROL_URL.captures(block)?[1].trim().to_string();
+            Some((kind, control))
+        })
+        .collect()
+}
+
+fn same_origin(base: &url::Url, target: &url::Url) -> bool {
+    base.scheme() == target.scheme()
+        && base.host() == target.host()
+        && base.port_or_known_default() == target.port_or_known_default()
+}
+
+fn is_lan_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn valid_ssdp_location(place: &str, peer: IpAddr) -> bool {
+    if !is_lan_ip(peer) {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(place) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4) == peer,
+        Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6) == peer,
+        _ => false,
+    }
+}
 
 /// Where a FRITZ!Box describes itself when nothing answers the search.
 const FRITZ: [&str; 2] = [
@@ -86,11 +136,11 @@ async fn search() -> Vec<String> {
     let mut found = Vec::new();
     let mut buf = [0u8; 2048];
     let until = tokio::time::Instant::now() + Duration::from_secs(2);
-    while let Ok(Ok((n, _))) = tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
+    while let Ok(Ok((n, peer))) = tokio::time::timeout_at(until, socket.recv_from(&mut buf)).await {
         let answer = String::from_utf8_lossy(&buf[..n]);
         if let Some(c) = LOCATION.captures(&answer) {
             let place = c[1].to_string();
-            if !found.contains(&place) {
+            if valid_ssdp_location(&place, peer.ip()) && !found.contains(&place) {
                 found.push(place);
             }
         }
@@ -100,20 +150,24 @@ async fn search() -> Vec<String> {
 
 /// The router a description at `place` is, when it has a WAN connection.
 async fn describe(http: &crate::hosts::Client, place: &str) -> Option<Router> {
-    let text = http
+    let r = http
         .get(place)
         .timeout(Duration::from_secs(5))
         .send()
         .await
-        .ok()?
-        .text()
-        .await
         .ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let text = r.text().await.ok()?;
     let base = url::Url::parse(place).ok()?;
-    let (service, control) = SERVICE.captures_iter(&text).find_map(|c| {
-        let kind = c[1].to_string();
+    let (service, control) = parse_services(&text).into_iter().find_map(|(kind, ctrl)| {
         let wan = kind.contains(":WANIPConnection:") || kind.contains(":WANPPPConnection:");
-        wan.then(|| (kind, base.join(c[2].trim()).ok().map(|u| u.to_string())))
+        if !wan {
+            return None;
+        }
+        let target = base.join(&ctrl).ok()?;
+        same_origin(&base, &target).then(|| (kind, target.to_string()))
     })?;
     let models: Vec<&str> = MODEL
         .captures_iter(&text)
@@ -127,17 +181,36 @@ async fn describe(http: &crate::hosts::Client, place: &str) -> Option<Router> {
         .min_by_key(|m| m.len())
         .map_or("Router", |m| m)
         .to_string();
-    let tr064 = base.join("/tr64desc.xml").ok().map(|u| u.to_string());
+    let tr064 = base
+        .join("/tr64desc.xml")
+        .ok()
+        .filter(|u| same_origin(&base, u))
+        .map(|u| u.to_string());
     Some(Router {
         model,
         service,
-        control: control?,
+        control,
         tr064,
         upnp_refused: false,
     })
 }
 
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn envelope(service: &str, action: &str) -> String {
+    let service = xml_escape(service);
     format!(
         r#"<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:{action} xmlns:u="{service}"/></s:Body></s:Envelope>"#
     )
@@ -259,16 +332,27 @@ where
 {
     // The line goes down first; asking at once would see the old address.
     tokio::time::sleep(Duration::from_secs(3)).await;
-    let until = tokio::time::Instant::now() + BACK_WITHIN;
+    let started = tokio::time::Instant::now();
+    let grace = started + Duration::from_secs(5);
+    let until = started + BACK_WITHIN;
+    let mut seen_down = false;
     while tokio::time::Instant::now() < until {
-        if let (true, Some(now)) = check().await {
-            return if Some(&now) == before.as_ref() {
-                Err(RedialError::SameAddress(format!(
-                    "the line came back with the same address ({now}): this line keeps it"
-                )))
-            } else {
-                Ok(now)
-            };
+        match check().await {
+            (true, Some(now)) => {
+                if Some(&now) != before.as_ref() {
+                    return Ok(now);
+                }
+                // Some routers take >3s to tear down PPPoE after ForceTermination;
+                // wait out a short grace window if we haven't seen a disconnect yet.
+                if seen_down || tokio::time::Instant::now() >= grace {
+                    return Err(RedialError::SameAddress(format!(
+                        "the line came back with the same address ({now}): this line keeps it"
+                    )));
+                }
+            }
+            _ => {
+                seen_down = true;
+            }
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -284,20 +368,18 @@ async fn tr064_redial(
     user: &str,
     password: &str,
 ) -> Result<(), String> {
-    let text = http
+    let r = http
         .get(desc)
         .timeout(Duration::from_secs(5))
         .send()
         .await
-        .map_err(|e| e.without_url().to_string())?
-        .text()
-        .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
+    if !r.status().is_success() {
+        return Err(format!("HTTP {}", r.status().as_u16()));
+    }
+    let text = r.text().await.map_err(|e| e.to_string())?;
     let base = url::Url::parse(desc).map_err(|e| e.to_string())?;
-    let services: Vec<(String, String)> = SERVICE
-        .captures_iter(&text)
-        .map(|c| (c[1].to_string(), c[2].trim().to_string()))
-        .collect();
+    let services = parse_services(&text);
     let (service, control) = services
         .iter()
         .find(|(t, _)| t.contains(":WANPPPConnection:"))
@@ -308,6 +390,9 @@ async fn tr064_redial(
         })
         .ok_or("no WAN connection service")?;
     let url = base.join(control).map_err(|e| e.to_string())?;
+    if !same_origin(&base, &url) {
+        return Err("refusing cross-origin TR-064 control URL".into());
+    }
     let body = envelope(service, "ForceTermination");
     let send = |auth: Option<String>| {
         let mut req = http
@@ -329,7 +414,11 @@ async fn tr064_redial(
             .and_then(|v| v.to_str().ok())
             .ok_or("no login challenge")?
             .to_string();
-        let auth = digest(&challenge, user, password, "POST", url.path())
+        let req_uri = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => url.path().to_string(),
+        };
+        let auth = digest(&challenge, user, password, "POST", &req_uri)
             .ok_or("an unknown login challenge")?;
         send(Some(auth))
             .await
@@ -353,17 +442,37 @@ async fn tr064_redial(
     }
 }
 
-/// An HTTP Digest answer (RFC 7616, MD5, `qop=auth`) to `challenge`.
+fn quote_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// An HTTP Digest answer (RFC 2617 / RFC 7616, MD5) to `challenge`.
 fn digest(challenge: &str, user: &str, password: &str, method: &str, uri: &str) -> Option<String> {
     use md5::{Digest as _, Md5};
-    let part = |name: &str| {
-        Regex::new(&format!(r#"(?i)\b{name}="?([^",]+)"?"#))
-            .ok()?
-            .captures(challenge)
-            .map(|c| c[1].to_string())
+    let rest = challenge.trim_start();
+    if !rest
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("digest "))
+    {
+        return None;
+    }
+    let params = &rest[7..];
+    let part = |wanted: &str| -> Option<String> {
+        DIGEST_PARAM.captures_iter(params).find_map(|c| {
+            if !c[1].eq_ignore_ascii_case(wanted) {
+                return None;
+            }
+            if let Some(quoted) = c.get(2) {
+                Some(quoted.as_str().replace("\\\"", "\"").replace("\\\\", "\\"))
+            } else {
+                c.get(3).map(|m| m.as_str().to_string())
+            }
+        })
     };
     let realm = part("realm")?;
     let nonce = part("nonce")?;
+    let qop = part("qop");
+    let opaque = part("opaque");
     let hex = |s: String| -> String {
         Md5::digest(s.as_bytes())
             .iter()
@@ -372,12 +481,31 @@ fn digest(challenge: &str, user: &str, password: &str, method: &str, uri: &str) 
     };
     let ha1 = hex(format!("{user}:{realm}:{password}"));
     let ha2 = hex(format!("{method}:{uri}"));
-    let cnonce = format!("{:016x}", uuid::Uuid::new_v4().as_u128() as u64);
-    let nc = "00000001";
-    let response = hex(format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}"));
-    Some(format!(
-        r#"Digest username="{user}", realm="{realm}", nonce="{nonce}", uri="{uri}", qop=auth, nc={nc}, cnonce="{cnonce}", response="{response}", algorithm=MD5"#
-    ))
+    let use_qop_auth = qop
+        .as_deref()
+        .is_some_and(|q| q.split(',').any(|t| t.trim().eq_ignore_ascii_case("auth")));
+    let mut out = format!(
+        r#"Digest username="{}", realm="{}", nonce="{}", uri="{}""#,
+        quote_escape(user),
+        quote_escape(&realm),
+        quote_escape(&nonce),
+        quote_escape(uri),
+    );
+    if use_qop_auth {
+        let cnonce = format!("{:016x}", uuid::Uuid::new_v4().as_u128() as u64);
+        let nc = "00000001";
+        let response = hex(format!("{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}"));
+        out.push_str(&format!(
+            r#", qop=auth, nc={nc}, cnonce="{cnonce}", response="{response}", algorithm=MD5"#
+        ));
+    } else {
+        let response = hex(format!("{ha1}:{nonce}:{ha2}"));
+        out.push_str(&format!(r#", response="{response}", algorithm=MD5"#));
+    }
+    if let Some(opaque) = opaque {
+        out.push_str(&format!(r#", opaque="{}""#, quote_escape(&opaque)));
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -435,12 +563,21 @@ mod tests {
             <service><serviceType>urn:schemas-upnp-org:service:WANCommonInterfaceConfig:1</serviceType><controlURL>/igdupnp/control/WANCommonIFC1</controlURL></service>
             <service><serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</serviceType><controlURL>/igdupnp/control/WANIPConn1</controlURL></service>
             </device></device></root>"#;
-        let found: Vec<(String, String)> = SERVICE
-            .captures_iter(desc)
-            .map(|c| (c[1].to_string(), c[2].to_string()))
-            .collect();
+        let found = parse_services(desc);
         assert_eq!(found.len(), 2);
         assert_eq!(found[1].1, "/igdupnp/control/WANIPConn1");
+        assert!(valid_ssdp_location(
+            "http://192.168.178.1:49000/igddesc.xml",
+            IpAddr::V4(Ipv4Addr::new(192, 168, 178, 1))
+        ));
+        assert!(!valid_ssdp_location(
+            "http://127.0.0.1:8765/api/state",
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))
+        ));
+        assert!(!valid_ssdp_location(
+            "http://attacker.example/igddesc.xml",
+            IpAddr::V4(Ipv4Addr::new(192, 168, 178, 1))
+        ));
     }
 
     #[tokio::test]

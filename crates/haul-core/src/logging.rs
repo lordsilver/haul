@@ -137,7 +137,9 @@ impl<S: Subscriber> Layer<S> for HistoryLayer {
     fn on_event(&self, event: &Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
         let mut fields = Fields::default();
         event.record(&mut fields);
-        let Some(item) = fields.item else { return };
+        let Some(item) = fields.item.filter(|s| !s.is_empty()) else {
+            return;
+        };
         remember(
             item,
             Moment {
@@ -253,6 +255,7 @@ struct Rotating {
     path: PathBuf,
     file: Option<File>,
     written: u64,
+    next_rotate: u64,
 }
 
 impl Rotating {
@@ -266,32 +269,54 @@ impl Rotating {
             path,
             file: Some(file),
             written,
+            next_rotate: ROTATE_AT,
         })
+    }
+
+    fn reopen_append(&mut self) {
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            self.written = file.metadata().map_or(self.written, |m| m.len());
+            self.file = Some(file);
+        }
     }
 
     fn rotate(&mut self) {
         self.file = None;
-        rotate_files(&self.path);
-        self.file = File::create(&self.path).ok();
-        self.written = 0;
+        if rotate_files(&self.path) {
+            self.file = File::create(&self.path).ok();
+            self.written = 0;
+            self.next_rotate = ROTATE_AT;
+        } else {
+            // Another process (e.g. antivirus or viewer on Windows) holds
+            // `haul.log`: keep appending without truncating and retry later.
+            self.reopen_append();
+            self.next_rotate = self.written.saturating_add(1024 * 1024);
+        }
     }
 }
 
 /// `haul.log` becomes `haul.1.log`, `haul.1.log` becomes `haul.2.log`…, and
-/// the oldest beyond [`KEEP`] goes.
-fn rotate_files(path: &Path) {
+/// the oldest beyond [`KEEP`] goes. Returns whether `path` was moved aside.
+fn rotate_files(path: &Path) -> bool {
     let numbered = |n: usize| path.with_extension(format!("{n}.log"));
     let _ = std::fs::remove_file(numbered(KEEP));
     for n in (1..KEEP).rev() {
         let _ = std::fs::rename(numbered(n), numbered(n + 1));
     }
-    let _ = std::fs::rename(path, numbered(1));
+    std::fs::rename(path, numbered(1)).is_ok()
 }
 
 impl Write for Rotating {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.written + buf.len() as u64 > ROTATE_AT && self.written > 0 {
+        if self.written + buf.len() as u64 > self.next_rotate && self.written > 0 {
             self.rotate();
+        }
+        if self.file.is_none() {
+            self.reopen_append();
         }
         let Some(file) = self.file.as_mut() else {
             return Ok(buf.len());

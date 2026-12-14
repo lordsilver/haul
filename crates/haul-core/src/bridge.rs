@@ -16,8 +16,15 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
+    sync::Semaphore,
 };
 use tokio_socks::tcp::Socks5Stream;
+use tokio_util::sync::CancellationToken;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONCURRENT: usize = 256;
+const MAX_CONNECT_HEADERS: usize = 64;
+const MAX_HEADER_LINE: u64 = 4096;
 
 #[derive(Debug)]
 enum Kind {
@@ -59,7 +66,7 @@ impl Upstream {
                 .decode_utf8_lossy()
                 .into_owned()
         };
-        let auth = (!url.username().is_empty()).then(|| {
+        let auth = (!url.username().is_empty() || url.password().is_some()).then(|| {
             (
                 decode(url.username()),
                 decode(url.password().unwrap_or_default()),
@@ -79,6 +86,13 @@ impl Upstream {
 pub struct Bridge {
     addr: SocketAddr,
     upstream: Arc<RwLock<Option<Arc<Upstream>>>>,
+    shutdown: CancellationToken,
+}
+
+impl Drop for Bridge {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
 }
 
 impl Bridge {
@@ -91,9 +105,17 @@ impl Bridge {
         let listener = TcpListener::from_std(std_listener)?;
         let upstream: Arc<RwLock<Option<Arc<Upstream>>>> = Arc::new(RwLock::new(None));
         let current = upstream.clone();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT));
         tokio::spawn(async move {
             loop {
-                let client = match listener.accept().await {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return,
+                    res = listener.accept() => res,
+                };
+                let client = match accepted {
                     Ok((client, _)) => client,
                     Err(e) => {
                         // Out of file handles, say: give the system a moment
@@ -106,14 +128,23 @@ impl Bridge {
                 let up = crate::lock::read(&current).clone();
                 // Without a proxy there is nowhere to go: drop the connection.
                 let Some(up) = up else { continue };
+                let Ok(permit) = slots.clone().try_acquire_owned() else {
+                    tracing::debug!("bridge: connection cap reached");
+                    continue;
+                };
                 tokio::spawn(async move {
+                    let _permit = permit;
                     if let Err(e) = serve(client, &up).await {
                         tracing::debug!("bridge connection: {e}");
                     }
                 });
             }
         });
-        Ok(Self { addr, upstream })
+        Ok(Self {
+            addr,
+            upstream,
+            shutdown,
+        })
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -134,66 +165,119 @@ fn reply(code: u8) -> [u8; 10] {
     [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
 }
 
-async fn serve(mut client: TcpStream, upstream: &Upstream) -> io::Result<()> {
-    let mut head = [0u8; 2];
-    client.read_exact(&mut head).await?;
-    if head[0] != 5 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "not SOCKS5"));
-    }
-    let mut methods = vec![0u8; head[1] as usize];
-    client.read_exact(&mut methods).await?;
-    if !methods.contains(&0) {
-        client.write_all(&[5, 0xff]).await?;
-        return Ok(());
-    }
-    client.write_all(&[5, 0]).await?;
+fn valid_domain(host: &str) -> bool {
+    !host.is_empty()
+        && !host.bytes().any(|b| {
+            b <= b' ' || b == 0x7f || matches!(b, b':' | b'/' | b'\\' | b'@' | b'?' | b'#')
+        })
+}
 
-    let mut req = [0u8; 4];
-    client.read_exact(&mut req).await?;
-    let host = match req[3] {
-        1 => {
-            let mut a = [0u8; 4];
-            client.read_exact(&mut a).await?;
-            Ipv4Addr::from(a).to_string()
+async fn serve(mut client: TcpStream, upstream: &Upstream) -> io::Result<()> {
+    let _ = client.set_nodelay(true);
+    let handshake = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let mut head = [0u8; 2];
+        client.read_exact(&mut head).await?;
+        if head[0] != 5 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not SOCKS5"));
         }
-        3 => {
-            let mut len = [0u8; 1];
-            client.read_exact(&mut len).await?;
-            let mut name = vec![0u8; len[0] as usize];
-            client.read_exact(&mut name).await?;
-            String::from_utf8_lossy(&name).into_owned()
+        let mut methods = vec![0u8; head[1] as usize];
+        client.read_exact(&mut methods).await?;
+        if !methods.contains(&0) {
+            client.write_all(&[5, 0xff]).await?;
+            return Ok(None);
         }
-        4 => {
-            let mut a = [0u8; 16];
-            client.read_exact(&mut a).await?;
-            Ipv6Addr::from(a).to_string()
+        client.write_all(&[5, 0]).await?;
+
+        let mut req = [0u8; 4];
+        client.read_exact(&mut req).await?;
+        if req[0] != 5 || req[2] != 0 {
+            client.write_all(&reply(1)).await?;
+            return Ok(None);
         }
-        _ => {
-            client.write_all(&reply(8)).await?;
-            return Ok(());
+        let host = match req[3] {
+            1 => {
+                let mut a = [0u8; 4];
+                client.read_exact(&mut a).await?;
+                Ipv4Addr::from(a).to_string()
+            }
+            3 => {
+                let mut len = [0u8; 1];
+                client.read_exact(&mut len).await?;
+                let mut name = vec![0u8; len[0] as usize];
+                client.read_exact(&mut name).await?;
+                let domain = String::from_utf8(name)
+                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 host"))?;
+                if !valid_domain(&domain) {
+                    client.write_all(&reply(1)).await?;
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid domain"));
+                }
+                domain
+            }
+            4 => {
+                let mut a = [0u8; 16];
+                client.read_exact(&mut a).await?;
+                Ipv6Addr::from(a).to_string()
+            }
+            _ => {
+                client.write_all(&reply(8)).await?;
+                return Ok(None);
+            }
+        };
+        let mut port = [0u8; 2];
+        client.read_exact(&mut port).await?;
+        let port = u16::from_be_bytes(port);
+        if req[1] != 1 {
+            // Only CONNECT; browsers need nothing else.
+            client.write_all(&reply(7)).await?;
+            return Ok(None);
         }
-    };
-    let mut port = [0u8; 2];
-    client.read_exact(&mut port).await?;
-    let port = u16::from_be_bytes(port);
-    if req[1] != 1 {
-        // Only CONNECT; browsers need nothing else.
-        client.write_all(&reply(7)).await?;
+        Ok(Some((host, port)))
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SOCKS5 handshake timed out"))??;
+    let Some((host, port)) = handshake else {
         return Ok(());
-    }
-    let mut remote = match connect(upstream, &host, port).await {
-        Ok(s) => s,
-        Err(e) => {
-            client.write_all(&reply(5)).await?;
-            return Err(e);
-        }
     };
+    let (mut remote, leftover) =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, connect(upstream, &host, port)).await {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(e)) => {
+                let _ = client.write_all(&reply(5)).await;
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = client.write_all(&reply(4)).await;
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "upstream proxy connect timed out",
+                ));
+            }
+        };
+    let _ = remote.set_nodelay(true);
     client.write_all(&REPLY_OK).await?;
+    if !leftover.is_empty() {
+        client.write_all(&leftover).await?;
+    }
     tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
     Ok(())
 }
 
-async fn connect(up: &Upstream, host: &str, port: u16) -> io::Result<TcpStream> {
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    out: &mut String,
+) -> io::Result<usize> {
+    out.clear();
+    let n = reader.take(MAX_HEADER_LINE).read_line(out).await?;
+    if n as u64 >= MAX_HEADER_LINE && !out.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "proxy response header line too long",
+        ));
+    }
+    Ok(n)
+}
+
+async fn connect(up: &Upstream, host: &str, port: u16) -> io::Result<(TcpStream, Vec<u8>)> {
     match up.kind {
         Kind::Socks5 => {
             let proxy = (up.host.as_str(), up.port);
@@ -205,7 +289,7 @@ async fn connect(up: &Upstream, host: &str, port: u16) -> io::Result<TcpStream> 
                 None => Socks5Stream::connect(proxy, target).await,
             };
             stream
-                .map(Socks5Stream::into_inner)
+                .map(|s| (Socks5Stream::into_inner(s), Vec::new()))
                 .map_err(io::Error::other)
         }
         Kind::Http => {
@@ -226,21 +310,32 @@ async fn connect(up: &Upstream, host: &str, port: u16) -> io::Result<TcpStream> 
             s.write_all(req.as_bytes()).await?;
             let mut reader = BufReader::new(s);
             let mut status = String::new();
-            reader.read_line(&mut status).await?;
+            read_bounded_line(&mut reader, &mut status).await?;
             if status.split_whitespace().nth(1) != Some("200") {
                 return Err(io::Error::other(format!(
                     "proxy refused CONNECT: {}",
                     status.trim()
                 )));
             }
+            let mut line = String::new();
+            let mut headers = 0;
             loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).await? == 0 || line == "\r\n" || line == "\n" {
+                headers += 1;
+                if headers > MAX_CONNECT_HEADERS {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "proxy sent too many CONNECT response headers",
+                    ));
+                }
+                if read_bounded_line(&mut reader, &mut line).await? == 0
+                    || line == "\r\n"
+                    || line == "\n"
+                {
                     break;
                 }
             }
-            // A proxy speaks only after the client does, so nothing is buffered.
-            Ok(reader.into_inner())
+            let leftover = reader.buffer().to_vec();
+            Ok((reader.into_inner(), leftover))
         }
     }
 }
@@ -345,5 +440,8 @@ mod tests {
                 .is_none()
         );
         assert!(Upstream::parse("socks4://proxy.example:1080").is_err());
+        assert!(valid_domain("echo.test"));
+        assert!(!valid_domain("echo.test\r\nX-Injected: 1"));
+        assert!(!valid_domain("echo.test:443"));
     }
 }
