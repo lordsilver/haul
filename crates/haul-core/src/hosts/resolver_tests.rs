@@ -2187,3 +2187,105 @@ async fn generic_escalates_when_the_solver_cannot_clear_a_check() {
         Err(ResolveError::NeedsUser(Need::Check, _))
     ));
 }
+
+/// A check that asks for a press, not a checkbox: a button standing where
+/// the control would be. The page announces itself with an interactiveBegin
+/// of its own and reloads from the button's press; the solver must rank the
+/// button as the prompt, press it where the check stands — the main document
+/// itself, no frame having opened — and let the reload carry the clearance
+/// back, the same hand-off a checkbox gets. Drop the button from the ranking
+/// or the press from the page realm and the reload never comes, the rounds
+/// run out, and the resolve escalates to a person instead of returning the
+/// file.
+#[tokio::test]
+async fn generic_clears_a_button_prompt_with_the_solver() {
+    let body = "<html><head><script>postMessage({ event: 'interactiveBegin' }, '*')</script></head><body><button id='verify'>Verify</button><script>document.getElementById('verify').addEventListener('click', () => location.reload())</script></body></html>";
+    let app = Router::new().route(
+        "/seam-press",
+        get(move |headers: HeaderMap| async move {
+            let ua = headers
+                .get("user-agent")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            let cookies = headers
+                .get("cookie")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            let chrome = ua.contains("Chrome");
+            let cleared = cookies
+                .split(';')
+                .any(|pair| pair.trim().starts_with("cf_clearance="));
+            if chrome && cleared {
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        ("content-type", "application/octet-stream"),
+                        ("content-range", "bytes 0-0/4096"),
+                        ("content-disposition", "attachment; filename=\"seam.bin\""),
+                    ],
+                    vec![0u8],
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::FORBIDDEN,
+                    [
+                        ("cf-mitigated", "challenge"),
+                        ("content-type", "text/html; charset=UTF-8"),
+                        ("set-cookie", "cf_clearance=solver-clearance; Path=/"),
+                    ],
+                    body,
+                )
+                    .into_response()
+            }
+        })
+        .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let base = serve(app).await;
+    let cfg = config(&base);
+    let (http, tokens) = (http(), Tokens::default());
+    let cx = context(&http, &cfg, &tokens);
+
+    let entries = generic::resolve(&cx, &format!("{base}/seam-press"))
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].name.as_deref(), entries[0].size),
+        (Some("seam.bin"), Some(4096))
+    );
+}
+
+/// A press that never clears: every answer, the first and every reload
+/// alike, is the challenge, so the solver presses, is answered as before,
+/// and runs out of rounds. The resolve must escalate as it did before the
+/// solver — the click bought nothing, and the machine's turn ends with a
+/// person's, not with a swallowed check.
+#[tokio::test]
+async fn generic_escalates_when_a_button_prompt_never_clears() {
+    let body = "<html><head><script>postMessage({ event: 'interactiveBegin' }, '*')</script></head><body><button id='verify'>Verify</button><script>document.getElementById('verify').addEventListener('click', () => location.reload())</script></body></html>";
+    let app = Router::new().route(
+        "/seam-press-stuck",
+        get(move || async move {
+            (
+                StatusCode::FORBIDDEN,
+                [
+                    ("cf-mitigated", "challenge"),
+                    ("content-type", "text/html; charset=UTF-8"),
+                    ("set-cookie", "cf_clearance=never-enough; Path=/"),
+                ],
+                body,
+            )
+        })
+        .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let base = serve(app).await;
+    let cfg = config(&base);
+    let (http, tokens) = (http(), Tokens::default());
+    let cx = context(&http, &cfg, &tokens);
+
+    assert!(matches!(
+        generic::resolve(&cx, &format!("{base}/seam-press-stuck")).await,
+        Err(ResolveError::NeedsUser(Need::Check, _))
+    ));
+}

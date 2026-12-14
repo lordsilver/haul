@@ -128,24 +128,49 @@ pub fn synthetic_click<'s>(scope: &mut v8::PinScope<'s, '_>, node: NodeId, trust
     }
 }
 
-fn find_checkbox(doc: NodeId) -> Option<NodeId> {
+/// What a check asks to have pressed. Not every check shows a checkbox:
+/// some show an ARIA check, a button, or a label standing over a control of
+/// another kind. Rank the candidates by how sure they are of being the
+/// prompt's own control and take the first of the best rank there is.
+fn find_prompt(doc: NodeId) -> Option<NodeId> {
     dom(|dom| {
         let body = dom.body(doc)?;
         let mut roots = vec![doc];
         if let Some(shadow) = dom.node(body).element().and_then(|element| element.shadow) {
             roots.insert(0, shadow);
         }
+        let mut found: [Option<NodeId>; 4] = [None, None, None, None];
         for root in roots {
             let mut stack = vec![root];
             while let Some(current) = stack.pop() {
                 for child in dom.children(current).into_iter().rev() {
-                    if dom.node(child).is_html("input")
+                    let role = dom.attr(child, "role");
+                    let named =
+                        |kind: &str| role.is_some_and(|role| role.eq_ignore_ascii_case(kind));
+                    let rank = if dom.node(child).is_html("input")
                         && dom
                             .attr(child, "type")
                             .map(|kind| kind.eq_ignore_ascii_case("checkbox"))
                             .unwrap_or(false)
                     {
-                        return Some(child);
+                        Some(0)
+                    } else if named("checkbox")
+                        && !dom
+                            .attr(child, "aria-checked")
+                            .is_some_and(|checked| checked.eq_ignore_ascii_case("true"))
+                    {
+                        Some(1)
+                    } else if (dom.node(child).is_html("button") || named("button"))
+                        && dom.attr(child, "disabled").is_none()
+                    {
+                        Some(2)
+                    } else if dom.node(child).is_html("label") {
+                        Some(3)
+                    } else {
+                        None
+                    };
+                    if let Some(rank) = rank.filter(|rank| found[*rank].is_none()) {
+                        found[rank] = Some(child);
                     }
                     stack.push(child);
                     if let Some(shadow) =
@@ -156,7 +181,7 @@ fn find_checkbox(doc: NodeId) -> Option<NodeId> {
                 }
             }
         }
-        None
+        found.into_iter().flatten().next()
     })
 }
 
@@ -261,25 +286,43 @@ fn cross_page<'s>(scope: &mut v8::PinScope<'s, '_>, page: RealmId) {
     }
 }
 
-pub fn click_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
+pub fn click_prompt<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
+    // The prompt usually lives in the check's own frame, but some checks
+    // stand the control in the main document itself; when no frame is open
+    // to press in, fall back to the page realm.
     let frame = with(|host| {
         host.realms
             .iter()
             .enumerate()
             .rev()
             .find(|(_, realm)| realm.kind == host::RealmKind::Frame && !realm.closed)
+            .or_else(|| {
+                host.realms
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, realm)| realm.kind == host::RealmKind::Page && !realm.closed)
+            })
             .map(|(index, _)| index as RealmId)
     });
     let Some(frame) = frame else { return false };
     let doc = with(|host| host.realms[frame as usize].doc);
-    let Some(input) = find_checkbox(doc) else {
-        host::log("checkbox not found");
+    let Some(target) = find_prompt(doc) else {
+        host::log("prompt not found");
         return false;
     };
-    let checkbox = closest_label(input);
+    // A checkbox is pressed through the label that wraps it; every other
+    // prompt stands where it is and is pressed there.
+    let press = if dom(|dom| dom.node(target).is_html("input")) {
+        closest_label(target)
+    } else {
+        target
+    };
     let geometry = DEFAULT_GEOMETRY;
     let style = std::env::var("CF_CLICK").unwrap_or_default();
-    let page = with(|host| host.realms[frame as usize].parent).unwrap_or(0);
+    // Travel lands where the prompt's realm answers for its own page; a
+    // realm without a parent above it travels over itself.
+    let page = with(|host| host.realms[frame as usize].parent).unwrap_or(frame);
     if !style.contains("no-travel") {
         cross_page(scope, page);
         let html = dom(|dom| dom.document_element(doc)).unwrap_or(doc);
@@ -290,11 +333,11 @@ pub fn click_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
             let y = (geometry.client_y
                 + (1.0 - progress) * 20.0 * (progress * std::f64::consts::PI).sin())
             .round();
-            let target = if step < steps - 3 { html } else { checkbox };
+            let stop = if step < steps - 3 { html } else { press };
             fire(
                 scope,
                 frame,
-                target,
+                stop,
                 "PointerEvent",
                 "pointermove",
                 mouse(&geometry, x, y, 0, 0, (-15.0, 1.0)),
@@ -303,7 +346,7 @@ pub fn click_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
             fire(
                 scope,
                 frame,
-                target,
+                stop,
                 "MouseEvent",
                 "mousemove",
                 mouse(&geometry, x, y, 0, 0, (-15.0, 1.0)),
@@ -315,7 +358,7 @@ pub fn click_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
     fire(
         scope,
         frame,
-        checkbox,
+        press,
         "PointerEvent",
         "pointerover",
         mouse(&geometry, x, y, 0, 0, (0.0, 0.0)),
@@ -324,7 +367,7 @@ pub fn click_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
     fire(
         scope,
         frame,
-        checkbox,
+        press,
         "MouseEvent",
         "mouseover",
         mouse(&geometry, x, y, 0, 0, (0.0, 0.0)),
@@ -333,7 +376,7 @@ pub fn click_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
     fire(
         scope,
         frame,
-        checkbox,
+        press,
         "PointerEvent",
         "pointerdown",
         mouse(&geometry, x, y, 1, 0, (0.0, 0.0)),
@@ -342,7 +385,7 @@ pub fn click_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
     fire(
         scope,
         frame,
-        checkbox,
+        press,
         "MouseEvent",
         "mousedown",
         mouse(&geometry, x, y, 1, 1, (0.0, 0.0)),
@@ -351,7 +394,7 @@ pub fn click_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
     fire(
         scope,
         frame,
-        checkbox,
+        press,
         "PointerEvent",
         "pointerup",
         mouse(&geometry, x, y, 0, 0, (0.0, 0.0)),
@@ -360,22 +403,24 @@ pub fn click_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
     fire(
         scope,
         frame,
-        checkbox,
+        press,
         "MouseEvent",
         "mouseup",
         mouse(&geometry, x, y, 0, 1, (0.0, 0.0)),
         true,
     );
+    // The last event always lands on the control itself, not on a label
+    // standing over it, so a click listener on the button or checkbox hears it.
     fire(
         scope,
         frame,
-        input,
+        target,
         "PointerEvent",
         "click",
         mouse(&geometry, x, y, 0, 1, (0.0, 0.0)),
         true,
     );
-    host::log("checkbox clicked");
+    host::log("prompt pressed");
     true
 }
 fn start_navigation(

@@ -309,7 +309,7 @@ fn round(
             clicked = true;
             let context = host::context_of(scope, realm);
             let scope = &mut v8::ContextScope::new(scope, context);
-            impls::interact::click_checkbox(scope);
+            impls::interact::click_prompt(scope);
             continue;
         }
         break;
