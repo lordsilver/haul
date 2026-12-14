@@ -33,14 +33,19 @@ import {
 // archive and extracts with it.
 function PasswordBar({ a, input }: { a: ArchiveView; input: React.RefObject<HTMLInputElement | null> }) {
   const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState(false);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
+    setBusy(true);
     try {
       await item.extract(a.ids[0] ?? '', password);
       setPassword('');
       input.current?.blur();
     } catch (error) {
       report(error);
+    } finally {
+      setBusy(false);
     }
   };
   const why =
@@ -61,7 +66,7 @@ function PasswordBar({ a, input }: { a: ArchiveView; input: React.RefObject<HTML
               aria-label={`Password for ${a.name}`}
               onChange={(e) => setPassword(e.target.value)}
             />
-            <Button type="submit" size="sm">
+            <Button type="submit" size="sm" disabled={busy}>
               Extract
             </Button>
           </form>

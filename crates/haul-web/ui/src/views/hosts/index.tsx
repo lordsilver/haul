@@ -26,15 +26,16 @@ export function Hosts({ s }: { s: State }) {
   // A card moved with the arrow keys keeps the focus on its grip once it
   // shows in its new place.
   const refocus = useRef<string | null>(null);
+  const orderKey = order.join('\n');
   useLayoutEffect(() => {
     const want = refocus.current;
-    if (!want || !list.current) return;
+    if (!want || !orderKey || !list.current) return;
     const grip = list.current.querySelector<HTMLButtonElement>(`[data-host="${CSS.escape(want)}"] [data-grip]`);
     if (grip) {
       grip.focus({ preventScroll: true });
       refocus.current = null;
     }
-  });
+  }, [orderKey]);
   useEffect(() => {
     if (!drag) setDrop(null);
   }, [drag]);

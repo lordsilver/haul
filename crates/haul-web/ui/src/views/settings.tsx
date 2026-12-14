@@ -65,22 +65,33 @@ const FOLDER_MOVED = 'Download folder changed; unfinished downloads moved along'
 function FolderCard({ s, d }: { s: State; d: SettingsView }) {
   const [editing, setEditing] = useState(false);
   const [path, setPath] = useState(d.download_dir);
+  const [busy, setBusy] = useState(false);
   const change = async () => {
+    if (busy) return;
     if (!s.desktop) {
       setPath(d.download_dir);
       setEditing(true);
       return;
     }
+    setBusy(true);
     try {
       const r = await settingsRoutes.pickDownloadDir();
       if (!r.cancelled) toast(FOLDER_MOVED, 'success');
     } catch (error) {
       report(error);
+    } finally {
+      setBusy(false);
     }
   };
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (await save({ download_dir: path.trim() }, FOLDER_MOVED)) setEditing(false);
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (await save({ download_dir: path.trim() }, FOLDER_MOVED)) setEditing(false);
+    } finally {
+      setBusy(false);
+    }
   };
   return (
     <SettingCard
@@ -94,7 +105,7 @@ function FolderCard({ s, d }: { s: State; d: SettingsView }) {
       }
       controls={
         d.download_dir_fixed ? null : (
-          <Button variant="outline" onClick={change}>
+          <Button variant="outline" disabled={busy} onClick={change}>
             Change…
           </Button>
         )
@@ -110,7 +121,9 @@ function FolderCard({ s, d }: { s: State; d: SettingsView }) {
             onChange={(e) => setPath(e.target.value)}
             onKeyDown={(e) => e.key === 'Escape' && setEditing(false)}
           />
-          <Button type="submit">Save</Button>
+          <Button type="submit" disabled={busy}>
+            Save
+          </Button>
           <Button type="button" variant="ghost" onClick={() => setEditing(false)}>
             Cancel
           </Button>
@@ -171,6 +184,24 @@ async function saveDiagnostics(desktop: boolean) {
   } catch (error) {
     report(error);
   }
+}
+
+function SaveReportButton({ desktop }: { desktop: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const onClick = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await saveDiagnostics(desktop);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Button variant="outline" disabled={busy} onClick={onClick}>
+      Save report…
+    </Button>
+  );
 }
 
 function Page({ s, d, tab }: { s: State; d: SettingsView; tab: OwnTab }) {
@@ -408,11 +439,7 @@ function Page({ s, d, tab }: { s: State; d: SettingsView; tab: OwnTab }) {
             icon={Wrench}
             title="Report a problem"
             description="One file with your downloads, hosts, settings and log, without keys or passwords."
-            controls={
-              <Button variant="outline" onClick={() => saveDiagnostics(s.desktop)}>
-                Save report…
-              </Button>
-            }
+            controls={<SaveReportButton desktop={s.desktop} />}
           >
             <SettingRow
               title="Detailed log"

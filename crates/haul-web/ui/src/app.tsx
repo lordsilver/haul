@@ -1,6 +1,7 @@
 import { Download } from 'lucide-react';
 import { useEffect } from 'react';
 import { AddDialog } from '@/components/add-dialog';
+import { ErrorBoundary } from '@/components/error-boundary';
 import { Sidebar } from '@/components/sidebar';
 import { StatusBar } from '@/components/status-bar';
 import { Toaster } from '@/components/ui/sonner';
@@ -74,12 +75,14 @@ export function App() {
   const dragging = useWindowInput();
 
   return (
-    <TooltipProvider delayDuration={400}>
-      <DocumentSync />
-      <Shell />
-      <AddDialog />
-      {dragging ? <DropOverlay /> : null}
-      <Toaster position="bottom-right" visibleToasts={4} closeButton />
-    </TooltipProvider>
+    <ErrorBoundary>
+      <TooltipProvider delayDuration={400}>
+        <DocumentSync />
+        <Shell />
+        <AddDialog />
+        {dragging ? <DropOverlay /> : null}
+        <Toaster position="bottom-right" visibleToasts={4} closeButton />
+      </TooltipProvider>
+    </ErrorBoundary>
   );
 }

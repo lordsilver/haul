@@ -67,7 +67,12 @@ export function connect() {
   events.addEventListener('state', (e) => {
     if (timer) clearTimeout(timer);
     timer = null;
-    const state: State = JSON.parse((e as MessageEvent<string>).data);
+    let state: State;
+    try {
+      state = JSON.parse((e as MessageEvent<string>).data);
+    } catch {
+      return;
+    }
     const prev = live.state;
     if (prev) {
       state.items = sharedBy(prev.items, state.items, (x) => x.id);
@@ -83,9 +88,17 @@ export function connect() {
     set({ state, offline: false, updated: state.version !== pageVersion });
   });
   events.addEventListener('notice', (e) => {
-    const n: Notice = JSON.parse((e as MessageEvent<string>).data);
-    // The desktop app tells it itself while this window is in the background.
-    if (document.hasFocus()) toast(n.body ? `${n.title}: ${n.body}` : n.title, TONE[n.kind]);
+    let n: Notice;
+    try {
+      n = JSON.parse((e as MessageEvent<string>).data);
+    } catch {
+      return;
+    }
+    // The desktop app shows OS notifications while its window is in the
+    // background; in standalone web mode, still toast in unfocused tabs.
+    if (!live.state?.desktop || document.hasFocus()) {
+      toast(n.body ? `${n.title}: ${n.body}` : n.title, TONE[n.kind]);
+    }
   });
   events.addEventListener('error', () => {
     timer ??= setTimeout(() => set({ offline: true }), 1500);

@@ -90,15 +90,23 @@ export function Lead({
   return (
     <span className={COLUMNS.lead}>
       {before ?? <span className="w-8" />}
-      <span className="grid size-4 place-items-center">
-        <span className={cn('col-start-1 row-start-1', showCheck ? 'hidden' : 'group-hover/row:hidden')}>
+      <span className="group/lead grid size-4 place-items-center">
+        <span
+          className={cn(
+            'col-start-1 row-start-1 transition-opacity',
+            showCheck ? 'opacity-0' : 'group-hover/row:opacity-0 group-has-[:focus-visible]/lead:opacity-0',
+          )}
+        >
           <StatusGlyph status={status} archive={archive} />
         </span>
         <Checkbox
           data-check
           checked={checked}
           aria-label={label}
-          className={cn('col-start-1 row-start-1', showCheck ? 'flex' : 'hidden group-hover/row:flex')}
+          className={cn(
+            'col-start-1 row-start-1 transition-opacity',
+            showCheck ? 'opacity-100' : 'opacity-0 focus-visible:opacity-100 group-hover/row:opacity-100',
+          )}
           onClick={(e) => {
             e.preventDefault();
             onCheck(e);

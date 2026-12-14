@@ -1,6 +1,6 @@
 // A host's own settings: account, folder, route, and whether it is on.
 import { KeyRound } from 'lucide-react';
-import { type FormEvent, useState } from 'react';
+import { type FormEvent, useEffect, useState } from 'react';
 import { ConfirmButton } from '@/components/confirm-button';
 import { Infobar } from '@/components/infobar';
 import { SavingSwitch } from '@/components/saving-switch';
@@ -28,9 +28,13 @@ export const setRoute = (name: string, route: 'proxy' | 'direct') => hostRoutes.
 // The subfolder for one host's files.
 export function FolderForm({ h, dir }: { h: HostView; dir: string }) {
   const [folder, setFolder] = useState(h.folder);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => setFolder(h.folder), [h.folder]);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     const chosen = folder.trim();
+    setBusy(true);
     try {
       await hostRoutes.folder(h.name, chosen);
       toast(
@@ -39,6 +43,8 @@ export function FolderForm({ h, dir }: { h: HostView; dir: string }) {
       );
     } catch (error) {
       report(error);
+    } finally {
+      setBusy(false);
     }
   };
   return (
@@ -51,7 +57,7 @@ export function FolderForm({ h, dir }: { h: HostView; dir: string }) {
           className="max-w-xs"
           onChange={(e) => setFolder(e.target.value)}
         />
-        <Button type="submit" variant="outline" disabled={folder.trim() === h.folder}>
+        <Button type="submit" variant="outline" disabled={busy || folder.trim() === h.folder}>
           Save
         </Button>
       </div>

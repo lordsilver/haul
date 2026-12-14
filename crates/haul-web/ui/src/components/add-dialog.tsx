@@ -1,5 +1,5 @@
 import { Upload } from 'lucide-react';
-import { type FormEvent, useEffect, useRef } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -16,6 +16,7 @@ import { addText, closeAdd, editAdd, readFiles, useAddForm } from '@/lib/add';
 
 export function AddDialog() {
   const form = useAddForm();
+  const [busy, setBusy] = useState(false);
   const text = useRef<HTMLTextAreaElement>(null);
   const file = useRef<HTMLInputElement>(null);
   // Back in the links whenever more come in.
@@ -24,7 +25,13 @@ export function AddDialog() {
   }, [form.open, form.focus]);
   const submit = async (e?: FormEvent) => {
     e?.preventDefault();
-    if (await addText(form.text, form.pkg.trim(), form.password)) closeAdd();
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (await addText(form.text, form.pkg.trim(), form.password)) closeAdd();
+    } finally {
+      setBusy(false);
+    }
   };
   return (
     <Dialog open={form.open} onOpenChange={(open) => !open && closeAdd()}>
@@ -101,7 +108,9 @@ export function AddDialog() {
               <Button type="button" variant="ghost" onClick={closeAdd}>
                 Cancel
               </Button>
-              <Button type="submit">Add</Button>
+              <Button type="submit" disabled={busy}>
+                Add
+              </Button>
             </div>
           </DialogFooter>
         </form>

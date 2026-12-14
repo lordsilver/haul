@@ -19,7 +19,7 @@ export function useWindowInput(): boolean {
     // one its page just handed back: it goes to that download rather than
     // starting a new one.
     const paste = (e: ClipboardEvent) => {
-      if ((e.target as HTMLElement).closest?.('input, textarea') || addOpen()) return;
+      if ((e.target as HTMLElement).closest?.('input, textarea, [role=dialog]') || addOpen()) return;
       const text = e.clipboardData?.getData('text') ?? '';
       if (!/https?:\/\//i.test(text)) return;
       e.preventDefault();
@@ -74,12 +74,16 @@ export function useWindowInput(): boolean {
     addEventListener('dragleave', leave);
     addEventListener('dragover', over);
     addEventListener('drop', drop);
+    addEventListener('dragend', end);
+    addEventListener('blur', end);
     return () => {
       document.removeEventListener('paste', paste);
       removeEventListener('dragenter', enter);
       removeEventListener('dragleave', leave);
       removeEventListener('dragover', over);
       removeEventListener('drop', drop);
+      removeEventListener('dragend', end);
+      removeEventListener('blur', end);
     };
   }, []);
 

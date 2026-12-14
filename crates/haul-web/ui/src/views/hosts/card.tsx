@@ -1,6 +1,6 @@
 // One host as a card, with its pills, its switch and its settings.
 import { GripVertical, Star, Wrench } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Hint } from '@/components/hint';
 import { IconButton } from '@/components/icon-button';
 import { report } from '@/lib/api';
@@ -34,6 +34,16 @@ export function HostCard({
 }) {
   const [open, setOpen] = useState(false);
   const [draggable, setDraggable] = useState(false);
+  useEffect(() => {
+    if (!draggable) return;
+    const reset = () => setDraggable(false);
+    addEventListener('pointerup', reset);
+    addEventListener('pointercancel', reset);
+    return () => {
+      removeEventListener('pointerup', reset);
+      removeEventListener('pointercancel', reset);
+    };
+  }, [draggable]);
   const account = s.accounts.find((a) => a.host === h.name);
   // Files download from a host; the others only lead to links, so they have
   // no order, account or folder.

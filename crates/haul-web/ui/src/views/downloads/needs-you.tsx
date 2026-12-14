@@ -136,15 +136,20 @@ export function NeedsYou({
 export function PasteLink({ w, close, done }: { w: Waiting; close: () => void; done: string }) {
   const input = useRef<HTMLInputElement>(null);
   const [url, setUrl] = useState('');
+  const [busy, setBusy] = useState(false);
   useEffect(() => input.current?.focus(), []);
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (busy) return;
+    setBusy(true);
     try {
       await item.direct(w.id, url.trim());
       close();
       toast(done, 'success');
     } catch (error) {
       report(error);
+    } finally {
+      setBusy(false);
     }
   };
   return (
@@ -160,7 +165,7 @@ export function PasteLink({ w, close, done }: { w: Waiting; close: () => void; d
         onChange={(e) => setUrl(e.target.value)}
         onKeyDown={(e) => e.key === 'Escape' && close()}
       />
-      <Button type="submit" size="sm">
+      <Button type="submit" size="sm" disabled={busy}>
         Use link
       </Button>
       <Button type="button" size="sm" variant="ghost" onClick={close}>

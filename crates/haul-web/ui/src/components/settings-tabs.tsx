@@ -56,18 +56,17 @@ export function SettingsTabs({ current, pick }: { current: SettingsTab; pick?: (
     else go('settings');
   };
   return (
-    <div role="tablist" aria-label="Settings" className="flex flex-wrap gap-1">
+    <nav aria-label="Settings" className="flex flex-wrap gap-1">
       {SETTINGS_TABS.map((t) => (
         <Button
           key={t.value}
-          role="tab"
-          aria-selected={current === t.value}
+          aria-current={current === t.value ? 'page' : undefined}
           variant={current === t.value ? 'secondary' : 'ghost'}
           onClick={() => open(t.value)}
         >
           {t.label}
         </Button>
       ))}
-    </div>
+    </nav>
   );
 }

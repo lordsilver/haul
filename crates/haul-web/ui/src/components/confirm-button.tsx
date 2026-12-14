@@ -36,9 +36,11 @@ function Asking({
   ...props
 }: Props) {
   const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
   const click = () => {
+    if (busy || props.disabled) return;
     clearTimeout(timer.current);
     if (confirm && !asking) {
       setAsking(true);
@@ -46,9 +48,18 @@ function Asking({
       return;
     }
     setAsking(false);
-    action().catch(report);
+    setBusy(true);
+    action()
+      .catch(report)
+      .finally(() => setBusy(false));
   };
-  if (press) press.current = click;
+  useEffect(() => {
+    if (!press) return;
+    press.current = click;
+    return () => {
+      press.current = null;
+    };
+  });
   const plain = iconOnly && !asking;
   const button = (
     <Button
@@ -59,6 +70,7 @@ function Asking({
       onClick={click}
       className={plain ? 'text-muted-foreground hover:text-foreground' : undefined}
       {...props}
+      disabled={props.disabled || busy}
     >
       {icon}
       {plain ? null : reserve ? (

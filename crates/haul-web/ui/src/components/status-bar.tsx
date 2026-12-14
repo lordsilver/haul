@@ -9,7 +9,7 @@ import {
   Shield,
   TriangleAlert,
 } from 'lucide-react';
-import { type ReactNode, memo, useState } from 'react';
+import { type ReactNode, memo, useEffect, useState } from 'react';
 import { Hint } from '@/components/hint';
 import { SavingSwitch } from '@/components/saving-switch';
 import { openSettings } from '@/components/settings-tabs';
@@ -36,6 +36,7 @@ function Flyout({
   version,
   trigger,
   on = false,
+  needsSettings = true,
   action,
   children,
 }: {
@@ -44,20 +45,21 @@ function Flyout({
   version: number;
   trigger: ReactNode;
   on?: boolean;
+  // Set false when the panel only reads live State (avoids fetching /api/settings).
+  needsSettings?: boolean;
   // Beside the title, such as the way to the page that sets this up.
   action?: (close: () => void) => ReactNode;
-  children: (d: SettingsView, close: () => void) => ReactNode;
+  children: (d: SettingsView | null, close: () => void) => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
-  // Fetched each time it opens.
-  const settings = useSettings(open ? version : undefined);
+  // Fetched each time it opens when needed.
+  const settings = useSettings(open && needsSettings ? version : undefined);
   return (
-    <Popover open={open && settings !== null} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={setOpen}>
       <Hint text={title} side="top">
         <PopoverTrigger asChild>
           <button
             type="button"
-            onClick={() => setOpen(!open)}
             className={cn(item, 'text-muted-foreground hover:bg-accent hover:text-foreground', on && 'text-foreground')}
           >
             {trigger}
@@ -69,7 +71,11 @@ function Flyout({
           {title}
           {action?.(() => setOpen(false))}
         </div>
-        {settings ? children(settings, () => setOpen(false)) : null}
+        {!needsSettings || settings ? (
+          children(settings, () => setOpen(false))
+        ) : (
+          <p className="text-sm text-muted-foreground">Loading…</p>
+        )}
       </PopoverContent>
     </Popover>
   );
@@ -119,6 +125,10 @@ function SpeedLimit({ d, close }: { d: SettingsView; close: () => void }) {
   const preset = PRESETS.includes(current);
   const [text, setText] = useState(preset ? '' : String(current));
   const [bad, setBad] = useState(false);
+  useEffect(() => {
+    setText(PRESETS.includes(current) ? '' : String(current));
+    setBad(false);
+  }, [current]);
   const apply = async (mbps: number) => {
     if (mbps === current || (await save({ rate_limit_mbps: mbps }, null))) close();
   };
@@ -332,23 +342,25 @@ export const StatusBar = memo(function StatusBar({ state: s }: { state: State | 
           on
           trigger={[<ClipboardList key="i" aria-hidden className="size-3.5" />, 'Watching the clipboard']}
         >
-          {(d, close) => (
-            <div className="flex flex-col gap-2">
-              <p className="text-sm text-muted-foreground">
-                Links to known hosts, files and pastes that you copy anywhere are added; other pages only if they list
-                links.
-              </p>
-              <FlyoutSwitch
-                label="Watch the clipboard"
-                on={d.watch_clipboard}
-                change={async (on) => {
-                  const saved = await save({ watch_clipboard: on }, null);
-                  if (saved && !on) close();
-                  return saved;
-                }}
-              />
-            </div>
-          )}
+          {(d, close) =>
+            d ? (
+              <div className="flex flex-col gap-2">
+                <p className="text-sm text-muted-foreground">
+                  Links to known hosts, files and pastes that you copy anywhere are added; other pages only if they list
+                  links.
+                </p>
+                <FlyoutSwitch
+                  label="Watch the clipboard"
+                  on={d.watch_clipboard}
+                  change={async (on) => {
+                    const saved = await save({ watch_clipboard: on }, null);
+                    if (saved && !on) close();
+                    return saved;
+                  }}
+                />
+              </div>
+            ) : null
+          }
         </Flyout>
       ) : null}
       <Flyout
@@ -360,12 +372,13 @@ export const StatusBar = memo(function StatusBar({ state: s }: { state: State | 
           s.rate ? `${(s.rate / 1e6).toFixed(1)} MB/s cap` : 'No speed limit',
         ]}
       >
-        {(d, close) => <SpeedLimit d={d} close={close} />}
+        {(d, close) => (d ? <SpeedLimit d={d} close={close} /> : null)}
       </Flyout>
       <Flyout
         version={s.config_version}
         title="Connections"
         on={pooled}
+        needsSettings={false}
         action={(close) => <SettingsLink close={close} open={() => go('connections')} />}
         trigger={[<Shield key="i" aria-hidden className="size-3.5" />, s.pool_summary.label]}
       >

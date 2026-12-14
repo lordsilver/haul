@@ -205,7 +205,9 @@ function NordVpn({ s, d }: { s: State; d: SettingsView }) {
   useEffect(() => {
     if (!listed) connections.nordvpnServers().catch(() => {});
   }, [listed]);
-  const chosen = new Set(d.nordvpn_countries);
+  const [chosen, setChosen] = useState(() => new Set(d.nordvpn_countries));
+  const countriesKey = d.nordvpn_countries.join('\n');
+  useEffect(() => setChosen(new Set(countriesKey ? countriesKey.split('\n') : [])), [countriesKey]);
   const check = async () => {
     try {
       await connections.nordvpnServers();
@@ -293,10 +295,13 @@ function NordVpn({ s, d }: { s: State; d: SettingsView }) {
                 <Checkbox
                   checked={chosen.has(name)}
                   onCheckedChange={(on) => {
-                    const next = new Set(d.nordvpn_countries);
-                    if (on) next.add(name);
-                    else next.delete(name);
-                    save({ nordvpn_countries: [...next] }, null);
+                    setChosen((prev) => {
+                      const next = new Set(prev);
+                      if (on) next.add(name);
+                      else next.delete(name);
+                      void save({ nordvpn_countries: [...next] }, null);
+                      return next;
+                    });
                   }}
                 />
                 {name} ({n})

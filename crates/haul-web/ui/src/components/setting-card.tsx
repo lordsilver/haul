@@ -153,7 +153,11 @@ export function NumberField({
       toast(max === undefined ? `${label}: ${min} or more` : `${label}: from ${min} to ${max}`, 'error');
       return;
     }
-    if (n !== value) save({ [name]: n }, null);
+    if (n !== value) {
+      void save({ [name]: n }, null).then((ok) => {
+        if (!ok) setText(String(value));
+      });
+    }
   };
   return (
     <span className="flex items-center gap-2">
@@ -202,7 +206,14 @@ export function TextField({
     disabled: Boolean(d.from_env[name]),
     className: wide ? 'w-full sm:w-96' : 'w-56',
     onChange: (e: React.ChangeEvent<HTMLInputElement>) => setText(e.target.value),
-    onBlur: () => text.trim() !== value && save({ [name]: text.trim() }, null),
+    onBlur: () => {
+      const trimmed = text.trim();
+      if (trimmed !== value) {
+        void save({ [name]: trimmed }, null).then((ok) => {
+          if (!ok) setText(value);
+        });
+      }
+    },
     onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => e.key === 'Enter' && (e.target as HTMLInputElement).blur(),
   };
   return secret ? <SecretInput {...props} /> : <Input {...props} />;
@@ -246,7 +257,13 @@ export function LinesField({
       className="font-mono text-xs"
       value={text}
       onChange={(e) => setText(e.target.value)}
-      onBlur={() => text !== joined && save({ [name]: text }, null)}
+      onBlur={() => {
+        if (text !== joined) {
+          void save({ [name]: text }, null).then((ok) => {
+            if (!ok) setText(joined);
+          });
+        }
+      }}
     />
   );
 }

@@ -4,7 +4,7 @@ import { ConfirmButton } from '@/components/confirm-button';
 import { HostName, offHosts } from '@/components/host-picker';
 import { EmptyState, PageHeader, PageScroll, SearchBox } from '@/components/page';
 import { Button } from '@/components/ui/button';
-import { act, wrappersBulk } from '@/lib/api';
+import { act, report, wrappersBulk } from '@/lib/api';
 import type { State } from '@/lib/bindings/State';
 import type { WrapperCard } from '@/lib/bindings/WrapperCard';
 import { partsSummary, passingCaption } from '@/lib/captions';
@@ -228,7 +228,7 @@ function Card({ card, s }: { card: WrapperCard; s: State }) {
           ) : null}
           {/* Its page and sources read anew: removed files come back, not started. */}
           {card.status === 'done' ? (
-            <Button variant="ghost" onClick={() => wrappers.act(card.ids, 'reread')}>
+            <Button variant="ghost" onClick={() => wrappers.act(card.ids, 'reread').catch(report)}>
               <RotateCw />
               Read again
             </Button>
