@@ -1,0 +1,24 @@
+{
+ "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+ "platform": "MacIntel",
+ "languages": [
+  "en-US",
+  "en"
+ ],
+ "hardwareConcurrency": 8,
+ "deviceMemory": 16,
+ "screen": {
+  "width": 1710,
+  "height": 1107,
+  "availWidth": 1710,
+  "availHeight": 999,
+  "colorDepth": 30
+ },
+ "window": {
+  "innerWidth": 1331,
+  "innerHeight": 939,
+  "outerWidth": 1710,
+  "outerHeight": 999,
+  "devicePixelRatio": 2
+ }
+}

@@ -13,7 +13,7 @@ use reqwest::header::{ACCEPT_ENCODING, RANGE};
 use super::{
     Cx, Entry, FILE_EXTENSIONS, Look, Need, Probed, ResolveError, content_length, content_range,
     disposition_name, gates, gone_or_broken, guess_name, header_checksum, host_of, is_html_type,
-    is_text_html, rate_limited, real, site_of, wraps,
+    is_text_html, rate_limited, reach, real, site_of, wraps,
 };
 
 pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, ResolveError> {
@@ -40,11 +40,11 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             .header(ACCEPT_ENCODING, "identity")
             .send()
     };
-    let (r, headed) = match head {
+    let (mut r, headed) = match head {
         Ok(Ok(r)) if !matches!(r.status().as_u16(), 405 | 501) => (r, true),
         _ => (get().await?, false),
     };
-    let status = r.status().as_u16();
+    let mut status = r.status().as_u16();
     // A rate limit carrying a check is a wait for the host, not a box for
     // a person (plan PASS-07): waited out first.
     if status == 429 {
@@ -86,7 +86,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             }
         }
         // A check answers HEAD with no page, which names its kind.
-        let r = match headed {
+        r = match headed {
             true => get()
                 .await
                 .ok()
@@ -94,7 +94,38 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
                 .unwrap_or(r),
             false => r,
         };
-        return Err(guarded_by(url, r).await);
+        status = r.status().as_u16();
+        // The machine's last turn before a person's: the challenge solver
+        // runs the check's page's JavaScript in the process. What it
+        // collects past the check is its cookies and the user agent it
+        // used; handed to the route as a browser pass hands them over, the
+        // site's next answer is the cleared page, and the resolve goes on
+        // with it. The page is fetched once more either way, and a site
+        // still behind its check leaves `r` challenged for the escalation
+        // below to take on.
+        if let Some((cookies, agent)) = solve_challenge(cx, url).await {
+            cx.http.add_clearance(url, &cookies, Some(&agent));
+        }
+        // One fetch more either way: even a solve that failed can find the
+        // check cleared, a person's browser pass having gone through in the
+        // meantime, and a site still behind its check answers as before for
+        // the escalation below to take on.
+        let re = cx
+            .http
+            .for_page(url)
+            .client
+            .get(url)
+            .header(RANGE, "bytes=0-0")
+            .header(ACCEPT_ENCODING, "identity")
+            .send()
+            .await;
+        if let Ok(re) = re {
+            r = re;
+            status = r.status().as_u16();
+        }
+        if challenged(r.headers()) {
+            return Err(guarded_by(url, r).await);
+        }
     }
     rate_limited(&r)?;
     if status < 400 && !is_text_html(r.headers()) {
@@ -204,6 +235,60 @@ async fn check_reason(url: &str, mut r: reqwest::Response) -> String {
         "{} is behind a browser check (Cloudflare's{kind})",
         host_of(url)
     )
+}
+
+/// The solver's per-round deadline: a round ends the moment its page
+/// settles, so a well-behaved check clears in seconds; the ceiling is this
+/// wait times the rounds, which the engine's own waits take up.
+const SOLVE_WAIT_SECONDS: u64 = 8;
+
+/// How many solves run at once. A solve keeps a V8 heap to itself, capped
+/// near 200 MiB, and a host's checks arrive in a storm — 32 downloads at
+/// once — which would start that many heaps together; the rest of the
+/// solves wait here for a free one.
+static SOLVE_SLOTS: LazyLock<tokio::sync::Semaphore> =
+    LazyLock::new(|| tokio::sync::Semaphore::new(4));
+
+/// The machine's last turn before a person's: the challenge solver, a
+/// headless browser's worth of JavaScript in the process (the vendored
+/// `cf-solver`). What it collects past a site's check is its cookies and
+/// the user agent it used; the caller hands them to the route as a browser
+/// pass hands them over. `None` on any failure — a solve that errors or
+/// leaves the page challenged or blocked is a dead end here, and the
+/// caller's escalation takes the page on.
+async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)> {
+    // A slot for the whole solve, held off the runtime's threads below.
+    let Ok(_slot) = SOLVE_SLOTS.acquire().await else {
+        return None;
+    };
+    // Where the solver sends its own requests: the stand-in's in stand-in
+    // mode, else the real site — the URL as it is, for an address or a
+    // non-HTTP scheme.
+    let target = reach(url).into_owned();
+    let proxy = cx.http.proxy.clone();
+    // The solver blocks, running V8 on a thread of its own: off the
+    // runtime's threads, as any blocking work goes.
+    let solved = tokio::task::spawn_blocking(move || {
+        let mut options = research_cf::Options::new(target)
+            .with_wait(std::time::Duration::from_secs(SOLVE_WAIT_SECONDS));
+        if let Some(proxy) = proxy {
+            options = options.with_proxy(proxy);
+        }
+        research_cf::solve(&options)
+    })
+    .await
+    .ok()?
+    .ok()?;
+    if !solved.cleared {
+        return None;
+    }
+    let cookies = solved
+        .clearance
+        .cookies
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    Some((cookies, solved.clearance.user_agent))
 }
 
 static CHALLENGE_KIND: LazyLock<Regex> =

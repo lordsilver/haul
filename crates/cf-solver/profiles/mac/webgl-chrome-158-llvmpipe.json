@@ -1,0 +1,526 @@
+{
+ "description": "WebGL limits and strings of Chrome/158.0.0.0 on MacIntel with ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version), from the environment collector.",
+ "defaultPowerPreference": "low-power",
+ "webgl": {
+  "version": "WebGL 1.0 (OpenGL ES 2.0 Chromium)",
+  "shadingLanguageVersion": "WebGL GLSL ES 1.0 (OpenGL ES GLSL ES 1.0 Chromium)",
+  "extensions": [
+   "ANGLE_instanced_arrays",
+   "EXT_blend_minmax",
+   "EXT_clip_control",
+   "EXT_color_buffer_half_float",
+   "EXT_depth_clamp",
+   "EXT_disjoint_timer_query",
+   "EXT_float_blend",
+   "EXT_frag_depth",
+   "EXT_polygon_offset_clamp",
+   "EXT_shader_texture_lod",
+   "EXT_texture_compression_bptc",
+   "EXT_texture_compression_rgtc",
+   "EXT_texture_filter_anisotropic",
+   "EXT_texture_mirror_clamp_to_edge",
+   "EXT_sRGB",
+   "KHR_parallel_shader_compile",
+   "OES_element_index_uint",
+   "OES_fbo_render_mipmap",
+   "OES_standard_derivatives",
+   "OES_texture_float",
+   "OES_texture_float_linear",
+   "OES_texture_half_float",
+   "OES_texture_half_float_linear",
+   "OES_vertex_array_object",
+   "WEBGL_blend_func_extended",
+   "WEBGL_color_buffer_float",
+   "WEBGL_compressed_texture_astc",
+   "WEBGL_compressed_texture_etc",
+   "WEBGL_compressed_texture_etc1",
+   "WEBGL_compressed_texture_pvrtc",
+   "WEBGL_compressed_texture_s3tc",
+   "WEBGL_compressed_texture_s3tc_srgb",
+   "WEBGL_debug_renderer_info",
+   "WEBGL_debug_shaders",
+   "WEBGL_depth_texture",
+   "WEBGL_draw_buffers",
+   "WEBGL_lose_context",
+   "WEBGL_multi_draw",
+   "WEBGL_polygon_mode"
+  ],
+  "parameters": {
+   "2963": 4294967295,
+   "2968": 4294967295,
+   "3379": 16384,
+   "3386": {
+    "int32": [
+     16384,
+     16384
+    ]
+   },
+   "3408": 4,
+   "3410": 8,
+   "3411": 8,
+   "3412": 8,
+   "3413": 8,
+   "3414": 24,
+   "3415": 0,
+   "7936": "WebKit",
+   "7937": "WebKit WebGL",
+   "32936": 1,
+   "32937": 4,
+   "33901": {
+    "float32": [
+     1,
+     511
+    ]
+   },
+   "33902": {
+    "float32": [
+     1,
+     1
+    ]
+   },
+   "34024": 16384,
+   "34076": 16384,
+   "34467": {
+    "uint32": []
+   },
+   "34921": 16,
+   "34930": 16,
+   "35660": 16,
+   "35661": 32,
+   "35738": 5121,
+   "35739": 6408,
+   "36004": 4294967295,
+   "36005": 4294967295,
+   "36347": 1024,
+   "36348": 30,
+   "36349": 1024,
+   "37445": "Google Inc. (Apple)",
+   "37446": "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)"
+  },
+  "extensionParameters": {
+   "EXT_texture_filter_anisotropic": {
+    "34047": 16
+   },
+   "OES_standard_derivatives": {
+    "35723": 4352
+   },
+   "EXT_disjoint_timer_query": {
+    "36795": false
+   },
+   "WEBGL_debug_renderer_info": {
+    "37445": "Google Inc. (Apple)",
+    "37446": "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)"
+   }
+  },
+  "precision": {
+   "35632": {
+    "36336": [
+     127,
+     127,
+     23
+    ],
+    "36337": [
+     127,
+     127,
+     23
+    ],
+    "36338": [
+     127,
+     127,
+     23
+    ],
+    "36339": [
+     31,
+     30,
+     0
+    ],
+    "36340": [
+     31,
+     30,
+     0
+    ],
+    "36341": [
+     31,
+     30,
+     0
+    ]
+   },
+   "35633": {
+    "36336": [
+     127,
+     127,
+     23
+    ],
+    "36337": [
+     127,
+     127,
+     23
+    ],
+    "36338": [
+     127,
+     127,
+     23
+    ],
+    "36339": [
+     31,
+     30,
+     0
+    ],
+    "36340": [
+     31,
+     30,
+     0
+    ],
+    "36341": [
+     31,
+     30,
+     0
+    ]
+   }
+  }
+ },
+ "webgl2": {
+  "version": "WebGL 2.0 (OpenGL ES 3.0 Chromium)",
+  "shadingLanguageVersion": "WebGL GLSL ES 3.00 (OpenGL ES GLSL ES 3.0 Chromium)",
+  "extensions": [
+   "EXT_clip_control",
+   "EXT_color_buffer_float",
+   "EXT_color_buffer_half_float",
+   "EXT_conservative_depth",
+   "EXT_depth_clamp",
+   "EXT_disjoint_timer_query_webgl2",
+   "EXT_float_blend",
+   "EXT_polygon_offset_clamp",
+   "EXT_render_snorm",
+   "EXT_texture_compression_bptc",
+   "EXT_texture_compression_rgtc",
+   "EXT_texture_filter_anisotropic",
+   "EXT_texture_mirror_clamp_to_edge",
+   "EXT_texture_norm16",
+   "KHR_parallel_shader_compile",
+   "NV_shader_noperspective_interpolation",
+   "OES_draw_buffers_indexed",
+   "OES_sample_variables",
+   "OES_shader_multisample_interpolation",
+   "OES_texture_float_linear",
+   "WEBGL_blend_func_extended",
+   "WEBGL_clip_cull_distance",
+   "WEBGL_compressed_texture_astc",
+   "WEBGL_compressed_texture_etc",
+   "WEBGL_compressed_texture_etc1",
+   "WEBGL_compressed_texture_pvrtc",
+   "WEBGL_compressed_texture_s3tc",
+   "WEBGL_compressed_texture_s3tc_srgb",
+   "WEBGL_debug_renderer_info",
+   "WEBGL_debug_shaders",
+   "WEBGL_lose_context",
+   "WEBGL_multi_draw",
+   "WEBGL_polygon_mode",
+   "WEBGL_provoking_vertex",
+   "WEBGL_render_shared_exponent",
+   "WEBGL_shader_pixel_local_storage",
+   "WEBGL_stencil_texturing"
+  ],
+  "parameters": {
+   "2963": 4294967295,
+   "2968": 4294967295,
+   "3379": 16384,
+   "3386": {
+    "int32": [
+     16384,
+     16384
+    ]
+   },
+   "3408": 4,
+   "3410": 8,
+   "3411": 8,
+   "3412": 8,
+   "3413": 8,
+   "3414": 24,
+   "3415": 0,
+   "7936": "WebKit",
+   "7937": "WebKit WebGL",
+   "32883": 2048,
+   "32936": 1,
+   "32937": 4,
+   "33000": 2147483647,
+   "33001": 2147483647,
+   "33901": {
+    "float32": [
+     1,
+     511
+    ]
+   },
+   "33902": {
+    "float32": [
+     1,
+     1
+    ]
+   },
+   "34024": 16384,
+   "34045": 15,
+   "34076": 16384,
+   "34467": {
+    "uint32": []
+   },
+   "34852": 8,
+   "34921": 16,
+   "34930": 16,
+   "35071": 2048,
+   "35076": -8,
+   "35077": 7,
+   "35371": 16,
+   "35373": 16,
+   "35374": 32,
+   "35375": 32,
+   "35376": 16384,
+   "35377": 69632,
+   "35379": 69632,
+   "35380": 16,
+   "35657": 4096,
+   "35658": 4096,
+   "35659": 120,
+   "35660": 16,
+   "35661": 32,
+   "35738": 5121,
+   "35739": 6408,
+   "35968": 4,
+   "35978": 128,
+   "35979": 4,
+   "36004": 4294967295,
+   "36005": 4294967295,
+   "36063": 8,
+   "36183": 4,
+   "36203": 4294967294,
+   "36347": 1024,
+   "36348": 30,
+   "36349": 1024,
+   "37137": 0,
+   "37154": 120,
+   "37157": 120,
+   "37445": "Google Inc. (Apple)",
+   "37446": "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)",
+   "37447": 0
+  },
+  "extensionParameters": {
+   "EXT_texture_filter_anisotropic": {
+    "34047": 16
+   },
+   "WEBGL_clip_cull_distance": {
+    "33529": 0,
+    "33530": 0
+   },
+   "WEBGL_debug_renderer_info": {
+    "37445": "Google Inc. (Apple)",
+    "37446": "ANGLE (Apple, ANGLE Metal Renderer: Apple M3, Unspecified Version)"
+   },
+   "WEBGL_shader_pixel_local_storage": {
+    "38625": 8
+   }
+  },
+  "precision": {
+   "35632": {
+    "36336": [
+     127,
+     127,
+     23
+    ],
+    "36337": [
+     127,
+     127,
+     23
+    ],
+    "36338": [
+     127,
+     127,
+     23
+    ],
+    "36339": [
+     31,
+     30,
+     0
+    ],
+    "36340": [
+     31,
+     30,
+     0
+    ],
+    "36341": [
+     31,
+     30,
+     0
+    ]
+   },
+   "35633": {
+    "36336": [
+     127,
+     127,
+     23
+    ],
+    "36337": [
+     127,
+     127,
+     23
+    ],
+    "36338": [
+     127,
+     127,
+     23
+    ],
+    "36339": [
+     31,
+     30,
+     0
+    ],
+    "36340": [
+     31,
+     30,
+     0
+    ],
+    "36341": [
+     31,
+     30,
+     0
+    ]
+   }
+  },
+  "renderbufferSamples": {
+   "32849": [
+    4,
+    2
+   ],
+   "32854": [
+    4,
+    2
+   ],
+   "32855": [
+    4,
+    2
+   ],
+   "32856": [
+    4,
+    2
+   ],
+   "32857": [
+    4,
+    2
+   ],
+   "33189": [
+    4,
+    2
+   ],
+   "33190": [
+    4,
+    2
+   ],
+   "33321": [
+    4,
+    2
+   ],
+   "33323": [
+    4,
+    2
+   ],
+   "33325": [
+    4,
+    2
+   ],
+   "33326": [
+    4,
+    2
+   ],
+   "33327": [
+    4,
+    2
+   ],
+   "33328": [
+    4,
+    2
+   ],
+   "33329": null,
+   "33330": null,
+   "33331": null,
+   "33332": null,
+   "33333": null,
+   "33334": null,
+   "33335": null,
+   "33336": null,
+   "33337": null,
+   "33338": null,
+   "33339": null,
+   "33340": null,
+   "34836": [
+    4,
+    2
+   ],
+   "34842": [
+    4,
+    2
+   ],
+   "35056": [
+    4,
+    2
+   ],
+   "35898": [
+    4,
+    2
+   ],
+   "35901": null,
+   "35905": null,
+   "35907": [
+    4,
+    2
+   ],
+   "36012": [
+    4,
+    2
+   ],
+   "36013": [
+    4,
+    2
+   ],
+   "36168": [
+    4,
+    2
+   ],
+   "36194": [
+    4,
+    2
+   ],
+   "36208": null,
+   "36209": null,
+   "36214": null,
+   "36215": null,
+   "36220": null,
+   "36221": null,
+   "36226": null,
+   "36227": null,
+   "36232": null,
+   "36233": null,
+   "36238": null,
+   "36239": null,
+   "36756": null,
+   "36757": null,
+   "36758": null,
+   "36759": null,
+   "36975": null
+  }
+ },
+ "extraExtensionConstants": {
+  "EXT_disjoint_timer_query": {
+   "QUERY_COUNTER_BITS_EXT": 34916,
+   "CURRENT_QUERY_EXT": 34917,
+   "QUERY_RESULT_EXT": 34918,
+   "QUERY_RESULT_AVAILABLE_EXT": 34919,
+   "TIME_ELAPSED_EXT": 35007,
+   "TIMESTAMP_EXT": 36392,
+   "GPU_DISJOINT_EXT": 36795
+  },
+  "EXT_disjoint_timer_query_webgl2": {
+   "QUERY_COUNTER_BITS_EXT": 34916,
+   "TIME_ELAPSED_EXT": 35007,
+   "TIMESTAMP_EXT": 36392,
+   "GPU_DISJOINT_EXT": 36795
+  }
+ }
+}

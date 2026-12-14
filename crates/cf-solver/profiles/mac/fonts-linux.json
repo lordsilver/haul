@@ -1,0 +1,21 @@
+{
+ "description": "Font families that Chrome resolves through local() on the collected machine.",
+ "local": [
+  "Apple Symbols",
+  "Arial",
+  "Courier New",
+  "Galvji",
+  "Geneva",
+  "Georgia",
+  "Helvetica",
+  "Impact",
+  "InaiMathi Bold",
+  "Luminari",
+  "PingFang HK Light",
+  "Tahoma",
+  "Times New Roman",
+  "Trebuchet MS",
+  "Verdana"
+ ],
+ "monospaceAdvance": 0.6021
+}

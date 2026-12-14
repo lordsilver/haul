@@ -1,0 +1,40 @@
+[package]
+name = "cf-solver"
+description = "Vendored Cloudflare challenge solver (research_cf): a headless V8 engine that solves CF challenges and hands out the clearance cookies and headers"
+# Vendored from cloudflare-challenge-solver 0.1.0 (research_cf lib); the
+# Windows-only ICU zone wrapping is cfg-gated in src/session.rs.
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "research_cf"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cf-solve"
+path = "src/bin/cf-solve.rs"
+
+[[bin]]
+name = "cf-sites"
+path = "src/bin/cf-sites.rs"
+
+[dependencies]
+brotli = "8"
+flate2 = "1"
+getrandom = "0.4"
+html5ever = "0.40.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.10"
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
+url = "2"
+v8 = "152.2.0"
+wreq = { version = "6.0.0-rc.31", features = ["socks"] }
+wreq-util = "3.0.0-rc.14"
+zstd = "0.13"
+
+[lints]
+workspace = true

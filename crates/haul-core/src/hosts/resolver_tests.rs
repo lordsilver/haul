@@ -2083,3 +2083,107 @@ async fn buzzheavier_gofile_rootz_and_rapidgator_edge_cases() {
     .unwrap();
     assert_eq!(up[0].url, "https://cdn.example/up.rar");
 }
+
+/// The solver's seam into the generic resolver. The stand-in answers like a
+/// check whose clearance only a cleared browser pass holds: a 206 only for a
+/// request carrying both the clearance cookie and the user agent it was given
+/// with. Haul's first ranged GET goes out with its own agent, so it is answered
+/// with a decoy cookie instead of the clearance — only `add_clearance` can put
+/// the clearance on the browser pass's path. Drop either half of the hand-off
+/// and the re-fetch is challenged again, and the resolve escalates to a person
+/// instead of returning the file.
+#[tokio::test]
+async fn generic_clears_a_check_with_the_solver_and_hands_the_clearance_on() {
+    let body = "<html><head><script>location.reload()</script></head></html>";
+    let challenged = move |set_cookie: &'static str| {
+        (
+            StatusCode::FORBIDDEN,
+            [
+                ("cf-mitigated", "challenge"),
+                ("content-type", "text/html; charset=UTF-8"),
+                ("set-cookie", set_cookie),
+            ],
+            body,
+        )
+    };
+    let app = Router::new().route(
+        "/seam",
+        get(move |headers: HeaderMap| async move {
+            let ua = headers
+                .get("user-agent")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            let cookies = headers
+                .get("cookie")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            let chrome = ua.contains("Chrome");
+            let cleared = cookies
+                .split(';')
+                .any(|pair| pair.trim().starts_with("cf_clearance="));
+            if chrome && cleared {
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        ("content-type", "application/octet-stream"),
+                        ("content-range", "bytes 0-0/4096"),
+                        ("content-disposition", "attachment; filename=\"seam.bin\""),
+                    ],
+                    vec![0u8],
+                )
+                    .into_response()
+            } else if chrome {
+                challenged("cf_clearance=solver-clearance; Path=/").into_response()
+            } else {
+                challenged("haul_decoy=1; Path=/").into_response()
+            }
+        })
+        .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let base = serve(app).await;
+    let cfg = config(&base);
+    let (http, tokens) = (http(), Tokens::default());
+    let cx = context(&http, &cfg, &tokens);
+
+    let entries = generic::resolve(&cx, &format!("{base}/seam"))
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].name.as_deref(), entries[0].size),
+        (Some("seam.bin"), Some(4096))
+    );
+}
+
+/// A check the solver cannot clear: every answer is the challenge, reload and
+/// all, so its rounds run out and it hands nothing back. The resolve must
+/// escalate as it did before the solver — the machine's turn ends with a
+/// person's, not with a swallowed check.
+#[tokio::test]
+async fn generic_escalates_when_the_solver_cannot_clear_a_check() {
+    let body = "<html><head><script>location.reload()</script></head></html>";
+    let app = Router::new().route(
+        "/seam-stuck",
+        get(move || async move {
+            (
+                StatusCode::FORBIDDEN,
+                [
+                    ("cf-mitigated", "challenge"),
+                    ("content-type", "text/html; charset=UTF-8"),
+                    ("set-cookie", "cf_clearance=never-enough; Path=/"),
+                ],
+                body,
+            )
+        })
+        .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let base = serve(app).await;
+    let cfg = config(&base);
+    let (http, tokens) = (http(), Tokens::default());
+    let cx = context(&http, &cfg, &tokens);
+
+    assert!(matches!(
+        generic::resolve(&cx, &format!("{base}/seam-stuck")).await,
+        Err(ResolveError::NeedsUser(Need::Check, _))
+    ));
+}

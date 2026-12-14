@@ -1,0 +1,35 @@
+{
+ "brands": [
+  {
+   "brand": "Not.A/Brand",
+   "version": "24"
+  },
+  {
+   "brand": "Chromium",
+   "version": "158"
+  }
+ ],
+ "mobile": false,
+ "platform": "macOS",
+ "highEntropy": {
+  "architecture": "arm",
+  "bitness": "64",
+  "formFactors": [
+   "Desktop"
+  ],
+  "fullVersionList": [
+   {
+    "brand": "Not.A/Brand",
+    "version": "24.0.0.0"
+   },
+   {
+    "brand": "Chromium",
+    "version": "158.0.8127.89"
+   }
+  ],
+  "model": "",
+  "platformVersion": "26.6.2",
+  "uaFullVersion": "158.0.8127.89",
+  "wow64": false
+ }
+}
