@@ -29,8 +29,12 @@ export function applyTheme(next: Theme) {
 }
 
 export function setTheme(next: Theme) {
+  const prev = theme;
   applyTheme(next);
-  settings.save({ theme: next }).catch(report);
+  settings.save({ theme: next }).catch((e) => {
+    applyTheme(prev);
+    report(e);
+  });
 }
 
 export const THEMES = [

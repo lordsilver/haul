@@ -66,7 +66,8 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let url = format!("http://127.0.0.1:{}/", cli.port);
+    let port = listener.local_addr().map_or(cli.port, |a| a.port());
+    let url = format!("http://127.0.0.1:{port}/");
     let snap = engine.snapshot();
     println!(
         "Proxy: {}",

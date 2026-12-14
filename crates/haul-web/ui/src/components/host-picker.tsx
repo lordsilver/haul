@@ -86,14 +86,16 @@ export function HostPicker({
   const pick = (host: string) => hostRoutes.downloadFrom(ids, host === AUTOMATIC ? null : host).catch(report);
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        {bar ? (
+      {bar ? (
+        <DropdownMenuTrigger asChild>
           <Button variant="ghost">
             <Server />
             {label}
           </Button>
-        ) : (
-          <Hint text="Choose the host to download from">
+        </DropdownMenuTrigger>
+      ) : (
+        <Hint text="Choose the host to download from">
+          <DropdownMenuTrigger asChild>
             <button
               type="button"
               className="inline-flex items-center gap-0.5 rounded-sm underline-offset-2 hover:text-foreground hover:underline"
@@ -101,9 +103,9 @@ export function HostPicker({
               {label}
               <ChevronDown aria-hidden className="size-3" />
             </button>
-          </Hint>
-        )}
-      </DropdownMenuTrigger>
+          </DropdownMenuTrigger>
+        </Hint>
+      )}
       <DropdownMenuContent align="start" className="w-56">
         <DropdownMenuLabel>Download from</DropdownMenuLabel>
         {/* Picked rows that differ have no choice in common: none is ticked. */}

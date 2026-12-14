@@ -21,7 +21,7 @@ type Props = {
 // saying what it asks while it waits; without one a single click acts. An
 // icon-only one spells the question out. Gaining or losing `confirm` starts it
 // afresh, so a question left open is not asked again later.
-export const ConfirmButton = (props: Props) => <Asking key={props.confirm ? 'confirm' : 'plain'} {...props} />;
+export const ConfirmButton = (props: Props) => <Asking key={props.confirm ?? ''} {...props} />;
 
 function Asking({
   label,

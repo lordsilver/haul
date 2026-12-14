@@ -4,9 +4,14 @@ import { externalStore } from '@/lib/external-store';
 import { type ToastKind, toast } from '@/lib/toast';
 
 // What the engine has to tell the person (`notice` events).
-type Notice = { title: string; body: string; kind: 'finished' | 'failed' | 'notice' };
+type Notice = { title: string; body: string; kind: 'finished' | 'failed' | 'notice' | 'release' };
 
-const TONE: Record<Notice['kind'], ToastKind> = { finished: 'success', failed: 'error', notice: 'info' };
+const TONE: Record<Notice['kind'], ToastKind> = {
+  finished: 'success',
+  failed: 'error',
+  notice: 'info',
+  release: 'info',
+};
 
 // Structural equality for plain JSON values: short-circuits on the first
 // differing field with zero string allocations (replaces double JSON.stringify).

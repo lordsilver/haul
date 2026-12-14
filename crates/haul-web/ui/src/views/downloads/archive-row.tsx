@@ -157,7 +157,7 @@ export const ArchiveRow = memo(function ArchiveRow({
       )}
       onMouseDown={(e) => e.shiftKey && e.preventDefault()}
       onClick={(e) => {
-        if ((e.target as HTMLElement).closest('button, a, input, form')) return;
+        if ((e.target as HTMLElement).closest('button, a, input, form, [role=menu]')) return;
         if (picking(e)) pickMany(ids, order.current, { toggle: true, range: e.shiftKey });
       }}
     >

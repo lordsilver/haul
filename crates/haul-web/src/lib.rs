@@ -77,7 +77,7 @@ struct App {
     desktop: Option<Arc<dyn Desktop>>,
     port: u16,
     /// The state as the stream sends it ([`App::states`]).
-    states: Arc<OnceLock<watch::Receiver<Arc<str>>>>,
+    states: Arc<OnceLock<watch::Sender<Arc<str>>>>,
     /// Wakes the state broadcaster when an SSE client connects after 0 clients.
     clients_awake: Arc<tokio::sync::Notify>,
     /// What the engine has to tell, as the stream sends it ([`App::notices`]).
@@ -107,20 +107,20 @@ impl App {
     /// only while active transfers or countdowns are ticking. Started by the
     /// first view that asks; sleeps with 0 wakeups when no view is connected
     /// or when the engine is idle.
-    fn states(&self) -> watch::Receiver<Arc<str>> {
-        let rx = self
+    fn states(&self) -> (watch::Sender<Arc<str>>, watch::Receiver<Arc<str>>) {
+        let tx = self
             .states
             .get_or_init(|| {
-                let (tx, rx) = watch::channel(self.view_json());
+                let (tx, _rx) = watch::channel(self.view_json());
+                let out = tx.clone();
                 let app = self.clone();
                 tokio::spawn(async move {
                     const THROTTLE: Duration = Duration::from_millis(150);
                     let mut changes = app.engine.watch();
                     let mut last_sent = tokio::time::Instant::now() - THROTTLE;
                     loop {
-                        // The receiver kept in `states` counts as one: no
-                        // view is connected. Park until a client subscribes.
-                        if tx.receiver_count() <= 1 {
+                        // Park with zero wakeups while no view is connected.
+                        if out.receiver_count() == 0 {
                             app.clients_awake.notified().await;
                             continue;
                         }
@@ -142,7 +142,7 @@ impl App {
                         changes.borrow_and_update();
                         let next = app.view_json();
                         last_sent = tokio::time::Instant::now();
-                        tx.send_if_modified(|shown| {
+                        out.send_if_modified(|shown| {
                             let changed = **shown != *next;
                             if changed {
                                 *shown = next;
@@ -151,11 +151,12 @@ impl App {
                         });
                     }
                 });
-                rx
+                tx
             })
             .clone();
+        let rx = tx.subscribe();
         self.clients_awake.notify_one();
-        rx
+        (tx, rx)
     }
 
     /// What the engine has to tell the person, as JSON for `notice` events:
@@ -223,6 +224,7 @@ pub(crate) struct Asset {
     file: &'static str,
     content_type: &'static str,
     etag: &'static str,
+    etag_gz: &'static str,
     gzipped: bool,
     body: &'static [u8],
 }
@@ -248,6 +250,7 @@ pub fn router(engine: Engine, desktop: Option<Arc<dyn Desktop>>, port: u16) -> R
                     asset.file,
                     asset.content_type,
                     asset.etag,
+                    asset.etag_gz,
                     asset.gzipped,
                     asset.body,
                 )
@@ -262,6 +265,7 @@ pub fn router(engine: Engine, desktop: Option<Arc<dyn Desktop>>, port: u16) -> R
                         asset.file,
                         asset.content_type,
                         asset.etag,
+                        asset.etag_gz,
                         asset.gzipped,
                         asset.body,
                     )
@@ -404,46 +408,67 @@ fn ui_from_disk(file: &str) -> Option<Vec<u8>> {
 
 fn accepts_gzip(headers: &axum::http::HeaderMap) -> bool {
     headers
-        .get(header::ACCEPT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| {
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
             v.split(',').any(|part| {
                 let mut segs = part.split(';');
                 let enc = segs.next().map(str::trim).unwrap_or("");
                 if !enc.eq_ignore_ascii_case("gzip") {
                     return false;
                 }
-                !segs.any(|p| p.trim().eq_ignore_ascii_case("q=0"))
+                !segs.any(|p| {
+                    let Some((k, val)) = p.split_once('=') else {
+                        return false;
+                    };
+                    k.trim().eq_ignore_ascii_case("q")
+                        && val.trim().parse::<f32>().is_ok_and(|q| q <= 0.0)
+                })
             })
         })
 }
 
+fn if_none_match(headers: &axum::http::HeaderMap, etag: &str) -> bool {
+    let bare = etag.strip_prefix("W/").unwrap_or(etag);
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',').any(|token| {
+                let token = token.trim();
+                token == "*" || token.strip_prefix("W/").unwrap_or(token) == bare
+            })
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn page(
     headers: axum::http::HeaderMap,
     file: &'static str,
     content_type: &'static str,
     etag: &'static str,
+    etag_gz: &'static str,
     gzipped: bool,
     body: &'static [u8],
 ) -> Response {
-    let mut encoded = false;
+    let encoded = gzipped && accepts_gzip(&headers);
+    let repr_etag = if encoded { etag_gz } else { etag };
+    let mut from_disk = false;
     let mut resp = if let Some(bytes) = ui_from_disk(file) {
+        from_disk = true;
         bytes.into_response()
-    } else if headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.split(',').any(|t| t.trim() == etag))
-    {
+    } else if if_none_match(&headers, repr_etag) {
         let mut resp = StatusCode::NOT_MODIFIED.into_response();
         let h = resp.headers_mut();
-        h.insert(header::ETAG, HeaderValue::from_static(etag));
+        h.insert(header::ETAG, HeaderValue::from_static(repr_etag));
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         if gzipped {
             h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
         }
         return resp;
-    } else if gzipped && accepts_gzip(&headers) {
-        encoded = true;
+    } else if encoded {
         body.into_response()
     } else if gzipped {
         use std::io::Read;
@@ -457,12 +482,14 @@ async fn page(
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    h.insert(header::ETAG, HeaderValue::from_static(etag));
-    if gzipped {
-        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    }
-    if encoded {
-        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    if !from_disk {
+        h.insert(header::ETAG, HeaderValue::from_static(repr_etag));
+        if gzipped {
+            h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        if encoded {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
     }
     h.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -520,9 +547,16 @@ async fn state(State(app): State<App>) -> Json<View> {
 /// The full state as `state` events: right away, then as [`App::states`]
 /// makes it.
 async fn events(State(app): State<App>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let mut rx = app.states();
-    rx.borrow_and_update();
+    let (tx, mut rx) = app.states();
     let now = app.view_json();
+    tx.send_if_modified(|shown| {
+        let changed = **shown != *now;
+        if changed {
+            *shown = now.clone();
+        }
+        changed
+    });
+    rx.borrow_and_update();
     let stream = futures_util::stream::unfold((rx, Some(now)), |(mut rx, now)| async move {
         let data = match now {
             Some(data) => data,
@@ -1077,7 +1111,10 @@ async fn open_place(State(app): State<App>, Path(place): Path<String>) -> Respon
 
 #[cfg(test)]
 mod tests {
-    use super::{WAITING_ROUTE, WRAPPERS_ROUTE, add_route, api_routes, debug};
+    use super::{
+        HeaderValue, WAITING_ROUTE, WRAPPERS_ROUTE, accepts_gzip, add_route, api_routes, debug,
+        header, if_none_match,
+    };
 
     /// Every route the server answers is in the docs: the API's in
     /// `docs/api.md`, debug mode's in `docs/debugging.md`. A `{name}` in a
@@ -1160,5 +1197,39 @@ mod tests {
             .decode_utf8()
             .unwrap();
         assert_eq!(back, links, "decodeURIComponent gets the links back");
+    }
+
+    #[test]
+    fn gzip_and_etag_matching_follow_http_rules() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.append(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0.0"),
+        );
+        assert!(!accepts_gzip(&headers));
+        headers.clear();
+        headers.append(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip; q = 0.000"),
+        );
+        assert!(!accepts_gzip(&headers));
+        headers.clear();
+        headers.append(header::ACCEPT_ENCODING, HeaderValue::from_static("br"));
+        headers.append(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("gzip;q=0.5"),
+        );
+        assert!(accepts_gzip(&headers));
+
+        let mut inm = axum::http::HeaderMap::new();
+        inm.append(
+            header::IF_NONE_MATCH,
+            HeaderValue::from_static("W/\"abc-gz\""),
+        );
+        assert!(if_none_match(&inm, "\"abc-gz\""));
+        assert!(!if_none_match(&inm, "\"abc\""));
+        inm.clear();
+        inm.append(header::IF_NONE_MATCH, HeaderValue::from_static("*"));
+        assert!(if_none_match(&inm, "\"abc\""));
     }
 }

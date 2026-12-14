@@ -221,7 +221,15 @@ function Card({ card, s }: { card: WrapperCard; s: State }) {
             </Button>
           ) : null}
           {card.status === 'error' ? (
-            <Button variant="ghost" onClick={() => act(first, 'retry')}>
+            <Button
+              variant="ghost"
+              onClick={() => {
+                const retryIds = s.wrappers
+                  .filter((w) => card.ids.includes(w.id) && w.status === 'error' && !w.lists_nothing && !w.unread)
+                  .map((w) => w.id);
+                void wrappersBulk(retryIds.length ? retryIds : [first], 'retry');
+              }}
+            >
               <RotateCw />
               Retry
             </Button>
@@ -279,12 +287,13 @@ export function Wrappers({ s }: { s: State }) {
             <Button
               variant={failed.length ? 'outline' : 'ghost'}
               disabled={!failed.length}
-              onClick={() =>
-                wrappersBulk(
-                  failed.map((c) => c.open_id),
-                  'retry',
-                )
-              }
+              onClick={() => {
+                const failedCardIds = new Set(failed.flatMap((c) => c.ids));
+                const retryIds = s.wrappers
+                  .filter((w) => failedCardIds.has(w.id) && w.status === 'error' && !w.lists_nothing && !w.unread)
+                  .map((w) => w.id);
+                void wrappersBulk(retryIds.length ? retryIds : failed.map((c) => c.open_id), 'retry');
+              }}
             >
               <RotateCw />
               Retry failed

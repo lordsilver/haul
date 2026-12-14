@@ -13,6 +13,7 @@ use std::{
 use flate2::{Compression, write::GzEncoder};
 
 fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+    println!("cargo::rerun-if-changed={}", dir.display());
     let entries = fs::read_dir(dir).unwrap_or_else(|e| {
         panic!(
             "{}: {e}; build the UI with `pnpm build` in crates/haul-web/ui",
@@ -50,24 +51,19 @@ fn compressible(path: &Path) -> bool {
 }
 
 /// FNV-1a 64-bit digest formatted as a strong ETag (`"<16 hex>"`).
-fn etag(bytes: &[u8]) -> String {
+fn etag_hex(bytes: &[u8]) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    format!("\"{h:016x}\"")
+    format!("{h:016x}")
 }
 
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("out dir"));
     let dist = root.join("ui").join("dist");
-    println!("cargo::rerun-if-changed={}", dist.display());
-    let assets = dist.join("assets");
-    if assets.is_dir() {
-        println!("cargo::rerun-if-changed={}", assets.display());
-    }
     let mut all = Vec::new();
     files(&dist, &mut all);
     all.sort();
@@ -93,7 +89,9 @@ fn main() {
             format!("/{file}")
         };
         let raw = fs::read(path).expect("read UI asset");
-        let tag = etag(&raw);
+        let digest = etag_hex(&raw);
+        let tag = format!("\"{digest}\"");
+        let tag_gz = format!("\"{digest}-gz\"");
         let (gzipped, embedded_path) = if compressible(path) {
             let mut enc = GzEncoder::new(Vec::new(), Compression::best());
             enc.write_all(&raw).expect("gzip UI asset");
@@ -110,7 +108,7 @@ fn main() {
         };
         writeln!(
             table,
-            "    Asset {{ route: {route:?}, file: {file:?}, content_type: {:?}, etag: {tag:?}, gzipped: {gzipped}, body: include_bytes!({:?}) }},",
+            "    Asset {{ route: {route:?}, file: {file:?}, content_type: {:?}, etag: {tag:?}, etag_gz: {tag_gz:?}, gzipped: {gzipped}, body: include_bytes!({:?}) }},",
             content_type(path),
             embedded_path.display().to_string()
         )

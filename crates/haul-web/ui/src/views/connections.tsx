@@ -131,9 +131,14 @@ function YourLine({ s, d }: { s: State; d: SettingsView }) {
             aria-label="How Haul gets a new IP"
             onValueChange={(value) => {
               if (!value) return;
-              setMode(value as typeof mode);
+              const nextMode = value as typeof mode;
+              setMode(nextMode);
               // The command, when set, is what Haul runs: the router needs it gone.
-              if (value === 'router' && d.reconnect_command) save({ reconnect_command: '' });
+              if (nextMode === 'router' && d.reconnect_command) {
+                void save({ reconnect_command: '' }).then((ok) => {
+                  if (!ok) setMode('command');
+                });
+              }
             }}
           >
             <ToggleGroupItem value="router" className="px-3">
@@ -295,12 +300,13 @@ function NordVpn({ s, d }: { s: State; d: SettingsView }) {
                 <Checkbox
                   checked={chosen.has(name)}
                   onCheckedChange={(on) => {
-                    setChosen((prev) => {
-                      const next = new Set(prev);
-                      if (on) next.add(name);
-                      else next.delete(name);
-                      void save({ nordvpn_countries: [...next] }, null);
-                      return next;
+                    const prev = chosen;
+                    const next = new Set(prev);
+                    if (on) next.add(name);
+                    else next.delete(name);
+                    setChosen(next);
+                    void save({ nordvpn_countries: [...next] }, null).then((ok) => {
+                      if (!ok) setChosen(prev);
                     });
                   }}
                 />
