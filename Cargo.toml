@@ -2,8 +2,8 @@
 resolver = "3"
 members = ["crates/*"]
 # The desktop app needs WebKitGTK on Linux, so plain `cargo build` and
-# `cargo test` cover the engine and the web server; add `--workspace` for all.
-default-members = ["crates/haul-core", "crates/haul-web"]
+# `cargo test` cover the engine, CDP driver and web server; add `--workspace` for all.
+default-members = ["crates/haul-core", "crates/haul-cdp", "crates/haul-web"]
 
 [workspace.package]
 version = "0.12.12"

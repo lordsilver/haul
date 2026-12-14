@@ -67,6 +67,18 @@ struct Waiting {
 /// 50–116 s before a walk even started (issue #83).
 pub const PASSES_AT_ONCE: usize = 6;
 
+/// Pass lane cap when backed by a single lightweight Obscura daemon
+/// (`Target.createBrowserContext` uses ~5–6 MB per lane instead of ~200 MB).
+pub const OBSCURA_PASSES_AT_ONCE: usize = 16;
+
+fn passes_at_once() -> usize {
+    if std::env::var_os("HAUL_OBSCURA").is_some_and(|p| std::path::Path::new(&p).is_file()) {
+        OBSCURA_PASSES_AT_ONCE
+    } else {
+        PASSES_AT_ONCE
+    }
+}
+
 impl Engine {
     /// The browser's next step. A pass that fails to start should be told
     /// with [`Engine::page_wants_person`], which asks the person instead.
@@ -116,7 +128,7 @@ impl Engine {
             .iter()
             .map(|w| crate::hosts::site_of(&w.page))
             .collect();
-        let busy = rowless || running.len().max(b.out_of_sight.len()) >= PASSES_AT_ONCE;
+        let busy = rowless || running.len().max(b.out_of_sight.len()) >= passes_at_once();
         // A page opened only to look a file up waits for its host's turn
         // (plan LOOK-01).
         let due = |w: &Waiting| !w.lookup || st.budgets.ready(&crate::hosts::host_of(&w.page), now);

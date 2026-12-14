@@ -2201,6 +2201,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "haul-cdp"
+version = "0.12.12"
+dependencies = [
+ "futures-util",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "haul-core"
 version = "0.12.12"
 dependencies = [
@@ -2254,6 +2268,7 @@ version = "0.12.12"
 dependencies = [
  "arboard",
  "base64 0.23.1",
+ "haul-cdp",
  "haul-core",
  "haul-web",
  "open",
@@ -5910,6 +5925,18 @@ dependencies = [
  "futures-util",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "tokio-tungstenite"
+version = "0.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "17a073bfed563fa236697a068031408a93cd9522e08abf9933ead3e73411bd71"
+dependencies = [
+ "futures-util",
+ "log",
+ "tokio",
+ "tungstenite",
 ]
 
 [[package]]

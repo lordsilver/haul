@@ -13,6 +13,7 @@ tauri-build = { version = "2.7.2", features = [] }
 [dependencies]
 arboard = { version = "3.6.1", default-features = false }
 base64 = "0.23.1"
+haul-cdp = { path = "../haul-cdp" }
 haul-core = { path = "../haul-core" }
 haul-web = { path = "../haul-web" }
 open = "5.4.4"

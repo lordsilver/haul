@@ -526,6 +526,7 @@ pub fn shutdown_pool() {
             scope.spawn(move || warm.close("shutdown", ""));
         }
     });
+    haul_cdp::block_on(haul_cdp::shared_pool().shutdown_all());
 }
 
 /// Number of idle warm browsers currently parked in the pool.
@@ -717,6 +718,31 @@ fn finish_warm_tab(
 /// so Cloudflare clearance cookies and the already-hidden browser window are
 /// reused with a fresh tab per pass.
 pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
+    if p.hand_clearance
+        && let Some(obscura_exe) = haul_cdp::discover_obscura()
+    {
+        let site = hosts::site_of(p.url);
+        let cookies_dir = p
+            .profile
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("cookies");
+        let mut cfg = haul_cdp::DaemonConfig::obscura(obscura_exe, cookies_dir);
+        cfg.proxy = p.proxy;
+        let stop = p.handle.stop.clone();
+        let url = p.url.to_string();
+        let timeout = p.show_after;
+        let cleared = haul_cdp::block_on(async move {
+            let daemon = haul_cdp::shared_pool().get_or_create(cfg).await;
+            haul_cdp::pass_clearance(&daemon, &site, &url, None, timeout, &stop).await
+        });
+        if let Ok(Some((cookies, agent))) = cleared {
+            return Ok(Outcome::Cleared { cookies, agent });
+        }
+        if p.handle.stop.load(Ordering::Relaxed) {
+            return Ok(Outcome::Closed(Closed::Stopped));
+        }
+    }
     let started = Instant::now();
     let headless = !p.force_offscreen && headless();
     let key = PoolKey {

@@ -1,0 +1,698 @@
+//! Single-process browser daemon pool using `Target.createBrowserContext`.
+//!
+//! One long-lived daemon (Obscura stealth or Chromium/Edge) hosts concurrent
+//! passes in isolated browser contexts, with per-site cookies restored and
+//! persisted through [`CookieJar`].
+
+use std::{
+    collections::HashMap,
+    future::Future,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    process::{Child, Command},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
+};
+
+use crate::{
+    client::{CdpClient, CdpSession},
+    cookies::{CookieJar, StoredCookie},
+};
+
+/// Which CDP browser engine backs a [`BrowserDaemon`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EngineKind {
+    /// Obscura (`obscura serve --host 127.0.0.1 --port 0 --ready-file ...`).
+    Obscura,
+    /// Chromium-family browser (Edge, Chrome, ungoogled-chromium).
+    Chromium,
+}
+
+/// Configuration for a single shared [`BrowserDaemon`].
+#[derive(Debug, Clone)]
+pub struct DaemonConfig {
+    pub kind: EngineKind,
+    pub exe: PathBuf,
+    pub cookies_dir: PathBuf,
+    /// Shared `--user-data-dir` for Chromium (ignored by Obscura).
+    pub shared_profile_dir: Option<PathBuf>,
+    /// Optional default proxy for the daemon.
+    pub proxy: Option<SocketAddr>,
+    /// Maximum concurrent isolated browser contexts hosted by this daemon.
+    pub max_concurrency: usize,
+    /// Allow loopback/private-network targets (needed for local test fixtures).
+    pub allow_private_network: bool,
+    /// Run Chromium in windowless `--headless=new` mode (ignored by Obscura).
+    pub headless: bool,
+}
+
+impl DaemonConfig {
+    pub fn obscura(exe: impl Into<PathBuf>, cookies_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            kind: EngineKind::Obscura,
+            exe: exe.into(),
+            cookies_dir: cookies_dir.into(),
+            shared_profile_dir: None,
+            proxy: None,
+            max_concurrency: 16,
+            allow_private_network: false,
+            headless: true,
+        }
+    }
+
+    pub fn chromium(
+        exe: impl Into<PathBuf>,
+        cookies_dir: impl Into<PathBuf>,
+        shared_profile_dir: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            kind: EngineKind::Chromium,
+            exe: exe.into(),
+            cookies_dir: cookies_dir.into(),
+            shared_profile_dir: Some(shared_profile_dir.into()),
+            proxy: None,
+            max_concurrency: 6,
+            allow_private_network: false,
+            headless: false,
+        }
+    }
+}
+
+struct RunningDaemon {
+    child: Child,
+    client: CdpClient,
+    ready_file: Option<PathBuf>,
+}
+
+impl RunningDaemon {
+    async fn stop(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        if let Some(ref path) = self.ready_file {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Single long-lived browser daemon hosting isolated pass contexts.
+pub struct BrowserDaemon {
+    config: DaemonConfig,
+    cookies: CookieJar,
+    permits: Arc<Semaphore>,
+    running: Mutex<Option<RunningDaemon>>,
+}
+
+impl BrowserDaemon {
+    pub fn new(config: DaemonConfig) -> Self {
+        let concurrency = config.max_concurrency.max(1);
+        let cookies = CookieJar::new(&config.cookies_dir);
+        Self {
+            config,
+            cookies,
+            permits: Arc::new(Semaphore::new(concurrency)),
+            running: Mutex::new(None),
+        }
+    }
+
+    pub fn kind(&self) -> EngineKind {
+        self.config.kind
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.config.max_concurrency.max(1)
+    }
+
+    /// Number of passes currently holding a context in this daemon.
+    pub fn active_passes(&self) -> usize {
+        self.max_concurrency()
+            .saturating_sub(self.permits.available_permits())
+    }
+
+    pub fn cookies(&self) -> &CookieJar {
+        &self.cookies
+    }
+
+    /// Ensures the daemon process is alive and returns its multiplexed [`CdpClient`].
+    pub async fn client(&self) -> Result<CdpClient, String> {
+        let mut guard = self.running.lock().await;
+        if let Some(ref mut daemon) = *guard {
+            let exited = daemon.child.try_wait().ok().flatten().is_some();
+            if !exited && daemon.client.is_connected() {
+                return Ok(daemon.client.clone());
+            }
+            daemon.stop().await;
+            *guard = None;
+        }
+        let started = spawn_daemon(&self.config).await?;
+        let client = started.client.clone();
+        *guard = Some(started);
+        Ok(client)
+    }
+
+    /// Opens an isolated browser context (`Target.createBrowserContext`) and
+    /// target page for `site`, restoring any saved cookies from [`CookieJar`].
+    pub async fn open_pass(
+        &self,
+        site: &str,
+        proxy_override: Option<SocketAddr>,
+    ) -> Result<PassContext, String> {
+        let permit = Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| "browser daemon semaphore closed".to_string())?;
+        let client = self.client().await?;
+
+        let mut ctx_params = json!({});
+        if self.config.kind == EngineKind::Chromium
+            && let Some(proxy) = proxy_override.or(self.config.proxy)
+        {
+            ctx_params["proxyServer"] = Value::String(format!("http://{proxy}"));
+        }
+        let created = client
+            .call("Target.createBrowserContext", ctx_params)
+            .await?;
+        let browser_context_id = created
+            .get("browserContextId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Target.createBrowserContext returned no browserContextId".to_string())?
+            .to_string();
+
+        let target = match client
+            .call(
+                "Target.createTarget",
+                json!({
+                    "url": "about:blank",
+                    "browserContextId": browser_context_id,
+                }),
+            )
+            .await
+        {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = client
+                    .call(
+                        "Target.disposeBrowserContext",
+                        json!({ "browserContextId": browser_context_id }),
+                    )
+                    .await;
+                return Err(e);
+            }
+        };
+        let target_id = target
+            .get("targetId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Target.createTarget returned no targetId".to_string())?
+            .to_string();
+
+        let session = match client.attach_target(&target_id).await {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = client
+                    .call(
+                        "Target.disposeBrowserContext",
+                        json!({ "browserContextId": browser_context_id }),
+                    )
+                    .await;
+                return Err(e);
+            }
+        };
+
+        let _ = session.call("Page.enable", json!({})).await;
+        let _ = session.call("DOM.enable", json!({})).await;
+        let _ = session.call("Network.enable", json!({})).await;
+        if let Err(e) = self.cookies.restore_into(&session, site).await {
+            tracing::debug!(site, error = %e, "could not restore persisted cookies");
+        }
+
+        Ok(PassContext {
+            client,
+            session,
+            cookies: self.cookies.clone(),
+            site: site.to_string(),
+            browser_context_id,
+            target_id,
+            disposed: false,
+            _permit: permit,
+        })
+    }
+
+    /// Gracefully stops the running daemon process, if any.
+    pub async fn shutdown(&self) {
+        let mut guard = self.running.lock().await;
+        if let Some(mut daemon) = guard.take() {
+            daemon.stop().await;
+        }
+    }
+}
+
+/// Discovers an Obscura binary from `HAUL_OBSCURA` or bundled next to the
+/// current executable (`browser/obscura[.exe]` or `resources/browser/obscura[.exe]`).
+pub fn discover_obscura() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("HAUL_OBSCURA").map(PathBuf::from) {
+        return path.is_file().then_some(path);
+    }
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    discover_obscura_in(&dir)
+}
+
+fn discover_obscura_in(dir: &Path) -> Option<PathBuf> {
+    let candidates: &[&str] = if cfg!(windows) {
+        &[r"browser\obscura.exe", r"resources\browser\obscura.exe"]
+    } else {
+        &["browser/obscura", "resources/browser/obscura"]
+    };
+    candidates
+        .iter()
+        .map(|rel| dir.join(rel))
+        .find(|p| p.is_file())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DaemonKey {
+    kind: EngineKind,
+    exe: PathBuf,
+    proxy: Option<SocketAddr>,
+}
+
+/// Shared registry of long-lived [`BrowserDaemon`]s keyed by `(EngineKind, exe, proxy)`.
+pub struct DaemonPool {
+    daemons: Mutex<HashMap<DaemonKey, Arc<BrowserDaemon>>>,
+}
+
+impl DaemonPool {
+    pub fn new() -> Self {
+        Self {
+            daemons: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns an existing daemon matching `config` or registers a new one.
+    pub async fn get_or_create(&self, config: DaemonConfig) -> Arc<BrowserDaemon> {
+        let key = DaemonKey {
+            kind: config.kind,
+            exe: config.exe.clone(),
+            proxy: config.proxy,
+        };
+        let mut map = self.daemons.lock().await;
+        Arc::clone(
+            map.entry(key)
+                .or_insert_with(|| Arc::new(BrowserDaemon::new(config))),
+        )
+    }
+
+    /// Total active pass contexts across all daemons in the pool.
+    pub async fn active_passes(&self) -> usize {
+        let daemons: Vec<Arc<BrowserDaemon>> = {
+            let map = self.daemons.lock().await;
+            map.values().cloned().collect()
+        };
+        daemons.iter().map(|d| d.active_passes()).sum()
+    }
+
+    /// Shuts down every daemon managed by this pool.
+    pub async fn shutdown_all(&self) {
+        let daemons: Vec<Arc<BrowserDaemon>> = {
+            let mut map = self.daemons.lock().await;
+            map.drain().map(|(_, d)| d).collect()
+        };
+        for daemon in daemons {
+            daemon.shutdown().await;
+        }
+    }
+}
+
+impl Default for DaemonPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static SHARED_POOL: LazyLock<DaemonPool> = LazyLock::new(DaemonPool::new);
+
+/// Process-wide shared [`DaemonPool`] used by desktop passes.
+pub fn shared_pool() -> &'static DaemonPool {
+    &SHARED_POOL
+}
+
+static CDP_RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("haul-cdp")
+        .enable_all()
+        .build()
+        .expect("haul-cdp tokio runtime")
+});
+
+/// Runs an async `haul-cdp` operation to completion on the crate's dedicated
+/// background runtime, safe to call from synchronous threads and tests alike.
+pub fn block_on<F: Future>(future: F) -> F::Output {
+    CDP_RUNTIME.block_on(future)
+}
+
+/// Runs a check-quiet clearance pass for `url` using a single shared
+/// [`BrowserDaemon`] context: waits without executing page JS until the check
+/// navigates away or issues `cf_clearance` / `aws-waf-token`, persists cookies,
+/// and returns `(set_cookie_lines, user_agent)` when cleared.
+pub async fn pass_clearance(
+    daemon: &BrowserDaemon,
+    site: &str,
+    url: &str,
+    proxy_override: Option<SocketAddr>,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<Option<(Vec<String>, Option<String>)>, String> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let mut pass = daemon.open_pass(site, proxy_override).await?;
+    pass.session()
+        .call("Page.navigate", json!({ "url": url }))
+        .await?;
+
+    let deadline = Instant::now() + timeout;
+    let mut cleared = false;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            let _ = pass.finish().await;
+            return Ok(None);
+        }
+        let step = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(500));
+        match crate::probe::wait_check_clear(pass.session_mut(), url, step).await {
+            crate::probe::CheckOutcome::Cleared { .. } => {
+                if crate::probe::has_clearance_cookie(pass.session())
+                    .await
+                    .unwrap_or(false)
+                {
+                    cleared = true;
+                    break;
+                }
+            }
+            crate::probe::CheckOutcome::Disconnected => {
+                let _ = pass.finish().await;
+                return Err("browser daemon disconnected during clearance pass".into());
+            }
+            crate::probe::CheckOutcome::TimedOut => {}
+        }
+    }
+
+    let agent = if cleared {
+        pass.session()
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": "navigator.userAgent", "returnByValue": true }),
+            )
+            .await
+            .ok()
+            .and_then(|v| {
+                v.pointer("/result/value")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+    } else {
+        None
+    };
+
+    let saved = pass.finish().await?;
+    if !cleared {
+        return Ok(None);
+    }
+    let lines: Vec<String> = saved
+        .iter()
+        .filter(|c| {
+            c.name.starts_with("cf_") || c.name.starts_with("__cf") || c.name == "aws-waf-token"
+        })
+        .map(StoredCookie::to_set_cookie_line)
+        .collect();
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((lines, agent)))
+}
+
+/// An isolated pass session owned by a [`BrowserDaemon`].
+pub struct PassContext {
+    client: CdpClient,
+    session: CdpSession,
+    cookies: CookieJar,
+    site: String,
+    browser_context_id: String,
+    target_id: String,
+    disposed: bool,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl PassContext {
+    pub fn site(&self) -> &str {
+        &self.site
+    }
+
+    pub fn browser_context_id(&self) -> &str {
+        &self.browser_context_id
+    }
+
+    pub fn target_id(&self) -> &str {
+        &self.target_id
+    }
+
+    pub fn session(&self) -> &CdpSession {
+        &self.session
+    }
+
+    pub fn session_mut(&mut self) -> &mut CdpSession {
+        &mut self.session
+    }
+
+    /// Saves cookies captured during the pass back to [`CookieJar`], closes
+    /// the target, disposes the isolated browser context, and releases the
+    /// concurrency permit.
+    pub async fn finish(mut self) -> Result<Vec<StoredCookie>, String> {
+        let saved = self
+            .cookies
+            .capture_from(&self.session, &self.site)
+            .await
+            .unwrap_or_default();
+        self.dispose_now().await;
+        Ok(saved)
+    }
+
+    async fn dispose_now(&mut self) {
+        if self.disposed {
+            return;
+        }
+        self.disposed = true;
+        let _ = self
+            .client
+            .call("Target.closeTarget", json!({ "targetId": self.target_id }))
+            .await;
+        let _ = self
+            .client
+            .call(
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": self.browser_context_id }),
+            )
+            .await;
+    }
+}
+
+impl Drop for PassContext {
+    fn drop(&mut self) {
+        if !self.disposed && self.client.is_connected() {
+            let client = self.client.clone();
+            let target_id = self.target_id.clone();
+            let bcid = self.browser_context_id.clone();
+            client.notify_in(None, "Target.closeTarget", json!({ "targetId": target_id }));
+            client.notify_in(
+                None,
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": bcid }),
+            );
+        }
+    }
+}
+
+async fn spawn_daemon(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
+    match cfg.kind {
+        EngineKind::Obscura => spawn_obscura(cfg).await,
+        EngineKind::Chromium => spawn_chromium(cfg).await,
+    }
+}
+
+async fn spawn_obscura(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
+    std::fs::create_dir_all(&cfg.cookies_dir)
+        .map_err(|e| format!("create cookies dir {}: {e}", cfg.cookies_dir.display()))?;
+    let ready_file = cfg.cookies_dir.join(format!(
+        ".obscura-ready-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&ready_file);
+
+    let mut cmd = Command::new(&cfg.exe);
+    cmd.args([
+        "serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--ready-file",
+    ])
+    .arg(&ready_file);
+    if cfg.allow_private_network {
+        cmd.arg("--allow-private-network");
+    }
+    if let Some(proxy) = cfg.proxy {
+        cmd.args(["--proxy", &format!("http://{proxy}")]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("launch obscura {}: {e}", cfg.exe.display()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (host, port) = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            let _ = std::fs::remove_file(&ready_file);
+            return Err(format!("obscura exited during startup ({status})"));
+        }
+        if let Ok(text) = std::fs::read_to_string(&ready_file)
+            && let Ok(v) = serde_json::from_str::<Value>(text.trim())
+            && let (Some(h), Some(p)) = (
+                v.get("host").and_then(Value::as_str),
+                v.get("port").and_then(Value::as_u64),
+            )
+        {
+            break (h.to_string(), p as u16);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill().await;
+            let _ = std::fs::remove_file(&ready_file);
+            return Err("obscura did not become ready within 10s".into());
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+
+    let ws_url = fetch_ws_debugger_url(&host, port, Duration::from_secs(5)).await?;
+    let client = CdpClient::connect(&ws_url).await?;
+    Ok(RunningDaemon {
+        child,
+        client,
+        ready_file: Some(ready_file),
+    })
+}
+
+async fn spawn_chromium(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
+    let profile = cfg
+        .shared_profile_dir
+        .clone()
+        .unwrap_or_else(|| cfg.cookies_dir.join("chromium-shared"));
+    std::fs::create_dir_all(&profile)
+        .map_err(|e| format!("create shared profile {}: {e}", profile.display()))?;
+    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|l| l.local_addr())
+        .map_err(|e| format!("reserve DevTools port: {e}"))?
+        .port();
+
+    let mut args = vec![
+        format!("--remote-debugging-port={port}"),
+        format!("--user-data-dir={}", profile.display()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-search-engine-choice-screen".into(),
+        "--disable-blink-features=AutomationControlled".into(),
+    ];
+    if cfg.headless {
+        args.push("--headless=new".into());
+    } else {
+        args.push("--window-position=-20000,-20000".into());
+    }
+    if let Some(proxy) = cfg.proxy {
+        args.push(format!("--proxy-server=http://{proxy}"));
+    }
+    args.push("about:blank".into());
+
+    let mut cmd = Command::new(&cfg.exe);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("launch chromium {}: {e}", cfg.exe.display()))?;
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let ws_url = loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("chromium exited during startup ({status})"));
+        }
+        if let Ok(url) = fetch_ws_debugger_url("127.0.0.1", port, Duration::from_millis(500)).await
+        {
+            break url;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill().await;
+            return Err("chromium DevTools did not answer within 15s".into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    let client = CdpClient::connect(&ws_url).await?;
+    Ok(RunningDaemon {
+        child,
+        client,
+        ready_file: None,
+    })
+}
+
+/// Lightweight loopback HTTP/1.1 `GET /json/version` without pulling in an
+/// extra HTTP client dependency.
+async fn fetch_ws_debugger_url(host: &str, port: u16, timeout: Duration) -> Result<String, String> {
+    tokio::time::timeout(timeout, async {
+        let mut stream = TcpStream::connect((host, port))
+            .await
+            .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        let req = format!(
+            "GET /json/version HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("write /json/version: {e}"))?;
+        let mut buf = Vec::with_capacity(1024);
+        stream
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("read /json/version: {e}"))?;
+        let text = String::from_utf8_lossy(&buf);
+        let (_, body) = text
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| "malformed HTTP response from /json/version".to_string())?;
+        let v: Value = serde_json::from_str(body.trim())
+            .map_err(|e| format!("parse /json/version JSON: {e}"))?;
+        v.get("webSocketDebuggerUrl")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| "/json/version missing webSocketDebuggerUrl".to_string())
+    })
+    .await
+    .map_err(|_| format!("timeout reading http://{host}:{port}/json/version"))?
+}
