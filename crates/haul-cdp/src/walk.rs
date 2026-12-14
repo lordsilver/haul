@@ -305,7 +305,7 @@ pub async fn pass_walk(
     config: WalkConfig,
     stop: &AtomicBool,
     allow_nav: impl Fn(&str) -> bool + Send + Sync + 'static,
-    is_target: &dyn Fn(&str) -> bool,
+    is_target: &(dyn Fn(&str) -> bool + Sync),
 ) -> Result<WalkOutcome, String> {
     if stop.load(Ordering::Relaxed) {
         return Ok(WalkOutcome::Stopped);
@@ -352,19 +352,7 @@ pub async fn pass_walk(
             }
         }
         if let Some((dl_url, name)) = download {
-            let agent = pass
-                .session()
-                .call(
-                    "Runtime.evaluate",
-                    json!({ "expression": "navigator.userAgent", "returnByValue": true }),
-                )
-                .await
-                .ok()
-                .and_then(|v| {
-                    v.pointer("/result/value")
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                });
+            let agent = probe::user_agent(pass.session()).await;
             let cookies = pass.finish().await.unwrap_or_default();
             return Ok(WalkOutcome::File {
                 url: dl_url,

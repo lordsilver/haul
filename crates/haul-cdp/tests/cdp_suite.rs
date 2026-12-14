@@ -13,7 +13,10 @@ use std::{
 };
 
 use futures_util::{SinkExt, StreamExt};
-use haul_cdp::{BrowserDaemon, CdpClient, CheckOutcome, DaemonConfig, probe};
+use haul_cdp::{
+    BrowserDaemon, CdpClient, CheckOutcome, CheckboxGateState, CookieJar, DaemonConfig,
+    FallbackCache, FetchAction, StoredCookie, probe,
+};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -517,4 +520,395 @@ async fn obscura_daemon_clears_trap_clicks_and_persists_cookies() {
     }
 
     daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn rich_fetch_handler_auto_dialogs_and_browser_download_routing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let fetch_replies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let dialog_replies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let fetch_srv = Arc::clone(&fetch_replies);
+    let dialog_srv = Arc::clone(&dialog_replies);
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut stream) = ws.split();
+        let mut next_sess = 1u64;
+
+        while let Some(Ok(Message::Text(text))) = stream.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap();
+            let session_id = req
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+
+            match method {
+                "Target.attachToTarget" => {
+                    let sid = format!("sess-{next_sess}");
+                    next_sess += 1;
+                    let reply = json!({ "id": id, "result": { "sessionId": sid } });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+                "Fetch.continueRequest" | "Fetch.failRequest" | "Fetch.fulfillRequest" => {
+                    fetch_srv.lock().unwrap().push(req);
+                    let reply = json!({ "id": id, "result": {} });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+                "Page.handleJavaScriptDialog" => {
+                    dialog_srv.lock().unwrap().push(req);
+                    let reply = json!({ "id": id, "result": {} });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+                "Page.navigate" => {
+                    let sid = session_id.unwrap();
+                    // Emit paused Document + Script requests, a JS dialog, a
+                    // child frame attach, and two browser-level downloads (one
+                    // for child frame of sess-1, one for main frame of sess-2).
+                    let events = [
+                        json!({
+                            "method": "Fetch.requestPaused",
+                            "sessionId": sid,
+                            "params": {
+                                "requestId": "req-ok",
+                                "resourceType": "Document",
+                                "request": { "url": "https://site.example/page" }
+                            }
+                        }),
+                        json!({
+                            "method": "Fetch.requestPaused",
+                            "sessionId": sid,
+                            "params": {
+                                "requestId": "req-ad-nav",
+                                "resourceType": "Document",
+                                "request": { "url": "https://ads.example/pop" }
+                            }
+                        }),
+                        json!({
+                            "method": "Fetch.requestPaused",
+                            "sessionId": sid,
+                            "params": {
+                                "requestId": "req-ad-js",
+                                "resourceType": "Script",
+                                "request": { "url": "https://ads.example/pop.js" }
+                            }
+                        }),
+                        json!({
+                            "method": "Page.javascriptDialogOpening",
+                            "sessionId": sid,
+                            "params": { "message": "Stay?", "type": "alert" }
+                        }),
+                        json!({
+                            "method": "Page.frameAttached",
+                            "sessionId": sid,
+                            "params": { "frameId": "child-1", "parentFrameId": "t1" }
+                        }),
+                        // Browser-level download (no sessionId) targeting child frame of t1.
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": "child-1",
+                                "url": "https://files.example/archive.part1.rar",
+                                "suggestedFilename": "archive.part1.rar"
+                            }
+                        }),
+                        // Browser-level download targeting t2's main frame.
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": "t2",
+                                "url": "https://other.example/video.mkv",
+                                "suggestedFilename": "video.mkv"
+                            }
+                        }),
+                    ];
+                    for ev in events {
+                        let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                    }
+                    let reply = json!({ "id": id, "result": {} });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+                _ => {
+                    let reply = json!({ "id": id, "result": {} });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+    let mut s1 = client.attach_target("t1").await.unwrap();
+    let mut s2 = client.attach_target("t2").await.unwrap();
+    assert_eq!(s1.target_id(), "t1");
+    assert_eq!(s2.target_id(), "t2");
+
+    s1.set_auto_dismiss_dialogs(true);
+    s1.set_fetch_handler(|params| {
+        let rtype = params["resourceType"].as_str().unwrap_or("Document");
+        let url = params["request"]["url"].as_str().unwrap_or("");
+        if rtype == "Script" {
+            FetchAction::Fail("BlockedByClient")
+        } else if url.contains("ads.example") {
+            FetchAction::Fulfill {
+                status: 204,
+                content_type: None,
+                cors: false,
+            }
+        } else {
+            FetchAction::Continue
+        }
+    });
+
+    s1.call(
+        "Page.navigate",
+        json!({ "url": "https://site.example/page" }),
+    )
+    .await
+    .unwrap();
+
+    // Collect events routed to s1 (dialog + child-1 download, NEVER t2's download).
+    let mut s1_methods = Vec::new();
+    let mut s1_dl = None;
+    while let Some(ev) = s1.recv_event_timeout(Duration::from_millis(150)).await {
+        if ev.method == "Browser.downloadWillBegin" {
+            s1_dl = ev.params["url"].as_str().map(str::to_string);
+        }
+        s1_methods.push(ev.method);
+    }
+    assert!(
+        s1_methods
+            .iter()
+            .any(|m| m == "Page.javascriptDialogOpening")
+    );
+    assert_eq!(
+        s1_dl.as_deref(),
+        Some("https://files.example/archive.part1.rar")
+    );
+
+    // s2 receives ONLY its own download event (zero cross-talk from s1).
+    let s2_ev = s2
+        .recv_event_timeout(Duration::from_millis(150))
+        .await
+        .expect("s2 should receive its own download");
+    assert_eq!(s2_ev.method, "Browser.downloadWillBegin");
+    assert_eq!(
+        s2_ev.params["url"].as_str(),
+        Some("https://other.example/video.mkv")
+    );
+
+    // Reader task answered all 3 Fetch pauses + auto-dismissed the dialog.
+    let fetches = fetch_replies.lock().unwrap().clone();
+    assert_eq!(fetches.len(), 3, "{fetches:?}");
+    assert_eq!(fetches[0]["method"], "Fetch.continueRequest");
+    assert_eq!(fetches[1]["method"], "Fetch.fulfillRequest");
+    assert_eq!(fetches[1]["params"]["responseCode"], 204);
+    assert_eq!(fetches[2]["method"], "Fetch.failRequest");
+    assert_eq!(fetches[2]["params"]["errorReason"], "BlockedByClient");
+
+    let dialogs = dialog_replies.lock().unwrap().clone();
+    assert_eq!(dialogs.len(), 1);
+    assert_eq!(dialogs[0]["params"]["accept"], true);
+}
+
+#[tokio::test]
+async fn checkbox_gate_probe_isolated_world_and_user_agent() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mode = Arc::new(AtomicUsize::new(0)); // 0=checkbox, 1=puzzle, 2=answered
+    let mode_srv = Arc::clone(&mode);
+    let world_calls = Arc::new(AtomicUsize::new(0));
+    let world_srv = Arc::clone(&world_calls);
+    let eval_calls = Arc::new(AtomicUsize::new(0));
+    let eval_srv = Arc::clone(&eval_calls);
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut stream) = ws.split();
+        let mut stale_once = true;
+
+        while let Some(Ok(Message::Text(text))) = stream.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap();
+
+            let reply = match method {
+                "Target.attachToTarget" => json!({ "id": id, "result": { "sessionId": "s1" } }),
+                "Browser.getVersion" => {
+                    json!({ "id": id, "result": { "userAgent": "HaulTestBrowser/1.0" } })
+                }
+                "DOM.getDocument" => json!({ "id": id, "result": { "root": { "nodeId": 1 } } }),
+                "DOM.querySelector" => {
+                    let sel = req["params"]["selector"].as_str().unwrap_or("");
+                    let nid = if sel.contains("g-recaptcha-response") {
+                        10
+                    } else if sel.contains(".g-recaptcha") {
+                        20
+                    } else if sel.contains("checkbox") {
+                        30
+                    } else {
+                        0
+                    };
+                    json!({ "id": id, "result": { "nodeId": nid } })
+                }
+                "DOM.querySelectorAll" => json!({ "id": id, "result": { "nodeIds": [] } }),
+                "DOM.scrollIntoViewIfNeeded" => json!({ "id": id, "result": {} }),
+                "DOM.resolveNode" => {
+                    json!({ "id": id, "result": { "object": { "objectId": "o1" } } })
+                }
+                "Runtime.callFunctionOn" => {
+                    let val = if mode_srv.load(Ordering::Relaxed) == 2 {
+                        "solved-token"
+                    } else {
+                        ""
+                    };
+                    json!({ "id": id, "result": { "result": { "value": val } } })
+                }
+                "DOM.getBoxModel" => {
+                    let nid = req["params"]["nodeId"].as_i64().unwrap_or(0);
+                    let m = mode_srv.load(Ordering::Relaxed);
+                    let (w, h, x, y) = if nid == 20 && m == 1 {
+                        (480.0, 480.0, 10.0, 10.0)
+                    } else if nid == 30 {
+                        (24.0, 24.0, 30.0, 50.0)
+                    } else {
+                        (300.0, 76.0, 20.0, 40.0)
+                    };
+                    json!({
+                        "id": id,
+                        "result": {
+                            "model": { "width": w, "height": h, "border": [x, y, x + w, y, x + w, y + h, x, y + h] }
+                        }
+                    })
+                }
+                "Page.createIsolatedWorld" => {
+                    let wid = world_srv.fetch_add(1, Ordering::Relaxed) as i64 + 100;
+                    json!({ "id": id, "result": { "executionContextId": wid } })
+                }
+                "Runtime.evaluate" => {
+                    eval_srv.fetch_add(1, Ordering::Relaxed);
+                    if req["params"]["contextId"].as_i64() == Some(100) && stale_once {
+                        stale_once = false;
+                        json!({ "id": id, "error": { "code": -32000, "message": "Cannot find context" } })
+                    } else {
+                        json!({ "id": id, "result": { "result": { "value": "ok-from-world" } } })
+                    }
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            let _ = sink.send(Message::Text(reply.to_string().into())).await;
+        }
+    });
+
+    let client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+    let mut sess = client.attach_target("t1").await.unwrap();
+
+    // Pure-CDP userAgent + checkbox gate probe: zero Runtime.evaluate calls.
+    assert_eq!(
+        probe::user_agent(&sess).await.as_deref(),
+        Some("HaulTestBrowser/1.0")
+    );
+    assert_eq!(
+        probe::checkbox_gate_probe(&sess).await.unwrap(),
+        CheckboxGateState::Checkbox { x: 42.0, y: 62.0 }
+    );
+    mode.store(1, Ordering::Relaxed);
+    assert_eq!(
+        probe::checkbox_gate_probe(&sess).await.unwrap(),
+        CheckboxGateState::Puzzle
+    );
+    mode.store(2, Ordering::Relaxed);
+    assert_eq!(
+        probe::checkbox_gate_probe(&sess).await.unwrap(),
+        CheckboxGateState::NoneOrAnswered
+    );
+    assert_eq!(eval_calls.load(Ordering::Relaxed), 0);
+
+    // evaluate_apart recreates its isolated world automatically on stale context.
+    let val = sess.evaluate_apart("1+1").await.unwrap();
+    assert_eq!(val, Value::String("ok-from-world".into()));
+    assert_eq!(world_calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn obscura_fallback_cache_and_concurrent_cookie_saves() {
+    let cache = FallbackCache::new();
+    assert!(!cache.should_skip("site.example"));
+    assert!(cache.mark("Site.Example"));
+    assert!(!cache.mark("site.example"));
+    assert!(cache.should_skip("SITE.EXAMPLE"));
+    assert_eq!(cache.len(), 1);
+    cache.clear();
+    assert!(cache.is_empty());
+
+    // Concurrent CookieJar::save calls for the same site must not collide on temp files.
+    let dir = tempfile::tempdir().unwrap();
+    let jar = CookieJar::new(dir.path());
+    let mut tasks = Vec::new();
+    for i in 0..16u32 {
+        let jar = jar.clone();
+        tasks.push(tokio::spawn(async move {
+            let cookie = StoredCookie {
+                name: format!("c{i}"),
+                value: format!("v{i}"),
+                domain: "site.example".into(),
+                path: "/".into(),
+                expires: -1.0,
+                http_only: false,
+                secure: false,
+                same_site: None,
+            };
+            jar.save("site.example", &[cookie]).unwrap();
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(jar.load("site.example").len(), 1);
+}
+
+#[test]
+fn high_level_pass_futures_are_send() {
+    fn assert_send<T: Send>(_: &T) {}
+
+    let daemon = BrowserDaemon::new(DaemonConfig::obscura("/nonexistent", "/tmp"));
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let f1 = haul_cdp::pass_clearance(
+        &daemon,
+        "site.example",
+        "https://site.example",
+        None,
+        Duration::from_secs(1),
+        &stop,
+    );
+    assert_send(&f1);
+
+    let on_links = |_links: &haul_cdp::PageLinks| false;
+    let f2 = haul_cdp::pass_listing(
+        &daemon,
+        "site.example",
+        "https://site.example",
+        None,
+        Duration::from_secs(1),
+        &stop,
+        |_| true,
+        &on_links,
+    );
+    assert_send(&f2);
+
+    let is_target = |_u: &str| false;
+    let f3 = haul_cdp::pass_walk(
+        &daemon,
+        "site.example",
+        "https://site.example",
+        None,
+        haul_cdp::WalkConfig::default(),
+        &stop,
+        |_| true,
+        &is_target,
+    );
+    assert_send(&f3);
 }

@@ -6,8 +6,11 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -181,8 +184,9 @@ impl CookieJar {
             .collect();
         std::fs::create_dir_all(&self.dir)?;
         let path = self.path_for(site);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self.dir.join(format!(
-            ".{}.{}.tmp",
+            ".{}.{}.{seq}.tmp",
             path.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("cookies"),

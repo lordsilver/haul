@@ -22,10 +22,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use haul_cdp::{CdpEvent, CdpSession, probe};
 use haul_core::jigsaw::{self, made_up::Dice};
 use serde_json::{Value, json};
-
-use super::Cdp;
 
 /// What the pass has done with the page's widget so far.
 #[derive(Default)]
@@ -76,27 +75,8 @@ const RELOADS: u32 = 5;
 const VERIFIES: u32 = 3;
 const STALLS: u32 = 3;
 
-/// The page's widget: 0 when it has none, or one with its answer; 1 for one
-/// that has not started (its place on the page still empty: some start only
-/// once seen); 2 for one that waits for its answer.
-const WAITS: &str = r"(() => {
-  const widget = document.querySelector('.cutcaptcha');
-  if (!widget) return 0;
-  const answer = widget.querySelector('[name=cutcaptcha-response]');
-  if (!answer) return 1;
-  return answer.value ? 0 : 2;
-})()";
 const NOT_STARTED: i64 = 1;
 const WAITING: i64 = 2;
-
-/// Brings the widget into view: one further down the page is not drawn
-/// where a pointer reaches it, and some start only once seen.
-const INTO_VIEW: &str = r"(() => {
-  const widget = document.querySelector('.cutcaptcha');
-  if (!widget) return;
-  const box = widget.getBoundingClientRect();
-  if (box.top < 0 || box.bottom > innerHeight) widget.scrollIntoView({ block: 'center', behavior: 'instant' });
-})()";
 
 /// What the widget's service told it of this visit, heard on the network
 /// as the browser got it: the answer to the widget's `/v1/challenge`,
@@ -105,8 +85,6 @@ const INTO_VIEW: &str = r"(() => {
 pub struct Heard {
     /// The request whose answer says it.
     request: Option<String>,
-    /// The question DevTools was asked for that answer's body.
-    asked: Option<u64>,
     /// Whether the widget passes with no click, once heard.
     pub by_itself: Option<bool>,
 }
@@ -120,9 +98,9 @@ impl Heard {
 
     /// A network event of the page: the request whose answer's body is to
     /// be asked for, when the service's answer has all come.
-    pub fn finished(&mut self, event: &Value) -> Option<String> {
-        let p = &event["params"];
-        match event["method"].as_str()? {
+    pub fn finished_event(&mut self, event: &CdpEvent) -> Option<String> {
+        let p = &event.params;
+        match event.method.as_str() {
             "Network.responseReceived"
                 if p["type"].as_str() != Some("Preflight")
                     && p["response"]["url"]
@@ -143,21 +121,11 @@ impl Heard {
         }
     }
 
-    /// DevTools was asked for the answer's body, as its question `id`.
-    pub fn asked(&mut self, id: u64) {
-        self.asked = Some(id);
-    }
-
-    /// An answer of DevTools': the service's word, when it is the body
-    /// asked for.
-    pub fn answer(&mut self, answer: &Value) {
-        if self.asked.is_none() || answer["id"].as_u64() != self.asked {
-            return;
-        }
-        self.asked = None;
-        self.by_itself = answer["result"]["body"]
-            .as_str()
-            .and_then(|body| serde_json::from_str::<Value>(body).ok())
+    /// Records the body returned by `Network.getResponseBody` for the
+    /// widget's `/v1/challenge` answer.
+    pub fn record_body(&mut self, body: &str) {
+        self.by_itself = serde_json::from_str::<Value>(body)
+            .ok()
             .and_then(|said| said["data"]["auto"].as_bool());
     }
 }
@@ -343,19 +311,34 @@ impl Widget {
 
     /// One turn with the page's widget, when it has one that still waits:
     /// what was done, for the signals.
-    pub fn step(&mut self, cdp: &mut Cdp, s: Option<&str>) -> Option<Value> {
+    pub async fn step(&mut self, session: &CdpSession, heard: &Heard) -> Option<Value> {
         let now = Instant::now();
         if self.stalls >= STALLS || self.rests.is_some_and(|until| now < until) {
             return None;
         }
-        let waits = cdp
-            .call(
-                "Runtime.evaluate",
-                json!({ "expression": WAITS, "returnByValue": true }),
-                s,
-            )
-            .ok()?["result"]["value"]
-            .as_i64()?;
+        let Some(widget_id) = probe::query_selector(session, ".cutcaptcha").await.ok()? else {
+            self.unstarted = false;
+            self.seen = None;
+            self.idle = false;
+            return None;
+        };
+        let waits = match probe::query_selector_in(session, widget_id, "[name=cutcaptcha-response]")
+            .await
+            .ok()?
+        {
+            None => NOT_STARTED,
+            Some(answer_id) => {
+                if probe::live_value(session, answer_id)
+                    .await
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    WAITING
+                } else {
+                    0
+                }
+            }
+        };
         self.unstarted = waits == NOT_STARTED;
         let first = match waits {
             NOT_STARTED => {
@@ -367,7 +350,7 @@ impl Widget {
             _ => false,
         };
         if first {
-            let _ = cdp.call("Runtime.evaluate", json!({ "expression": INTO_VIEW }), s);
+            let _ = probe::scroll_into_view(session, widget_id).await;
         }
         if waits != WAITING {
             self.seen = None;
@@ -377,7 +360,7 @@ impl Widget {
         let since = *self.seen.get_or_insert(now);
         // Before its first tick the widget is left to pass by itself, for
         // as long as its service's word on that says.
-        let said = cdp.heard.by_itself;
+        let said = heard.by_itself;
         let patience = match said {
             Some(false) => TOLD_TO_TICK,
             Some(true) => TOLD_IT_PASSES,
@@ -386,8 +369,9 @@ impl Widget {
         if self.ticks == 0 && now.duration_since(since) < patience {
             return None;
         }
-        let document = cdp
-            .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }), s)
+        let document = session
+            .call("DOM.getDocument", json!({ "depth": -1, "pierce": true }))
+            .await
             .ok()?;
         let seen = seen(&document);
         // Keep the extra time for an active puzzle. A checkbox that has
@@ -399,8 +383,8 @@ impl Widget {
             && self.acted.is_some_and(|at| at.elapsed() >= TICK_AGAIN);
         let mut dice = Dice::new(now.elapsed().as_nanos() as u64 ^ 0x51ed);
         let did = match &seen.jigsaw {
-            Some(jigsaw) => self.answer(cdp, s, &mut dice, jigsaw, &seen.nodes),
-            None => self.tick(cdp, s, &mut dice, &seen),
+            Some(jigsaw) => self.answer(session, &mut dice, jigsaw, &seen.nodes).await,
+            None => self.tick(session, &mut dice, &seen).await,
         };
         let (rest, done) = match did {
             // Nothing to do yet (the jigsaw has not opened, its pictures
@@ -431,10 +415,9 @@ impl Widget {
     }
 
     /// The checkbox ticked, when its turn has come.
-    fn tick(
+    async fn tick(
         &mut self,
-        cdp: &mut Cdp,
-        s: Option<&str>,
+        session: &CdpSession,
         dice: &mut Dice,
         seen: &Seen,
     ) -> Result<Option<Value>, String> {
@@ -442,18 +425,17 @@ impl Widget {
         let Some(checkbox) = seen.checkbox.filter(|_| self.ticks < TICKS && again) else {
             return Ok(None);
         };
-        let (x, y, _, h) = area(cdp, s, checkbox)?;
-        press(cdp, s, dice, (x + 30.0, y + h / 2.0), &seen.nodes)?;
+        let (x, y, _, h) = area(session, checkbox).await?;
+        press(session, dice, (x + 30.0, y + h / 2.0), &seen.nodes).await?;
         self.ticks += 1;
         Ok(Some(json!({ "step": "checkbox", "try": self.ticks })))
     }
 
     /// The open jigsaw: its pieces dragged home and Verify pressed, or
     /// another picture asked for.
-    fn answer(
+    async fn answer(
         &mut self,
-        cdp: &mut Cdp,
-        s: Option<&str>,
+        session: &CdpSession,
         dice: &mut Dice,
         jigsaw: &Jigsaw,
         widget: &HashSet<i64>,
@@ -490,15 +472,15 @@ impl Widget {
                 if self.reloads >= RELOADS {
                     return Ok(None);
                 }
-                let (x, y, w, h) = area(cdp, s, jigsaw.reload)?;
-                press(cdp, s, dice, (x + w / 2.0, y + h / 2.0), widget)?;
+                let (x, y, w, h) = area(session, jigsaw.reload).await?;
+                press(session, dice, (x + w / 2.0, y + h / 2.0), widget).await?;
                 self.reloads += 1;
                 return Ok(Some(
                     json!({ "step": "another picture", "why": why, "solver_ms": took }),
                 ));
             }
         };
-        let (stage_x, stage_y, _, _) = area(cdp, s, jigsaw.stage)?;
+        let (stage_x, stage_y, _, _) = area(session, jigsaw.stage).await?;
         for put in &placed {
             let piece = jigsaw
                 .pieces
@@ -512,10 +494,10 @@ impl Widget {
                 from.0 + f64::from(put.left - piece.left),
                 from.1 + f64::from(put.top - piece.top),
             );
-            drag(cdp, s, dice, from, to, widget)?;
+            drag(session, dice, from, to, widget).await?;
         }
-        let (x, y, w, h) = area(cdp, s, jigsaw.verify)?;
-        press(cdp, s, dice, (x + w / 2.0, y + h / 2.0), widget)?;
+        let (x, y, w, h) = area(session, jigsaw.verify).await?;
+        press(session, dice, (x + w / 2.0, y + h / 2.0), widget).await?;
         self.verifies += 1;
         Ok(Some(json!({
             "step": "jigsaw",
@@ -528,8 +510,10 @@ impl Widget {
 }
 
 /// Where node `node` is drawn on the page.
-fn area(cdp: &mut Cdp, s: Option<&str>, node: i64) -> Result<Area, String> {
-    let model = cdp.call("DOM.getBoxModel", json!({ "nodeId": node }), s)?;
+async fn area(session: &CdpSession, node: i64) -> Result<Area, String> {
+    let model = session
+        .call("DOM.getBoxModel", json!({ "nodeId": node }))
+        .await?;
     let q: Vec<f64> = model["model"]["border"]
         .as_array()
         .into_iter()
@@ -546,27 +530,27 @@ fn area(cdp: &mut Cdp, s: Option<&str>, node: i64) -> Result<Area, String> {
 /// Makes sure a click at `x`, `y` lands on the widget: whatever lies over
 /// it there (an advert's frame or layer) is made to let clicks through,
 /// and with something still in the way nothing is clicked.
-fn clear_way(
-    cdp: &mut Cdp,
-    s: Option<&str>,
+async fn clear_way(
+    session: &CdpSession,
     (x, y): (f64, f64),
     widget: &HashSet<i64>,
 ) -> Result<(), String> {
     // DevTools is asked what lies at a place in the document, and the
     // widget's parts are measured in the window: on a page scrolled down
     // the two differ by how far.
-    let metrics = cdp.call("Page.getLayoutMetrics", json!({}), s)?;
+    let metrics = session.call("Page.getLayoutMetrics", json!({})).await?;
     let scrolled = |axis: &str| metrics["cssVisualViewport"][axis].as_f64().unwrap_or(0.0);
     let (in_x, in_y) = (
         (x + scrolled("pageX")).round() as i64,
         (y + scrolled("pageY")).round() as i64,
     );
     for _ in 0..8 {
-        let at = cdp.call(
-            "DOM.getNodeForLocation",
-            json!({ "x": in_x, "y": in_y, "includeUserAgentShadowDOM": true }),
-            s,
-        )?;
+        let at = session
+            .call(
+                "DOM.getNodeForLocation",
+                json!({ "x": in_x, "y": in_y, "includeUserAgentShadowDOM": true }),
+            )
+            .await?;
         if at["backendNodeId"]
             .as_i64()
             .is_some_and(|n| widget.contains(&n))
@@ -576,11 +560,12 @@ fn clear_way(
         let script = UNCOVER
             .replace('X', &x.to_string())
             .replace('Y', &y.to_string());
-        let moved = cdp.call(
-            "Runtime.evaluate",
-            json!({ "expression": script, "returnByValue": true }),
-            s,
-        )?;
+        let moved = session
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": script, "returnByValue": true }),
+            )
+            .await?;
         if moved["result"]["value"].as_bool() != Some(true) {
             break;
         }
@@ -588,59 +573,57 @@ fn clear_way(
     Err("something lies over the widget".into())
 }
 
-fn mouse(
-    cdp: &mut Cdp,
-    s: Option<&str>,
+async fn mouse(
+    session: &CdpSession,
     kind: &str,
     (x, y): (f64, f64),
     held: bool,
 ) -> Result<(), String> {
     let pressing = kind != "mouseMoved";
-    cdp.call(
-        "Input.dispatchMouseEvent",
-        json!({
-            "type": kind,
-            "x": x,
-            "y": y,
-            "button": if pressing || held { "left" } else { "none" },
-            "buttons": i32::from(held),
-            "clickCount": i32::from(pressing),
-        }),
-        s,
-    )
-    .map(|_| ())
+    session
+        .call(
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": kind,
+                "x": x,
+                "y": y,
+                "button": if pressing || held { "left" } else { "none" },
+                "buttons": i32::from(held),
+                "clickCount": i32::from(pressing),
+            }),
+        )
+        .await
+        .map(|_| ())
 }
 
-fn rest(dice: &mut Dice, from_ms: f32, to_ms: f32) {
-    std::thread::sleep(Duration::from_millis(dice.between(from_ms, to_ms) as u64));
+async fn rest(dice: &mut Dice, from_ms: f32, to_ms: f32) {
+    tokio::time::sleep(Duration::from_millis(dice.between(from_ms, to_ms) as u64)).await;
 }
 
 /// The pointer comes to `at` from a little way off, and clicks, once the
 /// way to the widget there is clear.
-fn press(
-    cdp: &mut Cdp,
-    s: Option<&str>,
+async fn press(
+    session: &CdpSession,
     dice: &mut Dice,
     at: (f64, f64),
     widget: &HashSet<i64>,
 ) -> Result<(), String> {
-    clear_way(cdp, s, at, widget)?;
+    clear_way(session, at, widget).await?;
     let from = (
         at.0 + f64::from(dice.between(40.0, 140.0)),
         at.1 + f64::from(dice.between(20.0, 70.0)),
     );
-    glide(cdp, s, dice, from, at, false)?;
-    rest(dice, 80.0, 180.0);
-    mouse(cdp, s, "mousePressed", at, true)?;
-    rest(dice, 60.0, 120.0);
-    mouse(cdp, s, "mouseReleased", at, false)
+    glide(session, dice, from, at, false).await?;
+    rest(dice, 80.0, 180.0).await;
+    mouse(session, "mousePressed", at, true).await?;
+    rest(dice, 60.0, 120.0).await;
+    mouse(session, "mouseReleased", at, false).await
 }
 
 /// The pointer moves from `from` to `to` as a hand does: slow at both
 /// ends, along a slight bow, never quite steady.
-fn glide(
-    cdp: &mut Cdp,
-    s: Option<&str>,
+async fn glide(
+    session: &CdpSession,
     dice: &mut Dice,
     from: (f64, f64),
     to: (f64, f64),
@@ -659,35 +642,34 @@ fn glide(
         if step == steps {
             at = to;
         }
-        mouse(cdp, s, "mouseMoved", at, held)?;
-        rest(dice, 10.0, 30.0);
+        mouse(session, "mouseMoved", at, held).await?;
+        rest(dice, 10.0, 30.0).await;
     }
     Ok(())
 }
 
 /// A piece taken at `from` and let go at `to`, once the way to it is
 /// clear.
-fn drag(
-    cdp: &mut Cdp,
-    s: Option<&str>,
+async fn drag(
+    session: &CdpSession,
     dice: &mut Dice,
     from: (f64, f64),
     to: (f64, f64),
     widget: &HashSet<i64>,
 ) -> Result<(), String> {
-    clear_way(cdp, s, from, widget)?;
+    clear_way(session, from, widget).await?;
     let near = (
         from.0 - f64::from(dice.between(20.0, 60.0)),
         from.1 + f64::from(dice.between(15.0, 40.0)),
     );
-    glide(cdp, s, dice, near, from, false)?;
-    rest(dice, 90.0, 200.0);
-    mouse(cdp, s, "mousePressed", from, true)?;
-    rest(dice, 80.0, 160.0);
-    glide(cdp, s, dice, from, to, true)?;
-    rest(dice, 120.0, 260.0);
-    mouse(cdp, s, "mouseReleased", to, false)?;
-    rest(dice, 250.0, 500.0);
+    glide(session, dice, near, from, false).await?;
+    rest(dice, 90.0, 200.0).await;
+    mouse(session, "mousePressed", from, true).await?;
+    rest(dice, 80.0, 160.0).await;
+    glide(session, dice, from, to, true).await?;
+    rest(dice, 120.0, 260.0).await;
+    mouse(session, "mouseReleased", to, false).await?;
+    rest(dice, 250.0, 500.0).await;
     Ok(())
 }
 
@@ -779,49 +761,47 @@ mod tests {
     /// widget's question, and from nothing else the page loads.
     #[test]
     fn the_services_word_is_heard_on_the_network() {
-        let got = |id: &str, kind: &str, url: &str| json!({ "method": "Network.responseReceived", "params": { "requestId": id, "type": kind, "response": { "url": url } } });
-        let done = |id: &str| json!({ "method": "Network.loadingFinished", "params": { "requestId": id } });
-        let body = |id: u64, body: &str| json!({ "id": id, "result": { "body": body, "base64Encoded": false } });
+        let got = |id: &str, kind: &str, url: &str| CdpEvent {
+            method: "Network.responseReceived".into(),
+            params: json!({ "requestId": id, "type": kind, "response": { "url": url } }),
+            session_id: Some("s1".into()),
+        };
+        let done = |id: &str| CdpEvent {
+            method: "Network.loadingFinished".into(),
+            params: json!({ "requestId": id }),
+            session_id: Some("s1".into()),
+        };
         let ask = "https://api.cutcaptcha.net/v1/challenge";
         let mut heard = Heard::default();
         // Another answer of the service's, the browser's question before
         // the widget's, and another site's page are not it.
         assert_eq!(
-            heard.finished(&got("1", "Fetch", "https://api.cutcaptcha.net/v1/session")),
+            heard.finished_event(&got("1", "Fetch", "https://api.cutcaptcha.net/v1/session")),
             None
         );
-        assert_eq!(heard.finished(&done("1")), None);
-        assert_eq!(heard.finished(&got("2", "Preflight", ask)), None);
-        assert_eq!(heard.finished(&done("2")), None);
+        assert_eq!(heard.finished_event(&done("1")), None);
+        assert_eq!(heard.finished_event(&got("2", "Preflight", ask)), None);
+        assert_eq!(heard.finished_event(&done("2")), None);
         assert_eq!(
-            heard.finished(&got("3", "Fetch", "https://site.example/v1/challenge")),
+            heard.finished_event(&got("3", "Fetch", "https://site.example/v1/challenge")),
             None
         );
-        assert_eq!(heard.finished(&done("3")), None);
+        assert_eq!(heard.finished_event(&done("3")), None);
         // The widget's question: its body is asked for once it has come.
-        assert_eq!(heard.finished(&got("4", "Fetch", ask)), None);
-        assert_eq!(heard.finished(&done("4")), Some("4".to_string()));
-        heard.asked(70);
-        // Another question's answer says nothing.
-        heard.answer(&body(69, r#"{"data":{"auto":true}}"#));
-        assert_eq!(heard.by_itself, None);
-        heard.answer(&body(
-            70,
-            r#"{"data":{"auto":false,"pow":{"d":19}},"success":true}"#,
-        ));
+        assert_eq!(heard.finished_event(&got("4", "Fetch", ask)), None);
+        assert_eq!(heard.finished_event(&done("4")), Some("4".to_string()));
+        heard.record_body(r#"{"data":{"auto":false,"pow":{"d":19}},"success":true}"#);
         assert_eq!(heard.by_itself, Some(false));
         // The next visit's answer takes its place, and an answer that says
         // nothing of it leaves the widget to the clock.
-        assert_eq!(heard.finished(&got("5", "Fetch", ask)), None);
+        assert_eq!(heard.finished_event(&got("5", "Fetch", ask)), None);
         assert_eq!(heard.by_itself, None);
-        assert_eq!(heard.finished(&done("5")), Some("5".to_string()));
-        heard.asked(71);
-        heard.answer(&body(71, r#"{"data":{"auto":true}}"#));
+        assert_eq!(heard.finished_event(&done("5")), Some("5".to_string()));
+        heard.record_body(r#"{"data":{"auto":true}}"#);
         assert_eq!(heard.by_itself, Some(true));
-        assert_eq!(heard.finished(&got("6", "Fetch", ask)), None);
-        assert_eq!(heard.finished(&done("6")), Some("6".to_string()));
-        heard.asked(72);
-        heard.answer(&body(72, r#"{"success":false}"#));
+        assert_eq!(heard.finished_event(&got("6", "Fetch", ask)), None);
+        assert_eq!(heard.finished_event(&done("6")), Some("6".to_string()));
+        heard.record_body(r#"{"success":false}"#);
         assert_eq!(heard.by_itself, None);
     }
 }

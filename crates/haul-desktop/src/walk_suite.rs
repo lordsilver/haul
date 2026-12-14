@@ -1023,7 +1023,7 @@ fn walk_one(
         exe,
         item: &item,
         url: &url,
-        profile: profile.to_path_buf(),
+        profile_root: profile.to_path_buf(),
         proxy: None,
         scripts: &scripts,
         show_after: Duration::from_secs(30),
@@ -1139,34 +1139,21 @@ fn every_scenario_is_walked_to_where_it_leads() {
         .position(|s| s.name == NOTHING_TO_WALK)
         .expect("the scenario with nothing to walk");
     let began = Instant::now();
-    let first_profile = profiles.join("worker-0");
     walk_one(
         nothing,
         &SCENARIOS[nothing],
         &found.exe,
         port,
-        &first_profile,
+        &profiles,
         0.0,
     );
     let base = began.elapsed().as_secs_f32();
-    // Warm the remaining worker browsers before timing scenarios so short-limit
-    // scenarios do not absorb cold profile initialization under CI load.
-    std::thread::scope(|scope| {
-        let exe = &found.exe;
-        for worker in 1..AT_ONCE {
-            let profile = profiles.join(format!("worker-{worker}"));
-            scope.spawn(move || {
-                let _ = walk_one(nothing, &SCENARIOS[nothing], exe, port, &profile, base);
-            });
-        }
-    });
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done: Mutex<Vec<Walked>> = Mutex::default();
     let started = Instant::now();
     std::thread::scope(|scope| {
-        let (next, done, only, exe) = (&next, &done, &only, &found.exe);
-        for worker in 0..AT_ONCE {
-            let profile = profiles.join(format!("worker-{worker}"));
+        let (next, done, only, exe, profiles) = (&next, &done, &only, &found.exe, &profiles);
+        for _worker in 0..AT_ONCE {
             scope.spawn(move || {
                 loop {
                     let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1177,7 +1164,7 @@ fn every_scenario_is_walked_to_where_it_leads() {
                         continue;
                     }
                     let (line, wrong, over, json) =
-                        walk_one(at, scenario, exe, port, &profile, base);
+                        walk_one(at, scenario, exe, port, profiles, base);
                     haul_core::lock::held(done).push((at, line, wrong, over, json));
                 }
             });
@@ -1223,10 +1210,9 @@ fn every_scenario_is_walked_to_where_it_leads() {
     );
 }
 
-/// Scenarios walked at once (matching [`MAX_WARM_BROWSERS`], so each worker
-/// keeps one warm browser across scenarios instead of launching and evicting
-/// a fresh browser per scenario).
-const AT_ONCE: usize = MAX_WARM_BROWSERS;
+/// Scenarios walked at once on the shared browser daemon (matching
+/// [`MAX_CONCURRENT_PASSES`]).
+const AT_ONCE: usize = MAX_CONCURRENT_PASSES;
 
 /// The scenario that only starts and stops the browser.
 const NOTHING_TO_WALK: &str = "a last page that links where it leads";

@@ -80,9 +80,7 @@ impl Browser {
             handle
                 .abandoned
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            handle
-                .stop
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            handle.request_stop();
         }
     }
 
@@ -92,9 +90,7 @@ impl Browser {
             handle
                 .abandoned
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            handle
-                .stop
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            handle.request_stop();
         }
     }
 
@@ -163,8 +159,8 @@ impl Browser {
         let host = hosts::host_of(url);
         let wait = SHOW_AFTER + hosts::page_takes(url);
         let (engine, id) = (self.engine.clone(), id.to_string());
-        std::thread::spawn(move || {
-            std::thread::sleep(wait);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(wait).await;
             if let Some(window) = app.get_webview_window(&label) {
                 tracing::info!("{host} wants a person for its check");
                 if engine.page_wants_person(&id) {
@@ -222,75 +218,81 @@ impl Browser {
         // browser keeps one of its own.
         let site = hosts::site_of(&url);
         let shot = paths::wants_person_shot(engine.data_dir(), &site);
-        std::thread::spawn(move || {
+        let profile_root = paths::pass_profiles(engine.data_dir());
+        tauri::async_runtime::spawn(async move {
             let entry = entry;
             // A page that lists links hands them over as they show; Haul
             // keeps those to hosts it knows, which ends the pass.
             let lists = engine.page_lists(&id, &url);
-            // From this thread, outside the async runtime adding links (and
-            // starting their lookups) needs.
             let take = |s: &chromium::Shown| {
-                tauri::async_runtime::block_on(async {
-                    engine.page_listed(&id, &s.links, &s.text, &s.downloads, s.title.as_deref()) > 0
-                })
+                engine.page_listed(&id, &s.links, &s.text, &s.downloads, s.title.as_deref()) > 0
             };
-            let names: Vec<&str> = browsers.iter().map(|b| b.name).collect();
+            let names: Vec<&'static str> = browsers.iter().map(|b| b.name).collect();
             // The engine knows the page by its link; the browser goes to
             // its stand-in in stand-in mode.
-            let reached = hosts::reach(&url);
+            let reached = hosts::reach(&url).into_owned();
             // A page on a site Haul has no code for is walked to where it
             // leads, which presses what the other ways would.
             let walk = hosts::walks(&url);
             let scripts = page_scripts(lists, walk);
-            // Passed again at once while the browser closes the page by
-            // itself, the row's pass running meanwhile.
-            let run_pass = |force_offscreen: bool| {
-                run_tries(&names, &handle.stop, &id, &url, |browser| {
-                    chromium::pass(chromium::Pass {
+            let show_after = SHOW_AFTER + hosts::page_takes(&url);
+            // On hosts without a recipe, press download buttons at once; on
+            // known file hosts with a recipe, engage the universal presser as
+            // a fallback after a grace period if the recipe has not handed
+            // over the file yet. Never on wrappers, pastes, link listings,
+            // walks, or clearance-only passes.
+            let press_download_after = (!walk && !engine.takes_clearance(&url))
+                .then(|| hosts::press_download_after(&url, lists))
+                .flatten();
+            // A host's own page may lead to its file elsewhere; any other
+            // page shows what it has where it is.
+            let keep_to_site = !hosts::page_passes(&url);
+            // A page Haul reads itself, once the browser is past the check
+            // in front of its site.
+            let hand_clearance = engine.takes_clearance(&url);
+
+            let mut force_offscreen = false;
+            let outcome = loop {
+                let take_ref: chromium::TakeLinks<'_> = &take;
+                let take_links = lists.then_some(take_ref);
+                let scripts_ref: &[&str] = &scripts;
+                let outcome = run_tries_async(&names, &handle.stop, &id, &url, |browser| {
+                    chromium::pass_async(chromium::Pass {
                         exe: &browsers[browser].exe,
                         item: &id,
                         url: &reached,
-                        profile: paths::pass_profile(engine.data_dir(), &site, browser > 0),
+                        profile_root: profile_root.clone(),
                         proxy,
-                        scripts: &scripts,
-                        show_after: SHOW_AFTER + hosts::page_takes(&url),
+                        scripts: scripts_ref,
+                        show_after,
                         handle: handle.clone(),
-                        take_links: if lists { Some(&take) } else { None },
+                        take_links,
                         // A page that lists links has shown all it will once it
                         // settles past its checks; a walk tells by itself.
                         ends_settled: lists && !walk,
-                        // On hosts without a recipe, press download buttons at
-                        // once; on known file hosts with a recipe, engage the
-                        // universal presser as a fallback after a grace period
-                        // if the recipe has not handed over the file yet. Never
-                        // on wrappers, pastes, link listings, walks, or
-                        // clearance-only passes.
-                        press_download_after: (!walk && !engine.takes_clearance(&url))
-                            .then(|| hosts::press_download_after(&url, lists))
-                            .flatten(),
-                        // A host's own page may lead to its file elsewhere; any
-                        // other page shows what it has where it is.
-                        keep_to_site: !hosts::page_passes(&url),
-                        // A page Haul reads itself, once the browser is past the
-                        // check in front of its site.
-                        hand_clearance: engine.takes_clearance(&url),
+                        press_download_after,
+                        keep_to_site,
+                        hand_clearance,
                         walk,
                         force_offscreen,
                     })
                 })
+                .await;
+                if !force_offscreen
+                    && chromium::headless()
+                    && !handle.stop.load(std::sync::atomic::Ordering::Relaxed)
+                    && let Ended::Page(chromium::Outcome::WantsPerson(ref look)) = outcome
+                    && hosts::gates::detect(&look.page) == Some(hosts::gates::Gate::Turnstile)
+                {
+                    tracing::info!(
+                        item = %id,
+                        "{host} Turnstile did not pass headless; retrying off-screen"
+                    );
+                    force_offscreen = true;
+                    continue;
+                }
+                break outcome;
             };
-            let mut outcome = run_pass(false);
-            if chromium::headless()
-                && !handle.stop.load(std::sync::atomic::Ordering::Relaxed)
-                && let Ended::Page(chromium::Outcome::WantsPerson(ref look)) = outcome
-                && hosts::gates::detect(&look.page) == Some(hosts::gates::Gate::Turnstile)
-            {
-                tracing::info!(
-                    item = %id,
-                    "{host} Turnstile did not pass headless; retrying off-screen"
-                );
-                outcome = run_pass(true);
-            }
             drop(entry);
             match outcome {
                 Ended::Page(chromium::Outcome::Files { files, agent, page }) => {
@@ -317,20 +319,13 @@ impl Browser {
                 }
                 Ended::Page(chromium::Outcome::Cleared { cookies, agent }) => {
                     tracing::info!(item = %id, "{host} let the browser past its check: Haul reads {url} itself");
-                    // Unwrapping again starts tasks, which need the async
-                    // runtime this thread is outside of.
-                    tauri::async_runtime::block_on(async {
-                        engine.page_cleared(&id, &cookies, agent.as_deref())
-                    });
+                    engine.page_cleared(&id, &cookies, agent.as_deref());
                 }
                 Ended::Page(chromium::Outcome::Listed) => {
                     tracing::info!("took the links {url} shows");
                 }
                 Ended::Page(chromium::Outcome::LedTo(to)) => {
-                    // Looking the link up starts tasks, which need the async
-                    // runtime this thread is outside of.
-                    let took =
-                        tauri::async_runtime::block_on(async { engine.page_led_to(&id, &to) });
+                    let took = engine.page_led_to(&id, &to);
                     if !took {
                         tracing::info!(item = %id, "{url} led back to itself");
                         engine.page_failed(&id, &format!("{host}'s page led back to itself"));
@@ -630,20 +625,24 @@ fn refused(id: &str, url: &str, why: Go) {
     );
 }
 
-/// Runs a page's tries: `run(browser)` passes it once in browser number
-/// `browser` of `names`. One that closes by itself runs again as [`Tries`]
-/// says, until the page says something, Haul stops it (`stop`), or the tries
-/// are used up.
-fn run_tries(
+/// Runs a page's tries asynchronously: `run(browser)` passes it once in
+/// browser number `browser` of `names`. One that closes by itself runs again
+/// as [`Tries`] says, until the page says something, Haul stops it (`stop`),
+/// or the tries are used up.
+async fn run_tries_async<F, Fut>(
     names: &[&str],
     stop: &std::sync::atomic::AtomicBool,
     id: &str,
     url: &str,
-    mut run: impl FnMut(usize) -> Result<chromium::Outcome, String>,
-) -> Ended {
+    mut run: F,
+) -> Ended
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Result<chromium::Outcome, String>>,
+{
     let mut tries = Tries::new(names.iter().map(|n| n.to_string()).collect());
     loop {
-        let how = match run(tries.browser()) {
+        let how = match run(tries.browser()).await {
             Ok(chromium::Outcome::Closed(how)) => how,
             Err(e) => Closed::NotStarted(e),
             Ok(said) => return Ended::Page(said),
@@ -676,6 +675,19 @@ fn run_tries(
             }
         }
     }
+}
+
+#[cfg(test)]
+fn run_tries(
+    names: &[&str],
+    stop: &std::sync::atomic::AtomicBool,
+    id: &str,
+    url: &str,
+    mut run: impl FnMut(usize) -> Result<chromium::Outcome, String>,
+) -> Ended {
+    haul_cdp::block_on(run_tries_async(names, stop, id, url, |browser| {
+        std::future::ready(run(browser))
+    }))
 }
 
 /// What the engine is told of a pass that ended without the page's word.
@@ -778,9 +790,7 @@ impl Desktop for Browser {
         // Being passed out of sight: that pass stops (its browser never
         // comes on screen), and the page opens here.
         if let Some(handle) = passes(&self.passes).get(id) {
-            handle
-                .stop
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            handle.request_stop();
         }
         if let Some(window) = self.app.get_webview_window(&format!("browse-{id}")) {
             bring_forward(&window);
@@ -848,10 +858,15 @@ fn tell_engine(app: &AppHandle, engine: &Engine, id: &str, url: &str, said: Page
             // A wrapper's page Haul finds what it holds in unwraps to that,
             // which starts lookups: tasks, which need the async runtime the
             // caller's thread is outside of.
-            if let Some(html) = &shown
-                && tauri::async_runtime::block_on(async { engine.page_shown(id, html) }) > 0
-            {
-                return true;
+            if let Some(html) = &shown {
+                let shown_count = if tokio::runtime::Handle::try_current().is_ok() {
+                    engine.page_shown(id, html)
+                } else {
+                    tauri::async_runtime::block_on(async { engine.page_shown(id, html) })
+                };
+                if shown_count > 0 {
+                    return true;
+                }
             }
             hand_over(app, engine, id, files, referer.as_deref(), agent.as_deref())
         }

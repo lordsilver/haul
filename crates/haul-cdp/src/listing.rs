@@ -177,7 +177,7 @@ pub async fn pass_listing(
     timeout: Duration,
     stop: &AtomicBool,
     allow_nav: impl Fn(&str) -> bool + Send + Sync + 'static,
-    on_links: &dyn Fn(&PageLinks) -> bool,
+    on_links: &(dyn Fn(&PageLinks) -> bool + Sync),
 ) -> Result<ListingOutcome, String> {
     if stop.load(Ordering::Relaxed) {
         return Ok(ListingOutcome::Stopped);

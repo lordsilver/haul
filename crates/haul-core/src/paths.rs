@@ -29,23 +29,11 @@ pub fn main_webview(data_dir: &Path) -> PathBuf {
     webview(data_dir).join("main")
 }
 
-/// Where the desktop app keeps the browser profiles it passes pages in, one
-/// per site, beside the last picture of each site's page that wanted a person
+/// Where the desktop app keeps its shared pass daemon profiles, per-site
+/// cookie jars, and the last picture of each site's page that wanted a person
 /// ([`wants_person_shot`]), which a report carries.
 pub fn pass_profiles(data_dir: &Path) -> PathBuf {
     webview(data_dir).join("chromium")
-}
-
-/// The profile `site`'s pages are passed in: the first browser's among
-/// [`pass_profiles`], and the second's (Chrome, the only browser tried after
-/// another, Edge) in `chrome` there, since Edge's profile is not Chrome's to
-/// open.
-pub fn pass_profile(data_dir: &Path, site: &str, second: bool) -> PathBuf {
-    let site = safe(site);
-    match second {
-        false => pass_profiles(data_dir).join(site),
-        true => pass_profiles(data_dir).join("chrome").join(site),
-    }
 }
 
 /// The picture of `site`'s last page that wanted a person, among the

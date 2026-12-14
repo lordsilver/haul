@@ -5,7 +5,7 @@
 //! `sessionId` directly into each session's unbounded channel.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -29,10 +29,27 @@ pub struct CdpEvent {
     pub session_id: Option<String>,
 }
 
+/// Action returned by a reader-task `Fetch.requestPaused` handler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchAction {
+    /// Resume the paused request unchanged (`Fetch.continueRequest`).
+    Continue,
+    /// Abort the paused request with `errorReason` (`Fetch.failRequest`).
+    Fail(&'static str),
+    /// Fulfill the paused request locally (`Fetch.fulfillRequest`), e.g.
+    /// HTTP 204 to cancel a navigation without replacing the current page, or
+    /// an empty 200 for quiet ad-blocking.
+    Fulfill {
+        status: u16,
+        content_type: Option<&'static str>,
+        cors: bool,
+    },
+}
+
 type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
 type SessionMap = HashMap<String, mpsc::UnboundedSender<CdpEvent>>;
-type FetchGuard = Arc<dyn Fn(&str) -> bool + Send + Sync>;
-type GuardMap = HashMap<String, FetchGuard>;
+type FetchHandler = Arc<dyn Fn(&Value) -> FetchAction + Send + Sync>;
+type GuardMap = HashMap<String, FetchHandler>;
 
 struct Inner {
     next_id: AtomicU64,
@@ -41,6 +58,11 @@ struct Inner {
     pending: Mutex<PendingMap>,
     sessions: Mutex<SessionMap>,
     guards: Mutex<GuardMap>,
+    auto_dialogs: Mutex<HashSet<String>>,
+    /// Maps target/frame IDs to owning `sessionId` so browser-level events
+    /// carrying `frameId` (such as `Browser.downloadWillBegin`) route directly
+    /// to the owning pass session without cross-talk between concurrent tabs.
+    frame_sessions: Mutex<HashMap<String, String>>,
 }
 
 /// Shared handle to a single multiplexed CDP WebSocket connection.
@@ -65,6 +87,8 @@ impl CdpClient {
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             guards: Mutex::new(HashMap::new()),
+            auto_dialogs: Mutex::new(HashSet::new()),
+            frame_sessions: Mutex::new(HashMap::new()),
         });
 
         // Writer task: drains outgoing JSON-RPC commands onto the WebSocket.
@@ -120,8 +144,41 @@ impl CdpClient {
                         .and_then(Value::as_str)
                         .map(str::to_string);
                     let params = value.get("params").cloned().unwrap_or(Value::Null);
+                    // Track child frames so browser-level events carrying
+                    // `frameId` (e.g. `Browser.downloadWillBegin`) route to
+                    // the owning session even when triggered from an iframe.
+                    if method == "Page.frameAttached"
+                        && let Some(ref sid) = session_id
+                        && let Some(fid) = params.get("frameId").and_then(Value::as_str)
+                    {
+                        reader_inner
+                            .frame_sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(fid.to_string(), sid.clone());
+                    }
+                    // Dismiss JS dialogs immediately on the reader task when
+                    // opted in so alerts/confirms never freeze in-flight CDP
+                    // calls; still forward the event for logging.
+                    if method == "Page.javascriptDialogOpening"
+                        && let Some(ref sid) = session_id
+                        && reader_inner
+                            .auto_dialogs
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(sid)
+                    {
+                        let reply_id = reader_inner.next_id.fetch_add(1, Ordering::Relaxed);
+                        let reply = json!({
+                            "id": reply_id,
+                            "sessionId": sid,
+                            "method": "Page.handleJavaScriptDialog",
+                            "params": { "accept": true },
+                        });
+                        let _ = reader_inner.tx.send(reply.to_string());
+                    }
                     // Answer `Fetch.requestPaused` directly on the reader task
-                    // when a session installed a guard, so in-flight commands
+                    // when a session installed a handler, so in-flight commands
                     // (`Page.navigate`, `DOM.*`) can never deadlock waiting on
                     // a paused request.
                     if method == "Fetch.requestPaused"
@@ -134,37 +191,79 @@ impl CdpClient {
                             .unwrap_or_else(|e| e.into_inner())
                             .get(sid)
                             .cloned();
-                        if let Some(allow_nav) = guard {
-                            let url = params
-                                .pointer("/request/url")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default();
+                        if let Some(handler) = guard {
                             let reply_id = reader_inner.next_id.fetch_add(1, Ordering::Relaxed);
-                            let reply = if allow_nav(url) {
-                                json!({
+                            let reply = match handler(&params) {
+                                FetchAction::Continue => json!({
                                     "id": reply_id,
                                     "sessionId": sid,
                                     "method": "Fetch.continueRequest",
                                     "params": { "requestId": req_id },
-                                })
-                            } else {
-                                json!({
+                                }),
+                                FetchAction::Fail(reason) => json!({
                                     "id": reply_id,
                                     "sessionId": sid,
                                     "method": "Fetch.failRequest",
-                                    "params": { "requestId": req_id, "errorReason": "Aborted" },
-                                })
+                                    "params": { "requestId": req_id, "errorReason": reason },
+                                }),
+                                FetchAction::Fulfill {
+                                    status,
+                                    content_type,
+                                    cors,
+                                } => {
+                                    let mut fulfill = json!({
+                                        "requestId": req_id,
+                                        "responseCode": status,
+                                    });
+                                    let mut headers = Vec::new();
+                                    if let Some(ct) = content_type {
+                                        headers
+                                            .push(json!({ "name": "Content-Type", "value": ct }));
+                                    }
+                                    if cors {
+                                        headers.push(json!({ "name": "Access-Control-Allow-Origin", "value": "*" }));
+                                    }
+                                    if !headers.is_empty() {
+                                        fulfill["responseHeaders"] = Value::Array(headers);
+                                        fulfill["body"] = Value::String(String::new());
+                                    }
+                                    json!({
+                                        "id": reply_id,
+                                        "sessionId": sid,
+                                        "method": "Fetch.fulfillRequest",
+                                        "params": fulfill,
+                                    })
+                                }
                             };
                             let _ = reader_inner.tx.send(reply.to_string());
                             continue;
                         }
                     }
+                    let target_sid = session_id.clone().or_else(|| {
+                        if let Some(fid) = params.get("frameId").and_then(Value::as_str)
+                            && let Some(sid) = reader_inner
+                                .frame_sessions
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(fid)
+                                .cloned()
+                        {
+                            return Some(sid);
+                        }
+                        let sessions = reader_inner
+                            .sessions
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        (sessions.len() == 1)
+                            .then(|| sessions.keys().next().cloned())
+                            .flatten()
+                    });
                     let event = CdpEvent {
                         method: method.to_string(),
                         params,
-                        session_id: session_id.clone(),
+                        session_id,
                     };
-                    if let Some(sid) = session_id {
+                    if let Some(sid) = target_sid {
                         let sender = reader_inner
                             .sessions
                             .lock()
@@ -192,6 +291,16 @@ impl CdpClient {
                 .clear();
             reader_inner
                 .guards
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            reader_inner
+                .auto_dialogs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            reader_inner
+                .frame_sessions
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
@@ -284,9 +393,16 @@ impl CdpClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(session_id.clone(), tx);
+        self.inner
+            .frame_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(target_id.to_string(), session_id.clone());
         Ok(CdpSession {
             client: self.clone(),
             session_id,
+            target_id: target_id.to_string(),
+            isolated_world: None,
             events: rx,
         })
     }
@@ -311,12 +427,18 @@ impl CdpClient {
 pub struct CdpSession {
     client: CdpClient,
     session_id: String,
+    target_id: String,
+    isolated_world: Option<i64>,
     events: mpsc::UnboundedReceiver<CdpEvent>,
 }
 
 impl CdpSession {
     pub fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub fn target_id(&self) -> &str {
+        &self.target_id
     }
 
     pub fn client(&self) -> &CdpClient {
@@ -348,16 +470,36 @@ impl CdpSession {
             .notify_in(Some(&self.session_id), method, params);
     }
 
-    /// Installs an immediate `Fetch.requestPaused` navigation guard handled
-    /// directly by the WebSocket reader task, preventing deadlocks while other
-    /// CDP commands (`Page.navigate`, `DOM.*`) are in flight.
-    pub fn set_fetch_guard(&self, allow_nav: impl Fn(&str) -> bool + Send + Sync + 'static) {
+    /// Installs a full `Fetch.requestPaused` handler executed directly on the
+    /// WebSocket reader task, preventing deadlocks while other CDP commands
+    /// (`Page.navigate`, `DOM.*`) are in flight.
+    pub fn set_fetch_handler(
+        &self,
+        handler: impl Fn(&Value) -> FetchAction + Send + Sync + 'static,
+    ) {
         self.client
             .inner
             .guards
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(self.session_id.clone(), Arc::new(allow_nav));
+            .insert(self.session_id.clone(), Arc::new(handler));
+    }
+
+    /// Installs an immediate `Fetch.requestPaused` navigation guard handled
+    /// directly by the WebSocket reader task, preventing deadlocks while other
+    /// CDP commands (`Page.navigate`, `DOM.*`) are in flight.
+    pub fn set_fetch_guard(&self, allow_nav: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        self.set_fetch_handler(move |params| {
+            let url = params
+                .pointer("/request/url")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if allow_nav(url) {
+                FetchAction::Continue
+            } else {
+                FetchAction::Fail("Aborted")
+            }
+        });
     }
 
     /// Removes any installed `Fetch.requestPaused` guard for this session.
@@ -368,6 +510,67 @@ impl CdpSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.session_id);
+    }
+
+    /// Automatically accepts `Page.javascriptDialogOpening` dialogs directly on
+    /// the WebSocket reader task so alert/confirm prompts never freeze CDP calls.
+    pub fn set_auto_dismiss_dialogs(&self, enabled: bool) {
+        let mut set = self
+            .client
+            .inner
+            .auto_dialogs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if enabled {
+            set.insert(self.session_id.clone());
+        } else {
+            set.remove(&self.session_id);
+        }
+    }
+
+    /// Evaluates `expression` in an isolated execution world created via
+    /// `Page.createIsolatedWorld`, recreating the world automatically after a
+    /// document navigation invalidates the previous context.
+    pub async fn evaluate_apart(&mut self, expression: &str) -> Result<Value, String> {
+        let mut failed = String::new();
+        for _ in 0..2 {
+            let context = match self.isolated_world {
+                Some(id) => id,
+                None => {
+                    let made = self
+                        .call(
+                            "Page.createIsolatedWorld",
+                            json!({ "frameId": self.target_id, "worldName": "haul" }),
+                        )
+                        .await?;
+                    let id = made
+                        .get("executionContextId")
+                        .and_then(Value::as_i64)
+                        .ok_or_else(|| "the browser made no isolated world".to_string())?;
+                    self.isolated_world = Some(id);
+                    id
+                }
+            };
+            match self
+                .call(
+                    "Runtime.evaluate",
+                    json!({ "expression": expression, "returnByValue": true, "contextId": context }),
+                )
+                .await
+            {
+                Ok(answer) => return Ok(answer["result"]["value"].clone()),
+                Err(e) => {
+                    self.isolated_world = None;
+                    failed = e;
+                }
+            }
+        }
+        Err(failed)
+    }
+
+    /// Invalidates any cached isolated execution world (e.g. on main-frame navigation).
+    pub fn reset_isolated_world(&mut self) {
+        self.isolated_world = None;
     }
 
     /// Non-blocking poll for the next buffered event on this session.
@@ -403,5 +606,17 @@ impl Drop for CdpSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.session_id);
+        self.client
+            .inner
+            .auto_dialogs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.session_id);
+        self.client
+            .inner
+            .frame_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, sid| sid != &self.session_id);
     }
 }

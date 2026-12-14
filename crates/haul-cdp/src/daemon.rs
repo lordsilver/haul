@@ -5,14 +5,14 @@
 //! persisted through [`CookieJar`].
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     future::Future,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -93,10 +93,22 @@ struct RunningDaemon {
     child: Child,
     client: CdpClient,
     ready_file: Option<PathBuf>,
+    kind: EngineKind,
+    pid: u32,
+    browser_name: Option<String>,
+    #[cfg(windows)]
+    _job: Option<WinJob>,
 }
 
 impl RunningDaemon {
     async fn stop(&mut self) {
+        if self.kind == EngineKind::Chromium && self.client.is_connected() {
+            let _ = self
+                .client
+                .call_in(None, "Browser.close", json!({}), Duration::from_secs(2))
+                .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        }
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
         if let Some(ref path) = self.ready_file {
@@ -105,12 +117,73 @@ impl RunningDaemon {
     }
 }
 
+/// Process-wide cache of sites that stalled or failed on Obscura so subsequent
+/// passes escalate straight to Chromium without paying the stall timeout again
+/// (mirroring `haul_core::hosts::http::Http::gates_on_handshake`).
+#[derive(Debug, Default)]
+pub struct FallbackCache {
+    sites: std::sync::Mutex<HashSet<String>>,
+}
+
+impl FallbackCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks `site` to bypass Obscura and escalate straight to Chromium.
+    /// Returns `true` if `site` was newly added.
+    pub fn mark(&self, site: &str) -> bool {
+        let key = site.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        self.sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+    }
+
+    /// Whether `site` previously stalled on Obscura and should go straight to Chromium.
+    pub fn should_skip(&self, site: &str) -> bool {
+        let key = site.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        self.sites
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+    }
+
+    pub fn clear(&self) {
+        self.sites.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.sites.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+static OBSCURA_FALLBACK: LazyLock<FallbackCache> = LazyLock::new(FallbackCache::new);
+
+/// Process-wide per-site Obscura fallback cache.
+pub fn obscura_fallback() -> &'static FallbackCache {
+    &OBSCURA_FALLBACK
+}
+
 /// Single long-lived browser daemon hosting isolated pass contexts.
 pub struct BrowserDaemon {
     config: DaemonConfig,
     cookies: CookieJar,
     permits: Arc<Semaphore>,
     running: Mutex<Option<RunningDaemon>>,
+    alive: AtomicBool,
+    pid: AtomicU32,
+    browser_name: std::sync::Mutex<Option<String>>,
 }
 
 impl BrowserDaemon {
@@ -122,11 +195,34 @@ impl BrowserDaemon {
             cookies,
             permits: Arc::new(Semaphore::new(concurrency)),
             running: Mutex::new(None),
+            alive: AtomicBool::new(false),
+            pid: AtomicU32::new(0),
+            browser_name: std::sync::Mutex::new(None),
         }
     }
 
     pub fn kind(&self) -> EngineKind {
         self.config.kind
+    }
+
+    pub fn headless(&self) -> bool {
+        self.config.headless
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        let p = self.pid.load(Ordering::Acquire);
+        (p != 0).then_some(p)
+    }
+
+    pub fn browser_name(&self) -> Option<String> {
+        self.browser_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn max_concurrency(&self) -> usize {
@@ -152,10 +248,15 @@ impl BrowserDaemon {
                 return Ok(daemon.client.clone());
             }
             daemon.stop().await;
+            self.alive.store(false, Ordering::Release);
+            self.pid.store(0, Ordering::Release);
             *guard = None;
         }
         let started = spawn_daemon(&self.config).await?;
         let client = started.client.clone();
+        self.pid.store(started.pid, Ordering::Release);
+        *self.browser_name.lock().unwrap_or_else(|e| e.into_inner()) = started.browser_name.clone();
+        self.alive.store(true, Ordering::Release);
         *guard = Some(started);
         Ok(client)
     }
@@ -177,7 +278,7 @@ impl BrowserDaemon {
         if self.config.kind == EngineKind::Chromium
             && let Some(proxy) = proxy_override.or(self.config.proxy)
         {
-            ctx_params["proxyServer"] = Value::String(format!("http://{proxy}"));
+            ctx_params["proxyServer"] = Value::String(format!("socks5://{proxy}"));
         }
         let created = client
             .call("Target.createBrowserContext", ctx_params)
@@ -240,6 +341,7 @@ impl BrowserDaemon {
             session,
             cookies: self.cookies.clone(),
             site: site.to_string(),
+            engine: self.config.kind,
             browser_context_id,
             target_id,
             disposed: false,
@@ -253,6 +355,8 @@ impl BrowserDaemon {
         if let Some(mut daemon) = guard.take() {
             daemon.stop().await;
         }
+        self.alive.store(false, Ordering::Release);
+        self.pid.store(0, Ordering::Release);
     }
 }
 
@@ -283,17 +387,18 @@ struct DaemonKey {
     kind: EngineKind,
     exe: PathBuf,
     proxy: Option<SocketAddr>,
+    headless: bool,
 }
 
-/// Shared registry of long-lived [`BrowserDaemon`]s keyed by `(EngineKind, exe, proxy)`.
+/// Shared registry of long-lived [`BrowserDaemon`]s keyed by `(EngineKind, exe, proxy, headless)`.
 pub struct DaemonPool {
-    daemons: Mutex<HashMap<DaemonKey, Arc<BrowserDaemon>>>,
+    daemons: std::sync::Mutex<HashMap<DaemonKey, Arc<BrowserDaemon>>>,
 }
 
 impl DaemonPool {
     pub fn new() -> Self {
         Self {
-            daemons: Mutex::new(HashMap::new()),
+            daemons: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -303,18 +408,28 @@ impl DaemonPool {
             kind: config.kind,
             exe: config.exe.clone(),
             proxy: config.proxy,
+            headless: match config.kind {
+                EngineKind::Obscura => true,
+                EngineKind::Chromium => config.headless,
+            },
         };
-        let mut map = self.daemons.lock().await;
+        let mut map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
         Arc::clone(
             map.entry(key)
                 .or_insert_with(|| Arc::new(BrowserDaemon::new(config))),
         )
     }
 
+    /// Number of running daemon processes currently managed by this pool.
+    pub fn running_daemons(&self) -> usize {
+        let map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
+        map.values().filter(|d| d.is_running()).count()
+    }
+
     /// Total active pass contexts across all daemons in the pool.
     pub async fn active_passes(&self) -> usize {
         let daemons: Vec<Arc<BrowserDaemon>> = {
-            let map = self.daemons.lock().await;
+            let map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
             map.values().cloned().collect()
         };
         daemons.iter().map(|d| d.active_passes()).sum()
@@ -323,7 +438,7 @@ impl DaemonPool {
     /// Shuts down every daemon managed by this pool.
     pub async fn shutdown_all(&self) {
         let daemons: Vec<Arc<BrowserDaemon>> = {
-            let mut map = self.daemons.lock().await;
+            let mut map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().map(|(_, d)| d).collect()
         };
         for daemon in daemons {
@@ -409,18 +524,7 @@ pub async fn pass_clearance(
     }
 
     let agent = if cleared {
-        pass.session()
-            .call(
-                "Runtime.evaluate",
-                json!({ "expression": "navigator.userAgent", "returnByValue": true }),
-            )
-            .await
-            .ok()
-            .and_then(|v| {
-                v.pointer("/result/value")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            })
+        crate::probe::user_agent(pass.session()).await
     } else {
         None
     };
@@ -448,6 +552,7 @@ pub struct PassContext {
     session: CdpSession,
     cookies: CookieJar,
     site: String,
+    engine: EngineKind,
     browser_context_id: String,
     target_id: String,
     disposed: bool,
@@ -457,6 +562,14 @@ pub struct PassContext {
 impl PassContext {
     pub fn site(&self) -> &str {
         &self.site
+    }
+
+    pub fn engine(&self) -> EngineKind {
+        self.engine
+    }
+
+    pub fn client(&self) -> &CdpClient {
+        &self.client
     }
 
     pub fn browser_context_id(&self) -> &str {
@@ -557,7 +670,12 @@ async fn spawn_obscura(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
         cmd.arg("--allow-private-network");
     }
     if let Some(proxy) = cfg.proxy {
-        cmd.args(["--proxy", &format!("http://{proxy}")]);
+        cmd.args(["--proxy", &format!("socks5://{proxy}")]);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -566,6 +684,9 @@ async fn spawn_obscura(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("launch obscura {}: {e}", cfg.exe.display()))?;
+    let pid = child.id().unwrap_or(0);
+    #[cfg(windows)]
+    let job = WinJob::holding(&child);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let (host, port) = loop {
@@ -590,12 +711,17 @@ async fn spawn_obscura(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
         tokio::time::sleep(Duration::from_millis(15)).await;
     };
 
-    let ws_url = fetch_ws_debugger_url(&host, port, Duration::from_secs(5)).await?;
+    let (ws_url, browser_name) = fetch_version_info(&host, port, Duration::from_secs(5)).await?;
     let client = CdpClient::connect(&ws_url).await?;
     Ok(RunningDaemon {
         child,
         client,
         ready_file: Some(ready_file),
+        kind: EngineKind::Obscura,
+        pid,
+        browser_name,
+        #[cfg(windows)]
+        _job: job,
     })
 }
 
@@ -618,6 +744,11 @@ async fn spawn_chromium(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
         "--no-default-browser-check".into(),
         "--disable-search-engine-choice-screen".into(),
         "--disable-blink-features=AutomationControlled".into(),
+        "--disable-features=CalculateNativeWinOcclusion,Prerender2,NoStatePrefetch,OptimizationHints,MediaRouter,DialMediaRouteProvider,AutofillServerCommunication".into(),
+        "--disable-backgrounding-occluded-windows".into(),
+        "--window-size=1100,800".into(),
+        "--hide-crash-restore-bubble".into(),
+        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
     ];
     if cfg.headless {
         args.push("--headless=new".into());
@@ -625,11 +756,16 @@ async fn spawn_chromium(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
         args.push("--window-position=-20000,-20000".into());
     }
     if let Some(proxy) = cfg.proxy {
-        args.push(format!("--proxy-server=http://{proxy}"));
+        args.push(format!("--proxy-server=socks5://{proxy}"));
     }
     args.push("about:blank".into());
 
     let mut cmd = Command::new(&cfg.exe);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -638,21 +774,39 @@ async fn spawn_chromium(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("launch chromium {}: {e}", cfg.exe.display()))?;
+    let pid = child.id().unwrap_or(0);
+    #[cfg(windows)]
+    let job = WinJob::holding(&child);
 
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let ws_url = loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("chromium exited during startup ({status})"));
-        }
-        if let Ok(url) = fetch_ws_debugger_url("127.0.0.1", port, Duration::from_millis(500)).await
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(20);
+    let mut exited_at: Option<(std::process::ExitStatus, Instant)> = None;
+    let (ws_url, browser_name) = loop {
+        if exited_at.is_none()
+            && let Ok(Some(status)) = child.try_wait()
         {
-            break url;
+            exited_at = Some((status, Instant::now()));
+        }
+        if let Ok(info) = fetch_version_info("127.0.0.1", port, Duration::from_millis(200)).await {
+            break info;
+        }
+        if let Some((status, at)) = exited_at
+            && at.elapsed() >= Duration::from_secs(5)
+        {
+            return Err(format!(
+                "the browser exited at start ({status}), and nothing opened DevTools on its port"
+            ));
         }
         if Instant::now() >= deadline {
             let _ = child.kill().await;
-            return Err("chromium DevTools did not answer within 15s".into());
+            return Err("the browser did not open DevTools in time".into());
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let pause = if started.elapsed() < Duration::from_secs(1) {
+            25
+        } else {
+            100
+        };
+        tokio::time::sleep(Duration::from_millis(pause)).await;
     };
 
     let client = CdpClient::connect(&ws_url).await?;
@@ -660,12 +814,21 @@ async fn spawn_chromium(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
         child,
         client,
         ready_file: None,
+        kind: EngineKind::Chromium,
+        pid,
+        browser_name,
+        #[cfg(windows)]
+        _job: job,
     })
 }
 
 /// Lightweight loopback HTTP/1.1 `GET /json/version` without pulling in an
-/// extra HTTP client dependency.
-async fn fetch_ws_debugger_url(host: &str, port: u16, timeout: Duration) -> Result<String, String> {
+/// extra HTTP client dependency. Returns `(webSocketDebuggerUrl, Browser)`.
+async fn fetch_version_info(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<(String, Option<String>), String> {
     tokio::time::timeout(timeout, async {
         let mut stream = TcpStream::connect((host, port))
             .await
@@ -688,11 +851,66 @@ async fn fetch_ws_debugger_url(host: &str, port: u16, timeout: Duration) -> Resu
             .ok_or_else(|| "malformed HTTP response from /json/version".to_string())?;
         let v: Value = serde_json::from_str(body.trim())
             .map_err(|e| format!("parse /json/version JSON: {e}"))?;
-        v.get("webSocketDebuggerUrl")
+        let ws = v
+            .get("webSocketDebuggerUrl")
             .and_then(Value::as_str)
             .map(str::to_string)
-            .ok_or_else(|| "/json/version missing webSocketDebuggerUrl".to_string())
+            .ok_or_else(|| "/json/version missing webSocketDebuggerUrl".to_string())?;
+        let browser = v.get("Browser").and_then(Value::as_str).map(str::to_string);
+        Ok((ws, browser))
     })
     .await
     .map_err(|_| format!("timeout reading http://{host}:{port}/json/version"))?
+}
+
+/// A Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) so the shared
+/// browser daemon terminates automatically if Haul exits unexpectedly.
+#[cfg(windows)]
+struct WinJob(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: A Windows Job Object handle is an opaque kernel handle that may be
+// moved between threads and closed from any thread via `CloseHandle`.
+#[cfg(windows)]
+unsafe impl Send for WinJob {}
+
+#[cfg(windows)]
+impl WinJob {
+    fn holding(child: &Child) -> Option<Self> {
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+
+        let raw = child.raw_handle()?;
+        // SAFETY: no attributes and no name, as CreateJobObjectW permits.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        let job = WinJob(handle);
+        // SAFETY: plain C struct; all zeroes is valid initial state.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `info` outlives the call and matches the information class.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        // SAFETY: `job.0` and `raw` are valid open handles for the duration of the call.
+        let assigned = set != 0 && unsafe { AssignProcessToJobObject(job.0, raw.cast()) } != 0;
+        assigned.then_some(job)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJob {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is owned exclusively by this `WinJob` and closed once.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
 }

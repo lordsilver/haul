@@ -466,7 +466,7 @@
     let sent = false;
     setInterval(() => {
       // Cloudflare's own check page sends itself: hands off.
-      if (sent || window._cf_chl_opt || document.getElementById("challenge-form")) return;
+      if (sent || checking() || window._cf_chl_opt || document.getElementById("challenge-form")) return;
       const answer = document.querySelector('input[name="cf-turnstile-response"]');
       if (!answer?.value) return;
       const form = answer.closest("form");
@@ -478,145 +478,24 @@
     }, 1000);
   }
 
-  // A site with no recipe of its own, passed out of sight for its file: the
-  // general way. What a person would press (the page's download, after any
-  // countdown) is pressed, at most four times over the pages it leads to; a
-  // link that names a file is handed over as it is. Nothing here knows a
-  // site: words, links and what can be pressed decide. A walked page
-  // (chromium.rs sets __haulWalks) has its steps pressed by the walk
-  // instead, and only its file links are handed over here.
-  if (window.__haulLists && window.__haulDevTools && !recipes.some((r) => r.site.test(site))) {
-    const SAYS_DOWNLOAD =
-      /\b(download|t[ée]l[ée]charger|herunterladen|descargar|scaricare|scarica|baixar|скачать|get (the )?file|free download|slow download|start download|generate (the )?link|continue to (the )?download)\b|下载|ダウンロード/i;
-    const NOT_FREE = /\b(premium|fast(er)? download|high speed|buy|upgrade|vip|torrent|install|extension|register|sign ?up|log ?in|subscribe)\b/i;
-    const FILE = /\.(rar|zip|7z|001|00\d|r\d\d|tar|gz|bz2|xz|zst|iso|img|bin|exe|msi|dmg|apk|mkv|mp4|avi|mov|webm|mp3|flac|pdf|epub)(\?|$)/i;
-    const presses = () => Number(sessionStorage.getItem("__haulPresses") || 0);
-    const pressed = () => sessionStorage.setItem("__haulPresses", String(presses() + 1));
-    const names = (href) => {
-      try {
-        return FILE.test(new URL(href, location.href).pathname);
-      } catch {
-        return false;
-      }
-    };
-    const shown = (e) => {
-      const box = e.getBoundingClientRect();
-      const style = getComputedStyle(e);
-      return box.width > 4 && box.height > 4 && style.visibility !== "hidden" && style.display !== "none";
-    };
-    const waiting = (e) =>
-      e.disabled || e.getAttribute("aria-disabled") === "true" || /\b(disabled|wait|countdown)\b/i.test(e.className);
-    // How much an element looks like the page's own way to the file.
-    const score = (e) => {
-      const words = (e.innerText || e.value || e.getAttribute("aria-label") || e.title || "").trim();
-      if (!words || words.length > 60 || NOT_FREE.test(words)) return 0;
-      let points = SAYS_DOWNLOAD.test(words) ? 10 : 0;
-      if (e.tagName === "A") {
-        if (names(e.href)) points += 8;
-        else {
-          try {
-            if (new URL(e.href, location.href).hostname !== location.hostname) points -= 6;
-          } catch {}
-        }
-        if (e.target && e.target !== "_self") points -= 3;
-      }
-      if (e.closest("form")) points += 2;
-      return points;
-    };
-    let rest = 0;
-    // A checkbox reCAPTCHA or hCaptcha on the page, pressed once by
-    // whoever drives the browser (chromium.rs presses its checkbox at
-    // its coordinates, as it presses a download button: the checkbox
-    // lives in the widget's own frame, which this page cannot reach).
-    // Until its answer field fills, nothing here is pressed: a widget
-    // that answers with a puzzle leaves the field empty, this pass
-    // presses nothing more, and the page goes to a person. A widget
-    // whose checkbox is in this page (a same-document stand-in) is
-    // pressed here, once. The field is polled: the vendors fire no
-    // input or change when they fill it.
-    let pressedGate = 0;
-    const gatePending = () => {
-      const field = document.querySelector('[name="g-recaptcha-response"], [name="h-captcha-response"]');
-      if (field?.value) return false;
-      const widget = document.querySelector('.g-recaptcha, .h-captcha, iframe[src*="recaptcha"], iframe[src*="hcaptcha"]');
-      if (!widget || field === null) return false;
-      const now = Date.now();
-      if (!pressedGate) {
-        pressedGate = now;
-        // When DevTools drives the browser, chromium.rs presses the checkbox
-        // over CDP input so same-document widgets are not double-clicked;
-        // without DevTools (e.g. WebKitGTK), press it here once.
-        if (!window.__haulDevTools) {
-          widget.querySelector?.('.recaptcha-checkbox, [role="checkbox"]')?.click();
-        }
-      }
-      // A pass that never answers is a puzzle for a person, not a
-      // checkbox to press again and again: stop asking the walk to
-      // keep this page open past the bound.
-      return now - pressedGate < 45000;
-    };
-    window.__haulPressing = false;
-    setInterval(() => {
-      if (handed || Date.now() < rest || checking() || listingWait()) return;
-      // A gate whose answer has not come, or the puzzle it opened:
-      // nothing to press until a person has answered it (or the field
-      // fills, and the page's own callback proceeds).
-      if (gatePending()) {
-        window.__haulPressing = false;
-        return;
-      }
-      // A link that names a file is the file: Haul fetches it itself. Several
-      // are a list (an archive's parts), which the page's links hand over.
-      const files = [
-        ...new Set(
-          [...document.querySelectorAll("a[href]")]
-            .filter((a) => !a.closest(sponsored) && shown(a) && names(a.href) && !NOT_FREE.test(a.innerText || ""))
-            .map((a) => a.href),
-        ),
-      ];
-      if (files.length > 1) {
-        window.__haulPressing = false;
-        return;
-      }
-      if (files.length === 1) {
-        let name;
-        try {
-          name = decodeURIComponent(new URL(files[0]).pathname.split("/").pop()) || undefined;
-        } catch {}
-        return hand([{ url: files[0], name }]);
-      }
-      if (window.__haulWalks) return;
-      const best = [...document.querySelectorAll('a[href], button, input[type="submit"], input[type="button"], [role="button"]')]
-        .filter((e) => !e.closest(sponsored) && shown(e))
-        .map((e) => ({ e, points: score(e) }))
-        .filter((c) => c.points >= 10)
-        .sort((a, b) => b.points - a.points)[0];
-      window.__haulPressing = Boolean(best) && presses() < 4;
-      if (!best || presses() >= 4 || waiting(best.e)) return;
-      pressed();
-      rest = Date.now() + 5000;
-      if (best.e.tagName === "A" && best.e.target && best.e.target !== "_self") best.e.target = "_self";
-      best.e.click();
-    }, 1500);
-  }
-
   // Out of sight, a page past every check that shows nothing new for five
   // seconds has shown all it will (a paste holding only a host's name), so
   // the pass can end rather than wait out its time for a person. A walk
-  // tells when it is over by itself.
+  // tells when it is over by itself. Download button presses and checkbox
+  // gates are driven exclusively over CDP in Rust (`haul-cdp` / `chromium.rs`),
+  // never by a competing page-world click loop here.
   if (window.__haulLists && window.__haulDevTools && !window.__haulWalks) {
     let calm = 0;
     let seen = "";
     setInterval(() => {
-      if (handed) return;
+      if (handed || checking()) return;
       const check =
         window._cf_chl_opt ||
         document.getElementById("challenge-form") ||
         document.querySelector('input[name="cf-turnstile-response"], iframe[src*="challenges.cloudflare.com"]');
       const current = window.__haulHandoff;
       const snapshot = JSON.stringify([current?.links ?? [], current?.downloads ?? [], current?.shown ?? []]);
-      // Not while the general way still has something to press or wait for.
-      calm = document.readyState === "complete" && !check && !window.__haulPressing && snapshot === seen ? calm + 1 : 0;
+      calm = document.readyState === "complete" && !check && snapshot === seen ? calm + 1 : 0;
       seen = snapshot;
       // What it shows, for the report's log only (Rust keeps the first 2 KB).
       if (calm === 5) {

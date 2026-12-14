@@ -68,19 +68,29 @@ pub async fn document_root(session: &CdpSession) -> Result<i64, String> {
         .ok_or_else(|| "DOM.getDocument returned no root nodeId".to_string())
 }
 
-/// Finds the first node matching `selector` without executing page JS.
-pub async fn query_selector(session: &CdpSession, selector: &str) -> Result<Option<i64>, String> {
-    let root = document_root(session).await?;
+/// Finds the first node matching `selector` inside `root_node_id` without
+/// executing page JS.
+pub async fn query_selector_in(
+    session: &CdpSession,
+    root_node_id: i64,
+    selector: &str,
+) -> Result<Option<i64>, String> {
     let reply = session
         .call(
             "DOM.querySelector",
-            json!({ "nodeId": root, "selector": selector }),
+            json!({ "nodeId": root_node_id, "selector": selector }),
         )
         .await?;
     Ok(reply
         .get("nodeId")
         .and_then(Value::as_i64)
         .filter(|&id| id > 0))
+}
+
+/// Finds the first node matching `selector` without executing page JS.
+pub async fn query_selector(session: &CdpSession, selector: &str) -> Result<Option<i64>, String> {
+    let root = document_root(session).await?;
+    query_selector_in(session, root, selector).await
 }
 
 /// Finds all nodes matching `selector` without executing page JS.
@@ -223,11 +233,44 @@ pub async fn is_visible(session: &CdpSession, node_id: i64) -> Result<bool, Stri
         .unwrap_or(false))
 }
 
+/// Scrolls `node_id` into the viewport via `DOM.scrollIntoViewIfNeeded` (zero JS).
+pub async fn scroll_into_view(session: &CdpSession, node_id: i64) -> Result<(), String> {
+    session
+        .call("DOM.scrollIntoViewIfNeeded", json!({ "nodeId": node_id }))
+        .await
+        .map(|_| ())
+}
+
+/// Reads the browser's `User-Agent` string via `Browser.getVersion` (zero JS),
+/// falling back to `Runtime.evaluate("navigator.userAgent")` when the engine
+/// does not return `userAgent` in `Browser.getVersion`.
+pub async fn user_agent(session: &CdpSession) -> Option<String> {
+    if let Ok(v) = session.client().call("Browser.getVersion", json!({})).await
+        && let Some(ua) = v
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(ua.to_string());
+    }
+    session
+        .call(
+            "Runtime.evaluate",
+            json!({ "expression": "navigator.userAgent", "returnByValue": true }),
+        )
+        .await
+        .ok()
+        .and_then(|v| {
+            v.pointer("/result/value")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
 /// Scrolls `node_id` into view and dispatches a real left click at its center.
 pub async fn click_node(session: &CdpSession, node_id: i64) -> Result<Rect, String> {
-    let _ = session
-        .call("DOM.scrollIntoViewIfNeeded", json!({ "nodeId": node_id }))
-        .await;
+    let _ = scroll_into_view(session, node_id).await;
     let rect = box_model(session, node_id)
         .await?
         .filter(|r| r.is_non_empty())
@@ -237,21 +280,113 @@ pub async fn click_node(session: &CdpSession, node_id: i64) -> Result<Rect, Stri
     Ok(rect)
 }
 
-/// Dispatches a mouse press and release at viewport coordinates `(x, y)`.
+/// Dispatches mouse move, press, and release at viewport coordinates `(x, y)`.
 pub async fn click_at(session: &CdpSession, x: f64, y: f64) -> Result<(), String> {
-    session
-        .call(
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
-        )
-        .await?;
-    session
-        .call(
-            "Input.dispatchMouseEvent",
-            json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
-        )
-        .await?;
+    for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+        session
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": kind,
+                    "x": x,
+                    "y": y,
+                    "button": "left",
+                    "buttons": buttons,
+                    "clickCount": 1,
+                }),
+            )
+            .await?;
+    }
     Ok(())
+}
+
+/// Pure-CDP observation of a checkbox reCAPTCHA or hCaptcha widget on the page.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CheckboxGateState {
+    /// No captcha widget present, or its response field is already filled.
+    NoneOrAnswered,
+    /// Widget is an invisible badge (`<= 4×4`): form submit carries the challenge.
+    Invisible,
+    /// Checkbox widget is visible and ready to press at viewport `(x, y)`.
+    Checkbox { x: f64, y: f64 },
+    /// Widget expanded into an interactive puzzle (or a visible challenge iframe appeared).
+    Puzzle,
+}
+
+/// Probes for a checkbox reCAPTCHA or hCaptcha gate purely via CDP `DOM.*`
+/// (zero `document.querySelector` calls in page JS).
+pub async fn checkbox_gate_probe(session: &CdpSession) -> Result<CheckboxGateState, String> {
+    let Some(field_id) = query_selector(
+        session,
+        "[name=g-recaptcha-response], [name=h-captcha-response]",
+    )
+    .await?
+    else {
+        return Ok(CheckboxGateState::NoneOrAnswered);
+    };
+    if !live_value(session, field_id).await?.is_empty() {
+        return Ok(CheckboxGateState::NoneOrAnswered);
+    }
+    let widget_id = match query_selector(session, ".g-recaptcha, .h-captcha").await? {
+        Some(id) => id,
+        None => {
+            match query_selector(
+                session,
+                r#"iframe[src*="recaptcha"], iframe[src*="hcaptcha"]"#,
+            )
+            .await?
+            {
+                Some(id) => id,
+                None => return Ok(CheckboxGateState::NoneOrAnswered),
+            }
+        }
+    };
+    let _ = scroll_into_view(session, widget_id).await;
+    let Some(rect) = box_model(session, widget_id).await? else {
+        return Ok(CheckboxGateState::Invisible);
+    };
+    if rect.width > 400.0 || rect.height > 400.0 {
+        return Ok(CheckboxGateState::Puzzle);
+    }
+    let iframes = query_selector_all(
+        session,
+        r#"iframe[src*="recaptcha"], iframe[src*="hcaptcha"]"#,
+    )
+    .await
+    .unwrap_or_default();
+    for fid in iframes {
+        if fid == widget_id {
+            continue;
+        }
+        if is_visible(session, fid).await.unwrap_or(false)
+            && box_model(session, fid)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|r| r.height > 340.0)
+        {
+            return Ok(CheckboxGateState::Puzzle);
+        }
+    }
+    if rect.width <= 4.0 || rect.height <= 4.0 {
+        return Ok(CheckboxGateState::Invisible);
+    }
+    if let Ok(Some(cb_id)) = query_selector_in(
+        session,
+        widget_id,
+        r#".recaptcha-checkbox, [role="checkbox"]"#,
+    )
+    .await
+        && let Ok(Some(cb_rect)) = box_model(session, cb_id).await
+        && cb_rect.is_non_empty()
+    {
+        let (x, y) = cb_rect.center();
+        return Ok(CheckboxGateState::Checkbox { x, y });
+    }
+    Ok(CheckboxGateState::Checkbox {
+        x: rect.x + 24.0,
+        y: rect.y + rect.height / 2.0,
+    })
 }
 
 /// Returns whether the session currently holds a Cloudflare or AWS WAF
