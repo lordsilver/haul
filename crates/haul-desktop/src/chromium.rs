@@ -718,29 +718,71 @@ fn finish_warm_tab(
 /// so Cloudflare clearance cookies and the already-hidden browser window are
 /// reused with a fresh tab per pass.
 pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
-    if p.hand_clearance
-        && let Some(obscura_exe) = haul_cdp::discover_obscura()
-    {
+    if let Some(obscura_exe) = haul_cdp::discover_obscura() {
         let site = hosts::site_of(p.url);
         let cookies_dir = p
             .profile
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("cookies");
-        let mut cfg = haul_cdp::DaemonConfig::obscura(obscura_exe, cookies_dir);
-        cfg.proxy = p.proxy;
-        let stop = p.handle.stop.clone();
-        let url = p.url.to_string();
-        let timeout = p.show_after;
-        let cleared = haul_cdp::block_on(async move {
-            let daemon = haul_cdp::shared_pool().get_or_create(cfg).await;
-            haul_cdp::pass_clearance(&daemon, &site, &url, None, timeout, &stop).await
-        });
-        if let Ok(Some((cookies, agent))) = cleared {
-            return Ok(Outcome::Cleared { cookies, agent });
-        }
-        if p.handle.stop.load(Ordering::Relaxed) {
-            return Ok(Outcome::Closed(Closed::Stopped));
+        if p.hand_clearance {
+            let mut cfg = haul_cdp::DaemonConfig::obscura(obscura_exe, cookies_dir);
+            cfg.proxy = p.proxy;
+            let stop = p.handle.stop.clone();
+            let url = p.url.to_string();
+            let timeout = p.show_after;
+            let cleared = haul_cdp::block_on(async move {
+                let daemon = haul_cdp::shared_pool().get_or_create(cfg).await;
+                haul_cdp::pass_clearance(&daemon, &site, &url, None, timeout, &stop).await
+            });
+            if let Ok(Some((cookies, agent))) = cleared {
+                return Ok(Outcome::Cleared { cookies, agent });
+            }
+            if p.handle.stop.load(Ordering::Relaxed) {
+                return Ok(Outcome::Closed(Closed::Stopped));
+            }
+        } else if p.ends_settled
+            && let Some(take_links) = p.take_links
+        {
+            let mut cfg = haul_cdp::DaemonConfig::obscura(obscura_exe, cookies_dir);
+            cfg.proxy = p.proxy;
+            let home_site = site.clone();
+            let keep = p.keep_to_site;
+            let allow_nav = move |nav_url: &str| {
+                !keep
+                    || nav_url == "about:blank"
+                    || hosts::site_of(nav_url) == home_site
+                    || hosts::names_a_file(nav_url)
+            };
+            let on_links = |found: &haul_cdp::PageLinks| {
+                take_links(&Shown {
+                    links: found.links.clone(),
+                    downloads: found.downloads.clone(),
+                    text: found.text.clone(),
+                    title: found.title.clone(),
+                })
+            };
+            let listed = haul_cdp::block_on(async {
+                let daemon = haul_cdp::shared_pool().get_or_create(cfg).await;
+                haul_cdp::pass_listing(
+                    &daemon,
+                    &site,
+                    p.url,
+                    None,
+                    p.show_after,
+                    &p.handle.stop,
+                    allow_nav,
+                    &on_links,
+                )
+                .await
+            });
+            match listed {
+                Ok(haul_cdp::ListingOutcome::Listed) => return Ok(Outcome::Listed),
+                Ok(haul_cdp::ListingOutcome::Stopped) => {
+                    return Ok(Outcome::Closed(Closed::Stopped));
+                }
+                _ => {}
+            }
         }
     }
     let started = Instant::now();

@@ -231,6 +231,15 @@ setTimeout(() => { location.href = "/step1"; }, 500);
                         r#"<!doctype html><a id="dl" href="https://files.example/archive.part1.rar">Download</a>"#
                             .to_string(),
                     ),
+                    "/late-section" => (
+                        "200 OK",
+                        "",
+                        r#"<!doctype html><title>Example Release</title>
+<a rel="sponsored" href="https://ads.example/decoy">Sponsor</a>
+<div class="download-links"><button id="mirror">Mirror A</button></div>
+<script>setTimeout(() => { document.getElementById("mirror").setAttribute("data-url", "https://files.example/late1"); }, 350);</script>"#
+                            .to_string(),
+                    ),
                     "/echo-cookie" => ("200 OK", "", format!("<!doctype html><p id=\"c\">{cookie_hdr}</p>")),
                     _ => ("404 Not Found", "", "not found".to_string()),
                 };
@@ -379,6 +388,50 @@ async fn obscura_daemon_clears_trap_clicks_and_persists_cookies() {
         cleared.0
     );
     assert!(cleared.1.is_some(), "expected navigator.userAgent");
+
+    // Pass 4: pure-CDP link listing waits for delayed `data-url` injection and
+    // skips `rel="sponsored"` links with zero JS probes.
+    let seen_downloads = std::sync::Mutex::new(Vec::<String>::new());
+    let seen_links = std::sync::Mutex::new(Vec::<String>::new());
+    let allow_all = |_u: &str| true;
+    let on_links = |found: &haul_cdp::PageLinks| {
+        *seen_links.lock().unwrap() = found.links.clone();
+        if found
+            .downloads
+            .iter()
+            .any(|u| u == "https://files.example/late1")
+        {
+            *seen_downloads.lock().unwrap() = found.downloads.clone();
+            true
+        } else {
+            false
+        }
+    };
+    let listed = haul_cdp::pass_listing(
+        &daemon,
+        "listing.example",
+        &format!("{base}/late-section"),
+        None,
+        Duration::from_secs(5),
+        &stop,
+        allow_all,
+        &on_links,
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed, haul_cdp::ListingOutcome::Listed);
+    assert_eq!(
+        *seen_downloads.lock().unwrap(),
+        vec!["https://files.example/late1".to_string()]
+    );
+    assert!(
+        seen_links
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|u| !u.contains("ads.example")),
+        "sponsored link must be skipped"
+    );
 
     daemon.shutdown().await;
 }

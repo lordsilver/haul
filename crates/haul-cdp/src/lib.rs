@@ -20,6 +20,7 @@
 pub mod client;
 pub mod cookies;
 pub mod daemon;
+pub mod listing;
 pub mod probe;
 
 pub use client::{CdpClient, CdpEvent, CdpSession};
@@ -28,4 +29,5 @@ pub use daemon::{
     BrowserDaemon, DaemonConfig, DaemonPool, EngineKind, PassContext, block_on, discover_obscura,
     pass_clearance, shared_pool,
 };
+pub use listing::{ListingOutcome, PageLinks, pass_listing};
 pub use probe::{CheckOutcome, Rect};

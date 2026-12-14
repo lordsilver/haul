@@ -31,6 +31,8 @@ pub struct CdpEvent {
 
 type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
 type SessionMap = HashMap<String, mpsc::UnboundedSender<CdpEvent>>;
+type FetchGuard = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type GuardMap = HashMap<String, FetchGuard>;
 
 struct Inner {
     next_id: AtomicU64,
@@ -38,6 +40,7 @@ struct Inner {
     tx: mpsc::UnboundedSender<String>,
     pending: Mutex<PendingMap>,
     sessions: Mutex<SessionMap>,
+    guards: Mutex<GuardMap>,
 }
 
 /// Shared handle to a single multiplexed CDP WebSocket connection.
@@ -61,6 +64,7 @@ impl CdpClient {
             tx,
             pending: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            guards: Mutex::new(HashMap::new()),
         });
 
         // Writer task: drains outgoing JSON-RPC commands onto the WebSocket.
@@ -115,9 +119,49 @@ impl CdpClient {
                         .get("sessionId")
                         .and_then(Value::as_str)
                         .map(str::to_string);
+                    let params = value.get("params").cloned().unwrap_or(Value::Null);
+                    // Answer `Fetch.requestPaused` directly on the reader task
+                    // when a session installed a guard, so in-flight commands
+                    // (`Page.navigate`, `DOM.*`) can never deadlock waiting on
+                    // a paused request.
+                    if method == "Fetch.requestPaused"
+                        && let Some(ref sid) = session_id
+                        && let Some(req_id) = params.get("requestId").and_then(Value::as_str)
+                    {
+                        let guard = reader_inner
+                            .guards
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(sid)
+                            .cloned();
+                        if let Some(allow_nav) = guard {
+                            let url = params
+                                .pointer("/request/url")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default();
+                            let reply_id = reader_inner.next_id.fetch_add(1, Ordering::Relaxed);
+                            let reply = if allow_nav(url) {
+                                json!({
+                                    "id": reply_id,
+                                    "sessionId": sid,
+                                    "method": "Fetch.continueRequest",
+                                    "params": { "requestId": req_id },
+                                })
+                            } else {
+                                json!({
+                                    "id": reply_id,
+                                    "sessionId": sid,
+                                    "method": "Fetch.failRequest",
+                                    "params": { "requestId": req_id, "errorReason": "Aborted" },
+                                })
+                            };
+                            let _ = reader_inner.tx.send(reply.to_string());
+                            continue;
+                        }
+                    }
                     let event = CdpEvent {
                         method: method.to_string(),
-                        params: value.get("params").cloned().unwrap_or(Value::Null),
+                        params,
                         session_id: session_id.clone(),
                     };
                     if let Some(sid) = session_id {
@@ -143,6 +187,11 @@ impl CdpClient {
             }
             reader_inner
                 .sessions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+            reader_inner
+                .guards
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clear();
@@ -299,6 +348,28 @@ impl CdpSession {
             .notify_in(Some(&self.session_id), method, params);
     }
 
+    /// Installs an immediate `Fetch.requestPaused` navigation guard handled
+    /// directly by the WebSocket reader task, preventing deadlocks while other
+    /// CDP commands (`Page.navigate`, `DOM.*`) are in flight.
+    pub fn set_fetch_guard(&self, allow_nav: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        self.client
+            .inner
+            .guards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.session_id.clone(), Arc::new(allow_nav));
+    }
+
+    /// Removes any installed `Fetch.requestPaused` guard for this session.
+    pub fn clear_fetch_guard(&self) {
+        self.client
+            .inner
+            .guards
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.session_id);
+    }
+
     /// Non-blocking poll for the next buffered event on this session.
     pub fn try_recv_event(&mut self) -> Option<CdpEvent> {
         self.events.try_recv().ok()
@@ -323,6 +394,12 @@ impl Drop for CdpSession {
         self.client
             .inner
             .sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.session_id);
+        self.client
+            .inner
+            .guards
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.session_id);
