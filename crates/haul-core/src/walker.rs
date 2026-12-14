@@ -70,6 +70,7 @@ pub struct Walker {
     /// only [`Walker::MAX_FOREIGN_PRESSES`] times in all (issue #85), and
     /// the browser refuses a site past [`Walker::MAX_SITES`].
     sites: Vec<String>,
+    current_site: String,
     foreign_presses: u32,
 }
 
@@ -126,6 +127,7 @@ impl Walker {
             captcha_since: None,
             reloaded: HashMap::new(),
             sites: Vec::new(),
+            current_site: String::new(),
             foreign_presses: 0,
         }
     }
@@ -167,11 +169,14 @@ impl Walker {
         // from is first, and a site Haul knows ends the walk elsewhere
         // ([`crate::hosts::walk_ends_at`]) without spending the budget.
         let site = crate::hosts::site_of(address);
-        let known_site = self.sites.iter().any(|s| s == &site);
-        if !known_site {
-            self.sites.push(site.clone());
+        if !site.is_empty() {
+            self.current_site = site.clone();
+            if !self.sites.iter().any(|s| s == &site) {
+                self.sites.push(site.clone());
+            }
         }
-        let foreign = self.sites.first().is_some_and(|home| home != &site)
+        let foreign = !site.is_empty()
+            && self.sites.first().is_some_and(|home| home != &site)
             && !crate::hosts::walk_ends_at(address);
         if address != self.page {
             self.page = address.to_string();
@@ -281,6 +286,13 @@ impl Walker {
             *n = n.saturating_sub(1);
         }
         self.presses = self.presses.saturating_sub(1);
+        let site = crate::hosts::site_of(&self.page);
+        if !site.is_empty()
+            && self.sites.first().is_some_and(|home| home != &site)
+            && !crate::hosts::walk_ends_at(&self.page)
+        {
+            self.foreign_presses = self.foreign_presses.saturating_sub(1);
+        }
     }
 
     fn idle<'a>(&self, now: Instant) -> Next<'a> {
@@ -300,10 +312,10 @@ impl Walker {
     /// a detour onto an advertiser's page, told apart from an honest dead
     /// end on its own site (issue #85).
     pub fn left_site(&self) -> Option<&str> {
-        match (self.sites.first(), self.sites.last()) {
-            (Some(home), Some(last)) if home != last => Some(last),
-            _ => None,
-        }
+        self.sites
+            .first()
+            .filter(|home| !self.current_site.is_empty() && home.as_str() != self.current_site)
+            .map(|_| self.current_site.as_str())
     }
 
     /// Whether the walk has been on `site` already, and how many it has
@@ -552,5 +564,48 @@ mod tests {
         }
         assert_eq!(w.presses(), 0);
         assert_eq!(w.next(PAGE, &page, false, t + Walker::LONGEST), Next::Over);
+    }
+
+    #[test]
+    fn left_site_tracks_current_site_and_dialog_refunds_foreign_budget() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = Walker::new(t);
+        let home_steps = steps(&["0 Continue"]);
+        let away_steps = steps(&["0 Next"]);
+
+        // Blank page before landing must not become home.
+        let _ = w.next("about:blank", &[], false, t);
+        assert_eq!(w.left_site(), None);
+
+        assert!(matches!(
+            w.next(PAGE, &home_steps, false, at(5)),
+            Next::Press(_)
+        ));
+        assert_eq!(w.left_site(), None);
+
+        let other = "https://articles.example/story";
+        // A dismissed dialog on a foreign site must refund the foreign budget.
+        let Next::Press(step) = w.next(other, &away_steps, false, at(10)) else {
+            panic!("first foreign press");
+        };
+        w.not_pressed(step);
+        assert_eq!(w.left_site(), Some("articles.example"));
+        for i in 0..Walker::MAX_FOREIGN_PRESSES {
+            assert!(
+                matches!(
+                    w.next(other, &away_steps, false, at(20 + u64::from(i) * 10)),
+                    Next::Press(_)
+                ),
+                "full foreign budget remains after dialog refund ({i})"
+            );
+        }
+
+        // Returning home clears left_site.
+        assert!(matches!(
+            w.next(PAGE, &home_steps, false, at(80)),
+            Next::Press(_)
+        ));
+        assert_eq!(w.left_site(), None);
     }
 }

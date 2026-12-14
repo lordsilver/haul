@@ -543,8 +543,12 @@
       const now = Date.now();
       if (!pressedGate) {
         pressedGate = now;
-        // In this page, its checkbox is this page's to press, once.
-        widget.querySelector?.('.recaptcha-checkbox, [role="checkbox"]')?.click();
+        // When DevTools drives the browser, chromium.rs presses the checkbox
+        // over CDP input so same-document widgets are not double-clicked;
+        // without DevTools (e.g. WebKitGTK), press it here once.
+        if (!window.__haulDevTools) {
+          widget.querySelector?.('.recaptcha-checkbox, [role="checkbox"]')?.click();
+        }
       }
       // A pass that never answers is a puzzle for a person, not a
       // checkbox to press again and again: stop asking the walk to

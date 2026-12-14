@@ -257,10 +257,7 @@ async fn check_reason(url: &str, mut r: reqwest::Response) -> String {
         .unwrap_or_default();
     let page = String::from_utf8_lossy(&page);
     if let Some(shield) = shield_name(&headers, &page) {
-        return format!(
-            "{} is behind a browser check ({shield})",
-            host_of(url)
-        );
+        return format!("{} is behind a browser check ({shield})", host_of(url));
     }
     let kind = challenge_kind(&page)
         .map(|k| format!(", {k}"))
@@ -1339,7 +1336,10 @@ mod shield_tests {
         let mut datadome = HeaderMap::new();
         datadome.insert("x-datadome", "protected".parse().unwrap());
         assert_eq!(shield_name(&datadome, ""), Some("DataDome"));
-        assert_eq!(shield_name(&HeaderMap::new(), "Reference #18.abc123.1700000000.abc"), Some("Akamai"));
+        assert_eq!(
+            shield_name(&HeaderMap::new(), "Reference #18.abc123.1700000000.abc"),
+            Some("Akamai")
+        );
         // A Cloudflare check carries neither, so the row keeps its name.
         assert_eq!(
             shield_name(&HeaderMap::new(), "<title>Just a moment...</title>"),

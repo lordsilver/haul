@@ -149,10 +149,7 @@ const MARKS: &[(Gate, &[&str])] = &[
     // Akamai's bot-manager cookies: bm_sz is named in plenty of site code,
     // but a page carrying it in its markup is carrying Akamai.
     (Gate::Akamai, &["_abck", "ak_bmsc", "bm_sz"]),
-    (
-        Gate::Imperva,
-        &["visid_incap", "incap_ses_", "reese84"],
-    ),
+    (Gate::Imperva, &["visid_incap", "incap_ses_", "reese84"]),
     // HUMAN coins its press-and-hold as px-captcha, which PressHold above
     // already claims; first marked wins, so a px-captcha page is a
     // press-and-hold whatever else it carries.
@@ -374,10 +371,7 @@ mod tests {
                 r#"<script>document.cookie = "_abck=xyz; path=/";</script>"#,
                 Gate::Akamai,
             ),
-            (
-                r#"<meta name="bm_sz" content="xyz">"#,
-                Gate::Akamai,
-            ),
+            (r#"<meta name="bm_sz" content="xyz">"#, Gate::Akamai),
             (
                 r#"<script>var s = "visid_incap_123";</script>"#,
                 Gate::Imperva,
@@ -468,7 +462,8 @@ mod tests {
     fn a_px_captcha_is_a_press_and_hold_whatever_its_cookies_say() {
         // HUMAN's control is the press-and-hold PressHold already claims,
         // so px-captcha wins over HUMAN's cookies on the same page.
-        let page = r#"<script>var p = "_px3=xyz";</script><div id="px-captcha">Press &amp; Hold</div>"#;
+        let page =
+            r#"<script>var p = "_px3=xyz";</script><div id="px-captcha">Press &amp; Hold</div>"#;
         assert_eq!(detect(page), Some(Gate::PressHold));
     }
 

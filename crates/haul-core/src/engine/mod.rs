@@ -1698,6 +1698,9 @@ impl Engine {
         }) {
             return true;
         }
+        if !st.pass_queue.is_empty() {
+            return true;
+        }
         st.lanes
             .iter()
             .any(|(_, _, l)| l.cooldown.is_some_and(|c| c > now))

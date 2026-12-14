@@ -296,12 +296,12 @@ pub(crate) struct Item {
     /// The person was told its page wants them: not again until they act.
     #[serde(skip)]
     pub told_person: bool,
-    /// A pass found a puzzle where a checkbox was pressed: its answer is
-    /// a picture no retry of the same page changes, so the page is not
-    /// passed again on a timer until the person acts
+    /// Mirrors whose pass found a puzzle where a checkbox was pressed: their
+    /// answer is a picture no retry of the same page changes, so those mirrors
+    /// are not passed again on a timer until the person acts
     /// ([`crate::Engine::page_puzzle`]).
     #[serde(skip)]
-    pub page_puzzle: bool,
+    pub page_puzzles: BTreeSet<String>,
     /// A source whose gate its own tries did not pass, set aside unread:
     /// its release is whole without it, so nobody is asked (plan FLOW-02).
     /// Tried again quietly once a day, or read on request.
@@ -630,7 +630,7 @@ impl Item {
         self.retries = 0;
         self.auto_retries = 0;
         self.retry_at = None;
-        self.page_puzzle = false;
+        self.page_puzzles.clear();
         self.page = match self.page {
             PageTurn::WithPersonAgain => PageTurn::WithPerson,
             PageTurn::OnItsOwn => PageTurn::InTurn,

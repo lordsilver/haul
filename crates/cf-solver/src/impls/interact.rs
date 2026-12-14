@@ -97,7 +97,16 @@ fn focus_node<'s>(scope: &mut v8::PinScope<'s, '_>, realm: RealmId, doc: NodeId,
         return;
     }
     if let Some(previous) = previous {
-        fire_plain(scope, realm, previous, "blur", false, false, true, Some(node));
+        fire_plain(
+            scope,
+            realm,
+            previous,
+            "blur",
+            false,
+            false,
+            true,
+            Some(node),
+        );
         fire_plain(
             scope,
             realm,
@@ -257,7 +266,7 @@ fn find_prompt(doc: NodeId) -> Option<NodeId> {
                     let role = dom.attr(child, "role");
                     let named =
                         |kind: &str| role.is_some_and(|role| role.eq_ignore_ascii_case(kind));
-                    let rank = if press_and_hold(child) {
+                    let rank = if press_and_hold_in(child, dom) {
                         // A hold control is the prompt itself: press it
                         // before any checkbox a page also happens to carry.
                         Some(0)
@@ -287,8 +296,13 @@ fn find_prompt(doc: NodeId) -> Option<NodeId> {
                     } else {
                         None
                     };
-                    if let Some(rank) = rank.filter(|rank| found[*rank].is_none()) {
-                        found[rank] = Some(child);
+                    if let Some(rank) = rank {
+                        let replace = found[rank].is_none()
+                            || (rank == 0
+                                && found[0].is_some_and(|prev| is_ancestor(dom, prev, child)));
+                        if replace {
+                            found[rank] = Some(child);
+                        }
                     }
                     stack.push(child);
                     if let Some(shadow) =
@@ -303,37 +317,117 @@ fn find_prompt(doc: NodeId) -> Option<NodeId> {
     })
 }
 
+fn is_raw_text(node: NodeId, dom: &crate::dom::Dom) -> bool {
+    let n = dom.node(node);
+    n.is_html("script")
+        || n.is_html("style")
+        || n.is_html("title")
+        || n.is_html("textarea")
+        || n.is_html("noscript")
+}
+
+fn is_structural_container(node: NodeId, dom: &crate::dom::Dom) -> bool {
+    let n = dom.node(node);
+    n.is_html("html")
+        || n.is_html("head")
+        || n.is_html("body")
+        || n.is_html("main")
+        || n.is_html("form")
+        || n.is_html("section")
+        || n.is_html("article")
+        || n.is_html("header")
+        || n.is_html("footer")
+        || n.is_html("nav")
+        || n.is_html("meta")
+        || n.is_html("link")
+        || n.is_html("template")
+}
+
+fn is_ancestor(dom: &crate::dom::Dom, ancestor: NodeId, mut node: NodeId) -> bool {
+    while let Some(parent) = dom.node(node).parent {
+        if parent == ancestor {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+fn has_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(offset) = haystack[start..].find(word) {
+        let idx = start + offset;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after = idx + wlen;
+        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn matches_hold_phrase(text: &str) -> bool {
+    (has_word(text, "hold") && has_word(text, "press"))
+        || text.contains("press & hold")
+        || text.contains("press and hold")
+        || text.contains("hold to confirm")
+        || text.contains("keep holding")
+        || text.contains("px-captcha")
+}
+
+fn visible_text_of(node: NodeId, dom: &crate::dom::Dom) -> String {
+    let mut out = String::new();
+    let mut stack = vec![node];
+    while let Some(current) = stack.pop() {
+        if is_raw_text(current, dom) {
+            continue;
+        }
+        out.push_str(&dom.child_text(current));
+        out.push(' ');
+        for child in dom.children(current).into_iter().rev() {
+            if dom.node(child).element().is_some() && !is_raw_text(child, dom) {
+                stack.push(child);
+            }
+        }
+    }
+    out
+}
+
 /// Whether `node` is a press-and-hold control: a `role="button"` (or a
 /// button-like element) whose own text or attributes name the gesture —
 /// "Press & Hold", "Hold to confirm", "Keep holding". Such a control
 /// completes only after a sustained hold, so `click_prompt` holds the
 /// pointer down instead of releasing at once.
+fn press_and_hold_in(node: NodeId, dom: &crate::dom::Dom) -> bool {
+    if dom.node(node).element().is_none()
+        || is_raw_text(node, dom)
+        || is_structural_container(node, dom)
+    {
+        return false;
+    }
+    let named = |attr: &str| {
+        dom.attr(node, attr)
+            .map(|value| value.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let attrs = format!("{} {} {}", named("aria-label"), named("title"), named("id"));
+    if matches_hold_phrase(&attrs) {
+        return true;
+    }
+    let text = visible_text_of(node, dom);
+    let trimmed = text.trim();
+    if trimmed.len() > 120 {
+        return false;
+    }
+    matches_hold_phrase(&trimmed.to_ascii_lowercase())
+}
+
 fn press_and_hold(node: NodeId) -> bool {
-    dom(|dom| {
-        let mut text = dom.child_text(node);
-        for id in dom.descendants(node) {
-            text.push_str(&dom.child_text(id));
-            text.push(' ');
-        }
-        let text = text.to_ascii_lowercase();
-        let named = |attr: &str| {
-            dom.attr(node, attr)
-                .map(|value| value.to_ascii_lowercase())
-                .unwrap_or_default()
-        };
-        let haystack = format!(
-            "{text} {} {} {}",
-            named("aria-label"),
-            named("title"),
-            named("id")
-        );
-        (haystack.contains("hold") && haystack.contains("press"))
-            || haystack.contains("press & hold")
-            || haystack.contains("press and hold")
-            || haystack.contains("hold to confirm")
-            || haystack.contains("keep holding")
-            || haystack.contains("px-captcha")
-    })
+    dom(|dom| press_and_hold_in(node, dom))
 }
 
 fn is_range_input(node: NodeId, dom: &crate::dom::Dom) -> bool {
@@ -413,7 +507,11 @@ fn slider_bounds(node: NodeId) -> (f64, f64, f64) {
 /// that never expected a drag).
 fn slider_value_at(min: f64, max: f64, step: f64, fraction: f64) -> f64 {
     let raw = min + (max - min) * fraction.clamp(0.0, 1.0);
-    let step = if step > 0.0 && step.is_finite() { step } else { 1.0 };
+    let step = if step > 0.0 && step.is_finite() {
+        step
+    } else {
+        1.0
+    };
     let snapped = min + ((raw - min) / step).round() * step;
     if snapped < min {
         min
@@ -455,6 +553,9 @@ fn grid_puzzle(doc: NodeId) -> Option<String> {
         let mut stack = vec![body];
         while let Some(current) = stack.pop() {
             for child in dom.children(current).into_iter().rev() {
+                if is_raw_text(child, dom) {
+                    continue;
+                }
                 let is_tile = dom.node(child).is_html("img")
                     || dom
                         .attr(child, "class")
@@ -496,13 +597,15 @@ fn grid_puzzle(doc: NodeId) -> Option<String> {
             }
         }
         let select_all = text.contains("select all");
-        if (tiles >= 6 && (markers > 0 || select_all)) || markers > 0 || (tiles >= 9 && select_all) {
+        if markers > 0 || (tiles >= 6 && select_all) {
             let srcs = if srcs.is_empty() {
                 "no tile srcs".to_string()
             } else {
                 srcs.join(" ")
             };
-            Some(format!("grid puzzle: needs vision ({tiles} tiles, markers {markers}, {srcs})"))
+            Some(format!(
+                "grid puzzle: needs vision ({tiles} tiles, markers {markers}, {srcs})"
+            ))
         } else {
             None
         }
@@ -638,22 +741,9 @@ fn drag_prompt<'s>(
 ) {
     let (min, max, step) = slider_bounds(target);
     let range_input = dom(|dom| is_range_input(target, dom));
-    let bounded = if range_input {
-        dom(|dom| dom.attr(target, "min").is_some() || dom.attr(target, "max").is_some())
-    } else {
-        dom(|dom| {
-            dom.attr(target, "aria-valuemin").is_some()
-                || dom.attr(target, "aria-valuemax").is_some()
-        })
-    };
     let fraction = 0.60_f64;
-    let travel_px = if bounded && max > min {
-        // ~200px of track for a full 0..1 range, so the settle lands where
-        // the fraction says; an unbounded slider just moves 120px.
-        fraction * 200.0
-    } else {
-        120.0
-    };
+    // Aim ~60% of a ~200px track (120px) for bounded and unbounded sliders alike.
+    let travel_px = 200.0 * fraction;
     let settle = slider_value_at(min, max, step, fraction);
     fire(
         scope,
@@ -680,13 +770,13 @@ fn drag_prompt<'s>(
     // between steps lets the page's own timers see the same elapsed time
     // the events carry, exactly as the hold loop above does.
     let waypoints: [(f64, f64, u64); 14] = [
-        (4.0, 0.0, 40),
-        (11.0, 1.0, 55),
-        (24.0, 0.0, 70),
-        (42.0, -1.0, 85),
-        (63.0, 1.0, 95),
-        (82.0, 0.0, 105),
-        (98.0, -1.0, 110),
+        (travel_px * 0.033, 0.0, 40),
+        (travel_px * 0.092, 1.0, 55),
+        (travel_px * 0.20, 0.0, 70),
+        (travel_px * 0.35, -1.0, 85),
+        (travel_px * 0.525, 1.0, 95),
+        (travel_px * 0.683, 0.0, 105),
+        (travel_px * 0.817, -1.0, 110),
         (travel_px * 1.08, 1.0, 120),
         (travel_px * 1.02, 0.0, 90),
         (travel_px, 0.0, 70),
@@ -1152,4 +1242,23 @@ pub fn navigation_done() -> Option<Navigated> {
             body: navigation.body.clone(),
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_word, matches_hold_phrase};
+
+    #[test]
+    fn hold_phrase_requires_whole_words_not_substrings() {
+        assert!(!has_word("placeholder", "hold"));
+        assert!(!has_word("threshold", "hold"));
+        assert!(!has_word("expression", "press"));
+        assert!(!has_word("suppress", "press"));
+        assert!(!matches_hold_phrase("placeholder expression threshold"));
+        assert!(matches_hold_phrase("press & hold"));
+        assert!(matches_hold_phrase("press and hold to verify"));
+        assert!(matches_hold_phrase("hold to confirm"));
+        assert!(matches_hold_phrase("keep holding"));
+        assert!(matches_hold_phrase("px-captcha"));
+    }
 }

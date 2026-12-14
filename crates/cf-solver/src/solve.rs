@@ -583,7 +583,7 @@ fn clearance(url: &str, host_name: &str, jar: &Arc<Mutex<transport::Jar>>) -> Cl
     // of the same name keeping its place.
     let mut cookies = locked.cookies.get(host_name).cloned().unwrap_or_default();
     if cookies.iter().all(|(name, _)| name != "aws-waf-token")
-        && let Some(token) = locked.issued_cookie("aws-waf-token")
+        && let Some(token) = locked.issued_cookie(host_name, "aws-waf-token")
     {
         cookies.push(("aws-waf-token".to_string(), token));
     }
@@ -637,9 +637,9 @@ mod tests {
     use crate::options::Options;
     use crate::session::{self, Session};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(not(windows))]
     use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     struct SilentPage {
@@ -927,9 +927,7 @@ setInterval(function () {{}}, 100000);
     fn a_grid_puzzle_is_left_untouched() {
         initialise_engine(None);
         let done = Arc::new(AtomicBool::new(false));
-        let page = GridPage {
-            done: done.clone(),
-        };
+        let page = GridPage { done: done.clone() };
         let mut options = Options::new("https://site.example/")
             .with_transport(Arc::new(page))
             .with_wait(Duration::from_secs(10))

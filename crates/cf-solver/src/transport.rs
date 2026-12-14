@@ -153,12 +153,12 @@ fn fetch_site(url: &url::Url, referrer: Option<&url::Url>) -> &'static str {
 
 pub struct Jar {
     pub cookies: HashMap<String, Vec<(String, String)>>,
-    /// Cookies a page's scripts wrote to `document.cookie`, in write order.
+    /// Cookies a page's scripts wrote to `document.cookie`, scoped by host.
     /// They never arrive by `Set-Cookie` (the AWS WAF SDK writes its
     /// `aws-waf-token` there), so they are kept beside the server's own —
     /// on the jar, because a request is built wherever the transport runs,
     /// off any thread that entered the session.
-    pub issued: Vec<(String, String)>,
+    pub issued: HashMap<String, Vec<(String, String)>>,
     pub high_entropy_origins: Vec<String>,
 }
 
@@ -166,15 +166,26 @@ impl Jar {
     pub fn new() -> Jar {
         Jar {
             cookies: HashMap::new(),
-            issued: Vec::new(),
+            issued: HashMap::new(),
             high_entropy_origins: Vec::new(),
         }
     }
 
-    /// The last value `name` was written with by a page's script (`None`
-    /// when it never was, or the write expired it).
-    pub fn issued_cookie(&self, name: &str) -> Option<String> {
+    /// Records or removes a cookie written by a page's script on `host`.
+    pub fn set_issued(&mut self, host: &str, name: &str, value: &str, expired: bool) {
+        let entry = self.issued.entry(host.to_ascii_lowercase()).or_default();
+        entry.retain(|(existing, _)| existing != name);
+        if !expired && !value.is_empty() {
+            entry.push((name.to_string(), value.to_string()));
+        }
+    }
+
+    /// The current value `name` was written with by a page's script on `host`
+    /// (`None` when it never was, or a later write expired/cleared it).
+    pub fn issued_cookie(&self, host: &str, name: &str) -> Option<String> {
+        let host = host.to_ascii_lowercase();
         self.issued
+            .get(&host)?
             .iter()
             .rev()
             .find(|(issued, _)| issued == name)
@@ -185,12 +196,14 @@ impl Jar {
 
 pub fn cookie_header(jar: &Jar, host: &str) -> Option<String> {
     let mut cookies = jar.cookies.get(host).cloned().unwrap_or_default();
-    // What the page's scripts wrote rides along with what the server set —
-    // the reload a token was written for must carry it. A `Set-Cookie` of
-    // the same name keeps its place ahead of them.
-    for (name, value) in &jar.issued {
-        if cookies.iter().all(|(held, _)| held != name) {
-            cookies.push((name.clone(), value.clone()));
+    // What the page's scripts wrote for this host rides along with what the
+    // server set — the reload a token was written for must carry it. A
+    // `Set-Cookie` of the same name keeps its place ahead of them.
+    if let Some(issued) = jar.issued.get(&host.to_ascii_lowercase()) {
+        for (name, value) in issued {
+            if !value.is_empty() && cookies.iter().all(|(held, _)| held != name) {
+                cookies.push((name.clone(), value.clone()));
+            }
         }
     }
     if cookies.is_empty() {
@@ -789,5 +802,35 @@ mod tests {
         assert_eq!(session.halted(), None);
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(session.halted(), Some(Halt::Cancelled));
+    }
+
+    #[test]
+    fn issued_cookies_stay_on_their_host_and_reflect_latest_writes() {
+        let mut jar = super::Jar::new();
+        jar.set_issued("site-a.example", "aws-waf-token", "first", false);
+        assert_eq!(
+            super::cookie_header(&jar, "site-a.example").as_deref(),
+            Some("aws-waf-token=first")
+        );
+        // Must not leak to other origins.
+        assert_eq!(super::cookie_header(&jar, "site-b.example"), None);
+        assert_eq!(jar.issued_cookie("site-b.example", "aws-waf-token"), None);
+
+        // Overwriting replaces the previous value on the wire too.
+        jar.set_issued("site-a.example", "aws-waf-token", "second", false);
+        assert_eq!(
+            super::cookie_header(&jar, "site-a.example").as_deref(),
+            Some("aws-waf-token=second")
+        );
+        assert_eq!(
+            jar.issued_cookie("site-a.example", "aws-waf-token")
+                .as_deref(),
+            Some("second")
+        );
+
+        // Expiring removes it from both header and clearance lookup.
+        jar.set_issued("site-a.example", "aws-waf-token", "second", true);
+        assert_eq!(super::cookie_header(&jar, "site-a.example"), None);
+        assert_eq!(jar.issued_cookie("site-a.example", "aws-waf-token"), None);
     }
 }

@@ -259,14 +259,18 @@ pub fn set_document_cookie(realm: RealmId, text: &str) {
     let expired = text.to_ascii_lowercase().contains("max-age=0")
         || text.to_ascii_lowercase().contains("max-age=-")
         || text.contains("01 Jan 1970");
-    with(|host| {
-        let cookies = &mut host.realms[realm as usize].cookies;
+    let host_name = with(|host| {
+        let r = &mut host.realms[realm as usize];
+        let cookies = &mut r.cookies;
         cookies.retain(|(existing, _)| *existing != name);
         if !expired {
             cookies.push((name.clone(), value.clone()));
         }
+        url::Url::parse(&r.url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
     });
-    crate::impls::trace::cookie_set(realm, &name, &value);
+    crate::impls::trace::cookie_set(realm, host_name.as_deref(), &name, &value, expired);
 }
 
 pub fn media_query_list<'s>(

@@ -154,7 +154,8 @@ fn http_date_seconds(raw: &str) -> Option<u64> {
 fn parse_http_date(raw: &str) -> Option<std::time::SystemTime> {
     // `Wdy, DD Mon YYYY HH:MM:SS GMT` — fixed positions, weekday skipped.
     let b = raw.as_bytes();
-    if b.len() != 29
+    if !raw.is_ascii()
+        || b.len() != 29
         || &raw[25..] != " GMT"
         || b[3] != b','
         || b[4] != b' '
@@ -203,9 +204,11 @@ pub(crate) fn http_date_text(at: std::time::SystemTime) -> String {
     let secs = since % 86_400;
     let (year, month, day) = civil_from_days(days);
     // 1970-01-01 was a Thursday; index 0 is Sunday.
-    let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][((days + 4).rem_euclid(7)) as usize];
-    let month_name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-        [(month - 1) as usize];
+    let weekday =
+        ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][((days + 4).rem_euclid(7)) as usize];
+    let month_name = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ][(month - 1) as usize];
     format!(
         "{weekday}, {day:02} {month_name} {year:04} {:02}:{:02}:{:02} GMT",
         secs / 3600,
@@ -233,7 +236,15 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// Days from 1970-01-01 to `year`-`month`-`day` (Howard Hinnant's algorithm),
 /// or `None` for a month/day the calendar has no such date in.
 fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || day == 0 || day > 31 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day == 0 || day > max_day {
         return None;
     }
     let y = if month <= 2 { year - 1 } else { year };
@@ -331,4 +342,21 @@ pub(super) async fn api_json<T: serde::de::DeserializeOwned>(
             ResolveError::Network(format!("{host}: not the answer expected ({e})"))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_http_date;
+
+    #[test]
+    fn parse_http_date_validates_calendar_days_and_ascii() {
+        assert!(parse_http_date("Wed, 31 Feb 2027 00:00:00 GMT").is_none());
+        assert!(parse_http_date("Wed, 29 Feb 2027 00:00:00 GMT").is_none());
+        assert!(parse_http_date("Tue, 29 Feb 2028 00:00:00 GMT").is_some());
+        assert!(parse_http_date("Wed, 31 Apr 2027 00:00:00 GMT").is_none());
+        // 29-byte non-ASCII string must return None without panicking.
+        let non_ascii = "éa, 01 Jan 2028 00:00:00 GMT";
+        assert_eq!(non_ascii.len(), 29);
+        assert!(parse_http_date(non_ascii).is_none());
+    }
 }

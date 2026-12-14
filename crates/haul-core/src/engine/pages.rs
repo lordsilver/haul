@@ -405,27 +405,43 @@ impl Engine {
     }
 
     /// As [`Engine::page_wants_person`], for a pass that found a puzzle
-    /// where the checkbox was pressed: its answer is a picture, so the
-    /// same page asked again on a timer shows the same puzzle. No try of
-    /// its own: the person is told at once, and the page is passed again
-    /// only when they act (the puzzle is forgotten with the retries,
+    /// where the checkbox was pressed: its answer is a picture, so that page
+    /// asked again on a timer shows the same puzzle. Only that mirror is
+    /// marked puzzle-blocked so any other passable mirror still gets its turn;
+    /// when no non-puzzle passable mirror remains, the person is told at once
+    /// with no timer retry (the puzzle is forgotten with the retries,
     /// [`Item::reset_retries`]).
     pub fn page_puzzle(&self, id: &str) -> bool {
         if self.looked_up_nothing(id) {
             return false;
         }
-        if let Some(it) = self.lock().items.get_mut(id) {
-            it.page_puzzle = true;
-            it.auto_retries = AUTO_RETRIES;
-            it.page_tried.extend(it.manual_urls.iter().cloned());
+        {
+            let mut st = self.lock();
+            let now = Instant::now();
+            if let Some(page) = st
+                .items
+                .get(id)
+                .and_then(|it| self.next_pass_page(&st, it, now))
+                .map(str::to_string)
+            {
+                if let Some(it) = st.items.get_mut(id) {
+                    it.page_puzzles.insert(page.clone());
+                    it.page_tried.insert(page);
+                }
+                if st
+                    .items
+                    .get(id)
+                    .is_some_and(|it| self.next_pass_page(&st, it, now).is_some())
+                {
+                    self.publish(st);
+                    return false;
+                }
+            } else if let Some(it) = st.items.get_mut(id) {
+                it.page_puzzles.extend(it.manual_urls.iter().cloned());
+                it.page_tried.extend(it.manual_urls.iter().cloned());
+            }
         }
-        let tell = self.page_wants_person(id);
-        let mut st = self.lock();
-        if let Some(it) = st.items.get_mut(id) {
-            it.retry_at = None;
-        }
-        self.touch(&mut st);
-        tell
+        self.page_wants_person(id)
     }
 
     /// A person has item `id`'s page open in Haul's window, which is theirs
@@ -1063,6 +1079,7 @@ impl Engine {
             .filter(|m| {
                 it.manual_urls.contains(m.as_str())
                     && !it.page_tried.contains(m.as_str())
+                    && !it.page_puzzles.contains(m.as_str())
                     && !cfg.is_disabled(&m.host)
                     && !it.failed.contains(m.as_str())
             })

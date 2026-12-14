@@ -2865,47 +2865,58 @@ const WALK_STEP_AT: &str = r#"((key) => {
 /// A checkbox reCAPTCHA or hCaptcha still waiting for its answer: its
 /// widget, its response field and whether the field is filled. A
 /// puzzle the widget opened in place (its frame grown past the
-/// checkbox's, or a challenge frame beside the widget) is no checkbox
-/// to press.
+/// checkbox's, or a visible challenge frame beside the widget) is no
+/// checkbox to press.
 const CHECKBOX_GATE: &str = r#"(() => {
   const field = document.querySelector('[name=g-recaptcha-response], [name=h-captcha-response]');
   if (!field) return null;
   const widget = document.querySelector('.g-recaptcha, .h-captcha') ||
     document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"]');
   if (!widget) return null;
-  const box = widget.getBoundingClientRect();
+  // Isolated-world token unique to this document load: a navigation or reload
+  // gets a fresh world and resets the one-press guard automatically.
+  const doc = globalThis.__haulGateDoc || (globalThis.__haulGateDoc = Math.random().toString(36).slice(2));
+  const visible = (el) => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || r.bottom <= 0 || r.top >= innerHeight || r.right <= 0 || r.left >= innerWidth) {
+      return false;
+    }
+    for (let p = el; p && p.nodeType === 1; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      if (s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity) === 0) return false;
+    }
+    return true;
+  };
+  let box = widget.getBoundingClientRect();
   // Off the page's viewport a press is lost: bring the widget into view,
-  // as a person scrolls to it, and read its place again. The press point
-  // is where the widget's checkbox is read: its own clickable when it is
-  // in this document, else the box's left edge, where the vendors draw
-  // theirs.
+  // as a person scrolls to it, and read its place again before checking
+  // whether a puzzle is already visible.
+  if (box.top < 0 || box.bottom > innerHeight) {
+    widget.scrollIntoView({ block: 'center', behavior: 'instant' });
+    box = widget.getBoundingClientRect();
+  }
   const at = (b) => {
     const el = widget.querySelector('.recaptcha-checkbox, [role="checkbox"]');
     if (el) { const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, w: b.width, h: b.height }; }
     return { x: b.x + 24, y: b.y + b.height / 2, w: b.width, h: b.height };
   };
-  if (box.top < 0 || box.bottom > innerHeight) {
-    widget.scrollIntoView({ block: 'center', behavior: 'instant' });
-    const a = at(widget.getBoundingClientRect());
-    return { answered: Boolean(field.value), puzzle: false, x: a.x, y: a.y, w: a.w, h: a.h };
-  }
   const grown = box.width > 400 || box.height > 400 ||
     [...document.querySelectorAll('iframe[src*="recaptcha"], iframe[src*="hcaptcha"]')]
-      .some((f) => f !== widget && f.getBoundingClientRect().height > 340);
+      .some((f) => f !== widget && visible(f) && f.getBoundingClientRect().height > 340);
   const a = at(box);
-  return { answered: Boolean(field.value), puzzle: grown && !field.value, x: a.x, y: a.y, w: a.w, h: a.h };
+  return { doc, answered: Boolean(field.value), puzzle: grown && !field.value, x: a.x, y: a.y, w: a.w, h: a.h };
 })()"#;
 
-/// What a checkbox gate waits for next: pressed once, then its answer
-/// watched for, and a puzzle it opens never pressed.
-#[derive(Debug, Default, PartialEq, Clone, Copy)]
+/// What a checkbox gate waits for next: pressed once per document load, then
+/// its answer watched for, and a puzzle it opens never pressed.
+#[derive(Debug, Default, PartialEq, Clone)]
 enum GateStep {
     /// Nothing: no gate, its answer in, or its press already made and
     /// its answer still coming.
     #[default]
     Resting,
-    /// Its checkbox at these coordinates, pressed once.
-    Press(f64, f64),
+    /// Its checkbox pressed once in the document identified by `doc`.
+    Press(String),
     /// A puzzle stands where the checkbox was: leave the page to a
     /// person.
     Puzzle,
@@ -2924,6 +2935,12 @@ fn checkbox_gate(cdp: &mut Cdp, s: Option<&str>, p: &Pass<'_>, gate: &mut GateSt
         *gate = GateStep::Resting;
         return GateStep::Resting;
     }
+    let doc = seen["doc"].as_str().unwrap_or_default();
+    if let GateStep::Press(prev) = gate
+        && prev != doc
+    {
+        *gate = GateStep::Resting;
+    }
     if seen["puzzle"].as_bool() == Some(true) {
         let now = GateStep::Puzzle;
         if *gate != now {
@@ -2932,10 +2949,10 @@ fn checkbox_gate(cdp: &mut Cdp, s: Option<&str>, p: &Pass<'_>, gate: &mut GateSt
                 json!({ "event": "gate", "id": p.item, "url": p.url, "gate": "reCAPTCHA/hCaptcha", "step": "puzzle" }),
             );
         }
-        *gate = now;
+        *gate = now.clone();
         return now;
     }
-    if let GateStep::Press(_, _) = gate {
+    if matches!(gate, GateStep::Press(_)) {
         // Pressed once; its answer comes in its own time, and a puzzle
         // opens over the checkbox without another press.
         return GateStep::Resting;
@@ -2956,7 +2973,7 @@ fn checkbox_gate(cdp: &mut Cdp, s: Option<&str>, p: &Pass<'_>, gate: &mut GateSt
             "pass",
             json!({ "event": "gate", "id": p.item, "url": p.url, "gate": "reCAPTCHA/hCaptcha", "step": "checkbox" }),
         );
-        *gate = GateStep::Press(x, y);
+        *gate = GateStep::Press(doc.to_string());
     }
     GateStep::Resting
 }

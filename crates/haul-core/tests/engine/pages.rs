@@ -1131,10 +1131,7 @@ async fn a_puzzle_is_not_passed_again_on_a_timer() {
     assert!(engine.item_action(&id, ItemAction::RetryManual));
     let s = engine.snapshot();
     assert!(
-        s.items[0]
-            .error
-            .contains("it wants a pass")
-            || s.items[0].status.as_str() != "captcha",
+        s.items[0].error.contains("it wants a pass") || s.items[0].status.as_str() != "captcha",
         "manual retry clears the puzzle: {}",
         s.items[0].error
     );

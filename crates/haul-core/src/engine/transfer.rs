@@ -399,14 +399,19 @@ impl Engine {
                     }
                     self.hold_passes(&mut st, now);
                 }
-                Err(Fail::Expired(message)) => {
+                Err(Fail::Expired(message))
+                    if st
+                        .items
+                        .get(id)
+                        .is_some_and(|it| it.retries < self.cfg().resume_attempts) =>
+                {
                     // The minted link expired: forget the cached entry for
                     // this source, so the retry re-resolves it for a fresh
                     // link (see `expired_link`). A retry of the dead link
                     // would only be refused again. The partial bytes stay;
                     // the retry resumes from them.
                     st.host(host).penalize(now);
-                    let it = st.items.get_mut(id).expect("exists");
+                    let it = st.items.get_mut(id).expect("checked by the guard");
                     drop_used_pre(it, url);
                     it.retries += 1;
                     let wait = (2u64 << (it.retries - 1).min(5)).min(60);
@@ -456,7 +461,10 @@ impl Engine {
                     }
                 }
                 Err(
-                    Fail::Error(message) | Fail::Transient(message) | Fail::Busy { message, .. },
+                    Fail::Error(message)
+                    | Fail::Transient(message)
+                    | Fail::Expired(message)
+                    | Fail::Busy { message, .. },
                 ) => {
                     // A copied page that fails is no download: it goes.
                     if !drop_tentative_row(&mut st, id, "failed")
@@ -762,6 +770,20 @@ impl Engine {
             return Ok(Answer::Complete);
         }
         if status != 200 && status != 206 {
+            // Other downloads from the host under way: a refusal then means it
+            // takes no more at once.
+            // Counted on this exit: a host limits one address.
+            let others = self.lock().lane(host, exit).serving.saturating_sub(1);
+            if status == 403 && others > 0 {
+                let message = match hosts::refusal_reason(resp).await {
+                    Some(reason) => format!("HTTP {status}: {reason}"),
+                    None => format!("HTTP {status}"),
+                };
+                return Err(Fail::Busy {
+                    allowed: others,
+                    message,
+                });
+            }
             // A minted link that has run out: the host checks its expiry per
             // request, so a resume after a pause can be refused (403 with an
             // expired-link answer, or 410) though the same link served minutes
@@ -773,10 +795,6 @@ impl Engine {
             if have > 0 && matches!(status, 403 | 410) {
                 return Err(expired_link(have, status));
             }
-            // Other downloads from the host under way: a refusal then means it
-            // takes no more at once.
-            // Counted on this exit: a host limits one address.
-            let others = self.lock().lane(host, exit).serving.saturating_sub(1);
             let mut note = "";
             if matches!(status, 403 | 451) && http.via_proxy && others == 0 {
                 // Flag only: never switch to a direct connection on our own.
@@ -787,12 +805,6 @@ impl Engine {
                 Some(reason) => format!("HTTP {status}: {reason}{note}"),
                 None => format!("HTTP {status}{note}"),
             };
-            if status == 403 && others > 0 {
-                return Err(Fail::Busy {
-                    allowed: others,
-                    message,
-                });
-            }
             return Err(Fail::Error(message));
         }
         let name = self.lock().items.get(id).and_then(|i| i.name.clone());

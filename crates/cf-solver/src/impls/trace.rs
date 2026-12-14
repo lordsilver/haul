@@ -64,7 +64,7 @@ pub fn session_key(label: &str, bytes: &[u8]) {
     KEYS.with(|keys| keys.borrow_mut().push((label.to_string(), bytes.to_vec())));
 }
 
-pub fn cookie_set(realm: RealmId, name: &str, value: &str) {
+pub fn cookie_set(realm: RealmId, host_name: Option<&str>, name: &str, value: &str, expired: bool) {
     COOKIES.with(|cookies| {
         cookies
             .borrow_mut()
@@ -72,13 +72,14 @@ pub fn cookie_set(realm: RealmId, name: &str, value: &str) {
     });
     // The jar's copy is what a request and the clearance read: this record
     // is per thread, and both are built on others.
-    if !name.is_empty() {
+    if !name.is_empty()
+        && let Some(host_name) = host_name
+    {
         let session = crate::session::current();
         session
             .jar
             .lock()
             .expect("cookie jar")
-            .issued
-            .push((name.to_string(), value.to_string()));
+            .set_issued(host_name, name, value, expired);
     }
 }

@@ -862,10 +862,16 @@ impl Engine {
             })
             .collect();
         let (paused, max_total) = (st.paused, st.max_total);
-        // How long the longest-waiting queued pass has waited (issue #83).
+        // How long the longest-waiting visible queued pass has waited (issue #83).
+        // Background lookups excluded so this matches `Counts.passing.queued`.
         let oldest_pass_wait = st
             .pass_queue
             .iter()
+            .filter(|(id, _, _)| {
+                st.items
+                    .get(id)
+                    .is_some_and(|it| it.wrapper || !looking_up(it))
+            })
             .map(|(_, _, since)| since.elapsed())
             .max()
             .unwrap_or_default();
@@ -889,8 +895,7 @@ impl Engine {
                 card.host_parts = hosts.clone();
             }
         }
-        let counts =
-            views::counts(&items, &wrappers, &wrapper_cards, paused, oldest_pass_wait);
+        let counts = views::counts(&items, &wrappers, &wrapper_cards, paused, oldest_pass_wait);
         Snapshot {
             speed: items.iter().map(|i| i.speed).sum(),
             items,
