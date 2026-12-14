@@ -599,6 +599,14 @@ pub(super) fn archives(
         for id in &out.last().expect("just pushed").ids {
             if let Some(&i) = index.get(id) {
                 items[i].archive = Some(set.key.clone());
+                // An incomplete archive is one download still under way:
+                // its parts stand in the list its urgency gives it, not
+                // scattered by each part's own state, so the group is in
+                // one list until it is whole (issue #84). A part in no
+                // list (on trial) stays in none.
+                if !complete && items[i].list.is_some() {
+                    items[i].list = Some(list_of(status));
+                }
             }
         }
     }
@@ -1517,6 +1525,44 @@ mod tests {
             "removing loses p2's partial file"
         );
         assert!(items.iter().all(|i| i.archive.as_deref() == Some("R")));
+        // While incomplete the whole archive stands in one list, the one
+        // its urgency gives it, not scattered by each part's own state
+        // (issue #84).
+        assert!(
+            items.iter().all(|i| i.list == Some(List::Failed)),
+            "one list until whole: {:?}",
+            items.iter().map(|i| i.list).collect::<Vec<_>>()
+        );
+    }
+
+    /// Finished parts of an archive still downloading stand with it in
+    /// Active, not in Completed beside it; whole, they are in Completed
+    /// together (issue #84).
+    #[test]
+    fn an_archive_is_in_one_list_until_it_is_whole() {
+        let hosts = [host("a.example")];
+        let mut items = vec![
+            item("p1", "done"),
+            item("p2", "done"),
+            item("p3", "downloading"),
+        ];
+        super::items(&mut items, &hosts, &[], false);
+        let a = archives(&mut items, &hosts, vec![set("R", &["p1", "p2", "p3"], &[])]);
+        assert_eq!(a[0].status, "downloading");
+        assert!(
+            items.iter().all(|i| i.list == Some(List::Active)),
+            "done parts stand with the downloading one: {:?}",
+            items.iter().map(|i| i.list).collect::<Vec<_>>()
+        );
+
+        let mut whole = vec![item("p1", "done"), item("p2", "done")];
+        super::items(&mut whole, &hosts, &[], false);
+        let a = archives(&mut whole, &hosts, vec![set("R", &["p1", "p2"], &[])]);
+        assert!(a[0].complete);
+        assert!(
+            whole.iter().all(|i| i.list == Some(List::Done)),
+            "whole, in Completed together"
+        );
     }
 
     #[test]
