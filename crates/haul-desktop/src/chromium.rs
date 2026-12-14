@@ -1067,6 +1067,7 @@ fn drive_tab(
             "event": "ready", "id": p.item, "url": p.url, "warm": warm_hit,
             "launch_ms": connected.duration_since(opening).as_millis(),
             "setup_ms": start.duration_since(connected).as_millis(),
+            "slow_calls": std::mem::take(&mut cdp.slow),
         }),
     );
     let outcome = drive_loop(
@@ -1468,11 +1469,13 @@ fn set_up(
     let _ = cdp.call("Network.enable", json!({}), s);
     // Drop well-known ad, pop-under, and tracker networks directly inside
     // Chromium's network stack (zero DevTools round-trips).
-    let _ = cdp.call(
-        "Network.setBlockedURLs",
-        json!({ "urls": haul_core::adblock::BLOCKED_URL_PATTERNS }),
-        s,
-    );
+    if haul_core::adblock::enabled() && !haul_core::adblock::quiet() {
+        let _ = cdp.call(
+            "Network.setBlockedURLs",
+            json!({ "urls": haul_core::adblock::BLOCKED_URL_PATTERNS }),
+            s,
+        );
+    }
     cdp.call(
         "Page.addScriptToEvaluateOnNewDocument",
         json!({ "source": "window.__haulDevTools = true;" }),
@@ -1515,6 +1518,14 @@ fn set_up(
     cdp.call("Page.navigate", json!({ "url": p.url }), s)?;
     Ok((cdp, target, session))
 }
+
+/// A DevTools call this long (ms) or longer is told in the pass's `ready`
+/// signal.
+const SLOW_CALL_MS: u128 = 250;
+
+/// The kinds of requests ad blocking pauses besides pages, in DevTools'
+/// names (`Network.ResourceType`).
+const BLOCKED_TYPES: [&str; 4] = ["Script", "XHR", "Fetch", "Ping"];
 
 /// How long DevTools' port is still watched after the process Haul started
 /// exited before it opened: a starter, or a browser handing over to another,
@@ -1857,6 +1868,9 @@ struct Cdp {
     frame: Option<String>,
     /// The top-level URL of this pass, for first-party subresource adblock checks.
     page_url: String,
+    /// DevTools calls that took a while, and how long (ms), for the pass's
+    /// `ready` signal: what a slow setup waited on.
+    slow: Vec<(String, u128)>,
     world: Option<i64>,
     /// What a CutCaptcha widget's service said of the page's visit.
     heard: cut::Heard,
@@ -1942,6 +1956,7 @@ impl Cdp {
             led_to: None,
             frame: None,
             page_url: String::new(),
+            slow: Vec::new(),
             world: None,
             heard: cut::Heard::default(),
         })
@@ -1974,7 +1989,13 @@ impl Cdp {
             patterns.push(json!({ "resourceType": "Document", "requestStage": "Request" }));
         }
         if block_subresources {
-            for rtype in ["Script", "Subdocument", "XHR", "Fetch", "Ping"] {
+            // DevTools' own type names (`Network.ResourceType`): it refuses
+            // the whole list for one it does not know. A frame's page is a
+            // `Document`, told apart from the main one by its frame.
+            if !keep_docs {
+                patterns.push(json!({ "resourceType": "Document", "requestStage": "Request" }));
+            }
+            for rtype in BLOCKED_TYPES {
                 patterns.push(json!({ "resourceType": rtype, "requestStage": "Request" }));
             }
         }
@@ -2042,7 +2063,15 @@ impl Cdp {
         }
         if event["method"].as_str() == Some("Fetch.requestPaused") {
             let p = &event["params"];
-            let rtype = p["resourceType"].as_str().unwrap_or("Document");
+            let mut rtype = p["resourceType"].as_str().unwrap_or("Document");
+            if rtype == "Document"
+                && haul_core::adblock::is_loaded()
+                && p["frameId"]
+                    .as_str()
+                    .is_some_and(|f| Some(f) != self.frame.as_deref())
+            {
+                rtype = "Subdocument";
+            }
             if rtype != "Document" {
                 let url = p["request"]["url"].as_str().unwrap_or_default();
                 let req_method = p["request"]["method"].as_str().unwrap_or("GET");
@@ -2052,7 +2081,27 @@ impl Cdp {
                     rtype,
                     req_method,
                 );
-                let (method, params) = if blocked {
+                let (method, params) = if blocked && haul_core::adblock::quiet() {
+                    // Answered, empty, rather than failed: a page that
+                    // checks whether its ads loaded finds they did.
+                    let kind = match rtype {
+                        "Script" => "application/javascript",
+                        "Subdocument" => "text/html",
+                        _ => "text/plain",
+                    };
+                    (
+                        "Fetch.fulfillRequest",
+                        json!({
+                            "requestId": p["requestId"],
+                            "responseCode": 200,
+                            "responseHeaders": [
+                                { "name": "Content-Type", "value": kind },
+                                { "name": "Access-Control-Allow-Origin", "value": "*" },
+                            ],
+                            "body": "",
+                        }),
+                    )
+                } else if blocked {
                     (
                         "Fetch.failRequest",
                         json!({ "requestId": p["requestId"], "errorReason": "BlockedByClient" }),
@@ -2204,6 +2253,21 @@ impl Cdp {
     /// Calls `method` (on the page when `session` names it) and waits for
     /// its answer, passing over the events that come meanwhile.
     fn call(
+        &mut self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<Value, String> {
+        let began = Instant::now();
+        let answer = self.call_timed(method, params, session);
+        let took = began.elapsed().as_millis();
+        if took >= SLOW_CALL_MS && self.slow.len() < 32 {
+            self.slow.push((method.to_string(), took));
+        }
+        answer
+    }
+
+    fn call_timed(
         &mut self,
         method: &str,
         params: Value,

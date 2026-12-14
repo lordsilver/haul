@@ -56,6 +56,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         if let Some(imp) = super::impersonate::get_follow(cx.http.proxy.as_deref(), url, PEEK).await
             && !challenged(&imp.headers)
         {
+            cx.http.gates_on_handshake(url);
             if imp.status < 400 && !is_text_html(&imp.headers) {
                 let size = match content_range(&imp.headers) {
                     Some((_, total)) => total,
@@ -455,6 +456,7 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         if let Some(imp) = super::impersonate::get_follow(cx.http.proxy.as_deref(), url, PAGE).await
             && !challenged(&imp.headers)
         {
+            cx.http.gates_on_handshake(url);
             if imp.status == 429 {
                 return Look::Unknown;
             }

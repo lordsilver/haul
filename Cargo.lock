@@ -2215,6 +2215,7 @@ dependencies = [
  "dirs",
  "futures-util",
  "haul-core",
+ "http",
  "iana-time-zone",
  "image",
  "indexmap 2.14.2",

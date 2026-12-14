@@ -33,18 +33,21 @@ pub(super) struct Impersonated {
 }
 
 fn should_try(url: &str) -> bool {
-    url.starts_with("https://")
+    // Stand-ins are plain HTTP on this computer: never the real site.
+    url.starts_with("https://") && super::stand_in().is_none()
 }
 
 fn build_client(proxy: Option<&str>, follow_redirects: bool) -> Result<primp::Client, String> {
     let mut b = primp::Client::builder()
         .impersonate(Impersonate::ChromeV158)
+        .impersonate_os(primp::ImpersonateOS::Windows)
         .timeout(Duration::from_secs(15))
         .connect_timeout(Duration::from_secs(10));
     if !follow_redirects {
         b = b.redirect(primp::redirect::Policy::none());
     }
     if let Some(proxy_url) = proxy {
+        // Names resolved on the proxy, as Haul's own clients do.
         let p = primp::Proxy::all(super::http::remote_dns(proxy_url)).map_err(|e| e.to_string())?;
         b = b.proxy(p);
     } else {
@@ -78,6 +81,42 @@ fn cached_client(proxy: Option<&str>, follow_redirects: bool) -> Result<primp::C
     }
     cache.insert(key, client.clone());
     Ok(client)
+}
+
+/// Sends `request` with a browser's TLS and HTTP/2 handshake, following
+/// redirects, and gives the answer as reqwest's, so whatever reads answers
+/// reads it unchanged (its body streams as it comes). `None` for a request
+/// not to be sent so, or one that went nowhere.
+pub(super) async fn send(
+    proxy: Option<&str>,
+    request: &reqwest::Request,
+) -> Option<reqwest::Response> {
+    if !should_try(request.url().as_str()) {
+        return None;
+    }
+    let client = cached_client(proxy, true).ok()?;
+    let resp = client
+        .request(request.method().clone(), request.url().as_str())
+        .headers(request.headers().clone())
+        .send()
+        .await
+        .ok()?;
+    Some(as_reqwest(resp))
+}
+
+/// `resp`, primp's, as reqwest's.
+fn as_reqwest(resp: primp::Response) -> reqwest::Response {
+    use reqwest::ResponseBuilderExt;
+    let url = resp.url().clone();
+    let (parts, body) = http::Response::<primp::Body>::from(resp).into_parts();
+    let mut answer = http::Response::builder()
+        .status(parts.status)
+        .version(parts.version)
+        .url(url)
+        .body(reqwest::Body::wrap(body))
+        .expect("a status and version from a response make a response");
+    *answer.headers_mut() = parts.headers;
+    reqwest::Response::from(answer)
 }
 
 /// Fetches `url` with Chrome 158 TLS/HTTP2 impersonation without following
@@ -154,5 +193,44 @@ mod tests {
         assert!(should_try("https://site.example/page"));
         assert!(build_client(None, true).is_ok());
         assert!(build_client(None, false).is_ok());
+    }
+
+    /// primp's answer read as reqwest's: its status, headers, final address
+    /// after a redirect, and body, chunk by chunk.
+    #[tokio::test]
+    async fn an_answer_reads_as_reqwests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for answer in [
+                "HTTP/1.1 302 Found\r\nLocation: /file.bin\r\nContent-Length: 0\r\n\r\n".to_string(),
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-11/12\r\nContent-Length: 10\r\nContent-Disposition: attachment; filename=\"video.mkv\"\r\n\r\n0123456789".to_string(),
+            ] {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await.unwrap();
+                s.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        let client = primp::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/start"))
+            .send()
+            .await
+            .unwrap();
+        let mut resp = as_reqwest(resp);
+        assert_eq!(resp.status().as_u16(), 206);
+        assert_eq!(resp.url().path(), "/file.bin");
+        assert_eq!(resp.headers()["content-range"], "bytes 2-11/12");
+        assert_eq!(
+            super::super::disposition_name(resp.headers()).as_deref(),
+            Some("video.mkv")
+        );
+        let mut body = Vec::new();
+        while let Some(chunk) = resp.chunk().await.unwrap() {
+            body.extend_from_slice(&chunk);
+        }
+        assert_eq!(body, b"0123456789");
     }
 }

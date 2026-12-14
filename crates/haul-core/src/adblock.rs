@@ -94,6 +94,10 @@ fn cache_path(data_dir: &Path) -> PathBuf {
 /// or older than [`REFRESH_AFTER`], refreshes EasyList + EasyPrivacy in the
 /// background without blocking startup.
 pub fn spawn_init(data_dir: PathBuf) {
+    if !enabled() {
+        tracing::info!("ad blocking is off (HAUL_ADBLOCK=off)");
+        return;
+    }
     let path = cache_path(&data_dir);
     tokio::spawn(async move {
         let load_path = path.clone();
@@ -191,6 +195,25 @@ async fn refresh_lists(cache: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether passes block ads at all: `HAUL_ADBLOCK=off` turns it off, to
+/// tell what blocking does to a site.
+pub fn enabled() -> bool {
+    std::env::var("HAUL_ADBLOCK").as_deref() != Ok("off")
+}
+
+/// Whether an ad's request is answered empty instead of failed
+/// (`HAUL_ADBLOCK=quiet`), and no address is refused outright, so a page
+/// checking that its ads loaded finds they did.
+pub fn quiet() -> bool {
+    std::env::var("HAUL_ADBLOCK").as_deref() == Ok("quiet")
+}
+
+/// Puts an engine made of `rules` (filter list lines) in effect, as a test
+/// does to pass pages with blocking on.
+pub fn load_rules(rules: &str) {
+    *crate::lock::write(&ENGINE) = Some(Arc::new(AdblockEngine::new_with_list_text(rules)));
+}
+
 /// Whether the EasyList + EasyPrivacy engine is loaded and ready for
 /// subresource filtering.
 pub fn is_loaded() -> bool {
@@ -198,7 +221,8 @@ pub fn is_loaded() -> bool {
 }
 
 /// Maps a CDP `Network.ResourceType` string to the type name `adblock-rust`
-/// expects.
+/// expects. DevTools calls a frame's page a `Document` like the main one:
+/// the caller names a frame's `Subdocument`.
 fn cdp_resource_type(cdp_type: &str) -> &'static str {
     match cdp_type {
         "Script" => "script",
