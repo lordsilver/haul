@@ -21,6 +21,10 @@ pub enum Error {
         limit: Duration,
         elapsed: Duration,
     },
+    Stalled {
+        limit: Duration,
+        elapsed: Duration,
+    },
     Cancelled {
         elapsed: Duration,
     },
@@ -60,6 +64,12 @@ impl fmt::Display for Error {
             } => write!(
                 out,
                 "request to {host} got no answer within {:.0} ms after {:.0} ms, solve stopped",
+                limit.as_secs_f64() * 1000.0,
+                elapsed.as_secs_f64() * 1000.0
+            ),
+            Error::Stalled { limit, elapsed } => write!(
+                out,
+                "page went silent for {:.0} ms, solve stopped after {:.0} ms",
                 limit.as_secs_f64() * 1000.0,
                 elapsed.as_secs_f64() * 1000.0
             ),

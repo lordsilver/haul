@@ -273,7 +273,8 @@ async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)
     // runtime's threads, as any blocking work goes.
     let solved = tokio::task::spawn_blocking(move || {
         let mut options = research_cf::Options::new(target)
-            .with_wait(std::time::Duration::from_secs(SOLVE_WAIT_SECONDS));
+            .with_wait(std::time::Duration::from_secs(SOLVE_WAIT_SECONDS))
+            .with_stall_limit(std::time::Duration::from_secs(5));
         if let Some(proxy) = proxy {
             options = options.with_proxy(proxy);
         }
