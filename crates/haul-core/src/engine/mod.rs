@@ -58,13 +58,30 @@ pub use reconnect::ReconnectView;
 pub use services::ServicesView;
 
 pub use settings::{SettingError, SettingsView};
-pub use snapshot::{HostView, InQueue, ItemView, PoolView, QuotaView, Snapshot, WrapperView};
+pub use snapshot::{
+    HostView, InQueue, ItemProgress, ItemView, PoolView, ProgressTick, QuotaView, Snapshot,
+    WrapperView,
+};
 pub use views::{
     Alert, ArchiveView, CardSummary, Command, Counts, HostGroup, HostParts, List, Passing,
     PoolSource, PoolSummary, RowState, SiteKind, Tally, UnassignedHost, UnassignedState,
     WrapperCard, WrapperState,
 };
 
+/// Kind of periodic SSE refresh the engine needs while idle on structural
+/// changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveTick {
+    /// Nothing is ticking: zero wakeups.
+    None,
+    /// Only active downloads, extractions, or pass-queue wait times are
+    /// moving: emit a lightweight `progress` delta instead of rebuilding the
+    /// full [`Snapshot`].
+    Progress,
+    /// A countdown, retry timer, or host cooldown is ticking: emit a full
+    /// `state` snapshot so countdown labels advance.
+    Full,
+}
 /// The waits between saves of a changed queue, longer after each that failed.
 const SAVE_BACKOFF: [Duration; 4] = [
     Duration::from_secs(1),
@@ -1684,26 +1701,41 @@ impl Engine {
         }
     }
 
+    /// Classifies whether periodic refreshes need a full [`Snapshot`]
+    /// (`Full`, for countdown timers), only a compact [`ProgressTick`]
+    /// (`Progress`, for active downloads/extractions/pass wait), or nothing
+    /// (`None`, zero wakeups).
+    pub fn live_tick_kind(&self) -> LiveTick {
+        let st = self.lock();
+        let now = Instant::now();
+        let mut progress = !st.pass_queue.is_empty();
+        for it in st.items.values() {
+            if it.not_before.is_some_and(|t| t > now) || it.retry_at.is_some() {
+                return LiveTick::Full;
+            }
+            if it.status == Status::Downloading || it.extract == crate::item::Extract::Extracting {
+                progress = true;
+            }
+        }
+        if st
+            .lanes
+            .iter()
+            .any(|(_, _, l)| l.cooldown.is_some_and(|c| c > now))
+        {
+            return LiveTick::Full;
+        }
+        if progress {
+            LiveTick::Progress
+        } else {
+            LiveTick::None
+        }
+    }
+
     /// Whether the live view has any time-varying fields (active transfers,
     /// extraction, retry/wait countdowns, host cooldowns) that need periodic
     /// refreshes even when no queue mutation happens.
     pub fn needs_live_tick(&self) -> bool {
-        let st = self.lock();
-        let now = Instant::now();
-        if st.items.values().any(|it| {
-            it.status == Status::Downloading
-                || it.extract == crate::item::Extract::Extracting
-                || it.not_before.is_some_and(|t| t > now)
-                || it.retry_at.is_some()
-        }) {
-            return true;
-        }
-        if !st.pass_queue.is_empty() {
-            return true;
-        }
-        st.lanes
-            .iter()
-            .any(|(_, _, l)| l.cooldown.is_some_and(|c| c > now))
+        self.live_tick_kind() != LiveTick::None
     }
 
     /// A counter that moves whenever the queue changes.

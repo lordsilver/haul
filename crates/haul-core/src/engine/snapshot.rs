@@ -242,6 +242,29 @@ pub struct QuotaView {
     pub known: usize,
 }
 
+/// Compact per-item transfer/extraction telemetry emitted on 1-second SSE
+/// `progress` ticks so active downloads do not rebuild and re-serialize the
+/// entire queue snapshot.
+#[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
+#[ts(export)]
+pub struct ItemProgress {
+    pub id: String,
+    pub done: u64,
+    pub speed: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extract_progress: Option<f32>,
+}
+
+/// Lightweight telemetry tick streamed as SSE `progress` events while only
+/// active transfers, extractions, or pass-queue wait times are changing.
+#[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
+#[ts(export)]
+pub struct ProgressTick {
+    pub speed: f64,
+    pub oldest_pass_wait_secs: u64,
+    pub items: Vec<ItemProgress>,
+}
+
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct HostView {
@@ -927,6 +950,56 @@ impl Engine {
             update: crate::lock::held(&self.0.update)
                 .as_ref()
                 .map(crate::update::Update::view),
+        }
+    }
+
+    /// Lightweight telemetry snapshot of only actively downloading/extracting
+    /// items and visible pass-queue wait time, avoiding a full [`Snapshot`]
+    /// rebuild on 1-second progress ticks.
+    pub fn progress_tick(&self) -> ProgressTick {
+        let st = self.lock();
+        let unpacked = self.unpack_progress();
+        let mut items = Vec::new();
+        let mut speed = 0.0;
+        for it in st.items.values() {
+            if it.wrapper {
+                continue;
+            }
+            let downloading = it.status == Status::Downloading;
+            let extracting = it.extract == Extract::Extracting;
+            if downloading || extracting {
+                speed += it.speed;
+                items.push(ItemProgress {
+                    id: it.id.clone(),
+                    done: it.done,
+                    speed: it.speed,
+                    extract_progress: unpacked.filter(|_| extracting),
+                });
+            }
+        }
+        let looking_up = |it: &Item| {
+            self.look_up_page(&st, it).is_some()
+                || unplaced(it)
+                    && it
+                        .mirrors
+                        .iter()
+                        .any(|m| hosts::tells_size(m) || st.passes(m) && self.pages_pass())
+        };
+        let oldest_pass_wait_secs = st
+            .pass_queue
+            .iter()
+            .filter(|(id, _, _)| {
+                st.items
+                    .get(id)
+                    .is_some_and(|it| it.wrapper || !looking_up(it))
+            })
+            .map(|(_, _, since)| since.elapsed().as_secs())
+            .max()
+            .unwrap_or(0);
+        ProgressTick {
+            speed,
+            oldest_pass_wait_secs,
+            items,
         }
     }
 }

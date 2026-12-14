@@ -1,3 +1,4 @@
+import type { ProgressTick } from '@/lib/bindings/ProgressTick';
 import type { State } from '@/lib/bindings/State';
 import { paths } from '@/lib/client';
 import { externalStore } from '@/lib/external-store';
@@ -66,6 +67,100 @@ function set(next: Partial<Live>) {
   store.notify();
 }
 
+// Applies a lightweight 1-second SSE `progress` delta onto `prev`, keeping
+// unchanged item/archive/counts object references intact so memoized rows
+// skip re-rendering.
+export function applyProgress(prev: State, tick: ProgressTick): State {
+  const byId = new Map(tick.items.map((p) => [p.id, p]));
+  let itemsChanged = false;
+  const dirtyArchives = new Set<string>();
+  const itemsById = new Map<string, State['items'][number]>();
+
+  const nextItems = prev.items.map((item) => {
+    const p = byId.get(item.id);
+    if (!p) {
+      itemsById.set(item.id, item);
+      return item;
+    }
+    const ext = p.extract_progress ?? null;
+    if (item.done === p.done && item.speed === p.speed && item.extract_progress === ext) {
+      itemsById.set(item.id, item);
+      return item;
+    }
+    itemsChanged = true;
+    if (item.archive) dirtyArchives.add(item.archive);
+    const updated = { ...item, done: p.done, speed: p.speed, extract_progress: ext };
+    itemsById.set(updated.id, updated);
+    return updated;
+  });
+
+  const items = itemsChanged ? nextItems : prev.items;
+
+  let archivesChanged = false;
+  const nextArchives =
+    dirtyArchives.size === 0
+      ? prev.archives
+      : prev.archives.map((a) => {
+          if (!dirtyArchives.has(a.key)) return a;
+          let done = 0;
+          let speed = 0;
+          let sized = true;
+          let firstExt: number | null = null;
+          for (const [i, id] of a.ids.entries()) {
+            const part = itemsById.get(id);
+            if (!part) continue;
+            if (i === 0) firstExt = part.extract_progress;
+            speed += part.speed;
+            if (part.status === 'done') {
+              done += part.size;
+            } else {
+              done += part.size > 0 ? Math.min(part.done, part.size) : part.done;
+              if (part.size === 0) sized = false;
+            }
+          }
+          const share = sized && a.size > 0 ? done / a.size : a.ids.length > 0 ? a.tally.done / a.ids.length : a.share;
+          const extract_progress = a.complete ? firstExt : a.extract_progress;
+          if (done === a.done && speed === a.speed && share === a.share && extract_progress === a.extract_progress) {
+            return a;
+          }
+          archivesChanged = true;
+          return { ...a, done, speed, share, extract_progress };
+        });
+
+  const archives = archivesChanged ? nextArchives : prev.archives;
+
+  let left = prev.counts.left;
+  if (itemsChanged) {
+    left = 0;
+    for (const item of items) {
+      if (item.list === 'active') {
+        left += Math.max(0, item.size - item.done);
+      }
+    }
+  }
+  const oldestWait = tick.oldest_pass_wait_secs;
+  const passingChanged = prev.counts.passing.oldest_wait_secs !== oldestWait;
+  const counts =
+    left !== prev.counts.left || passingChanged
+      ? {
+          ...prev.counts,
+          left,
+          passing: passingChanged ? { ...prev.counts.passing, oldest_wait_secs: oldestWait } : prev.counts.passing,
+        }
+      : prev.counts;
+
+  if (!itemsChanged && !archivesChanged && counts === prev.counts && prev.speed === tick.speed) {
+    return prev;
+  }
+  return {
+    ...prev,
+    speed: tick.speed,
+    items,
+    archives,
+    counts,
+  };
+}
+
 export function connect() {
   const events = new EventSource(paths.events);
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -91,6 +186,22 @@ export function connect() {
     // whose code the new one may no longer understand.
     pageVersion ??= state.version;
     set({ state, offline: false, updated: state.version !== pageVersion });
+  });
+  events.addEventListener('progress', (e) => {
+    if (timer) clearTimeout(timer);
+    timer = null;
+    const prev = live.state;
+    if (!prev) return;
+    let tick: ProgressTick;
+    try {
+      tick = JSON.parse((e as MessageEvent<string>).data);
+    } catch {
+      return;
+    }
+    const next = applyProgress(prev, tick);
+    if (next !== prev || live.offline) {
+      set({ state: next, offline: false });
+    }
   });
   events.addEventListener('notice', (e) => {
     let n: Notice;

@@ -78,6 +78,9 @@ struct App {
     port: u16,
     /// The state as the stream sends it ([`App::states`]).
     states: Arc<OnceLock<watch::Sender<Arc<str>>>>,
+    /// Lightweight 1-second `progress` deltas streamed while only active
+    /// transfers, extractions, or pass-queue waits are ticking.
+    progress: Arc<OnceLock<broadcast::Sender<Arc<str>>>>,
     /// Wakes the state broadcaster when an SSE client connects after 0 clients.
     clients_awake: Arc<tokio::sync::Notify>,
     /// What the engine has to tell, as the stream sends it ([`App::notices`]).
@@ -94,6 +97,12 @@ struct View {
     version: &'static str,
 }
 
+struct StateChannels {
+    tx: watch::Sender<Arc<str>>,
+    rx: watch::Receiver<Arc<str>>,
+    progress: broadcast::Receiver<Arc<str>>,
+}
+
 impl App {
     /// The desktop app, or the answer for a request only it can serve.
     fn desktop(&self, why: &str) -> Result<Arc<dyn Desktop>, Box<Response>> {
@@ -102,35 +111,63 @@ impl App {
             .ok_or_else(|| Box::new(error(StatusCode::NOT_IMPLEMENTED, why)))
     }
 
-    /// The state as JSON, made once for every open view: on every change
-    /// (leading-edge immediate, bursts merged over 150ms), and once a second
-    /// only while active transfers or countdowns are ticking. Started by the
-    /// first view that asks; sleeps with 0 wakeups when no view is connected
-    /// or when the engine is idle.
-    fn states(&self) -> (watch::Sender<Arc<str>>, watch::Receiver<Arc<str>>) {
+    /// The state as JSON, made once for every open view: on every structural
+    /// change (leading-edge immediate, bursts merged over 150ms), full 1-second
+    /// ticks while countdowns run, and compact `progress` deltas while only
+    /// active downloads/extractions/pass waits tick. Sleeps with 0 wakeups when
+    /// no view is connected or when the engine is idle.
+    fn states(&self) -> StateChannels {
+        let progress_tx = self
+            .progress
+            .get_or_init(|| {
+                let (tx, _rx) = broadcast::channel(8);
+                tx
+            })
+            .clone();
         let tx = self
             .states
             .get_or_init(|| {
                 let (tx, _rx) = watch::channel(self.view_json());
                 let out = tx.clone();
+                let progress_out = progress_tx.clone();
                 let app = self.clone();
                 tokio::spawn(async move {
                     const THROTTLE: Duration = Duration::from_millis(150);
                     let mut changes = app.engine.watch();
                     let mut last_sent = tokio::time::Instant::now() - THROTTLE;
+                    let mut last_progress: Option<Arc<str>> = None;
                     loop {
                         // Park with zero wakeups while no view is connected.
                         if out.receiver_count() == 0 {
                             app.clients_awake.notified().await;
                             continue;
                         }
-                        if app.engine.needs_live_tick() {
+                        let tick_kind = app.engine.live_tick_kind();
+                        let structural = if tick_kind != haul_core::LiveTick::None {
                             tokio::select! {
-                                changed = changes.changed() => if changed.is_err() { return },
-                                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                                changed = changes.changed() => {
+                                    if changed.is_err() { return; }
+                                    true
+                                }
+                                () = tokio::time::sleep(Duration::from_secs(1)) => false,
                             }
-                        } else if changes.changed().await.is_err() {
-                            return;
+                        } else {
+                            if changes.changed().await.is_err() {
+                                return;
+                            }
+                            true
+                        };
+                        if !structural
+                            && app.engine.live_tick_kind() == haul_core::LiveTick::Progress
+                        {
+                            let next: Arc<str> = serde_json::to_string(&app.engine.progress_tick())
+                                .unwrap_or_default()
+                                .into();
+                            if last_progress.as_deref() != Some(&*next) {
+                                last_progress = Some(next.clone());
+                                let _ = progress_out.send(next);
+                            }
+                            continue;
                         }
                         // Leading-edge immediate when quiet; coalesce rapid
                         // bursts over `THROTTLE` without delaying the first
@@ -142,6 +179,7 @@ impl App {
                         changes.borrow_and_update();
                         let next = app.view_json();
                         last_sent = tokio::time::Instant::now();
+                        last_progress = None;
                         out.send_if_modified(|shown| {
                             let changed = **shown != *next;
                             if changed {
@@ -155,8 +193,13 @@ impl App {
             })
             .clone();
         let rx = tx.subscribe();
+        let prx = progress_tx.subscribe();
         self.clients_awake.notify_one();
-        (tx, rx)
+        StateChannels {
+            tx,
+            rx,
+            progress: prx,
+        }
     }
 
     /// What the engine has to tell the person, as JSON for `notice` events:
@@ -237,6 +280,7 @@ pub fn router(engine: Engine, desktop: Option<Arc<dyn Desktop>>, port: u16) -> R
         desktop,
         port,
         states: Arc::default(),
+        progress: Arc::default(),
         clients_awake: Arc::default(),
         notices: Arc::default(),
     };
@@ -547,7 +591,11 @@ async fn state(State(app): State<App>) -> Json<View> {
 /// The full state as `state` events: right away, then as [`App::states`]
 /// makes it.
 async fn events(State(app): State<App>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let (tx, mut rx) = app.states();
+    let StateChannels {
+        tx,
+        mut rx,
+        progress: prx,
+    } = app.states();
     let now = app.view_json();
     tx.send_if_modified(|shown| {
         let changed = **shown != *now;
@@ -567,6 +615,17 @@ async fn events(State(app): State<App>) -> Sse<impl Stream<Item = Result<Event, 
         };
         Some((Ok(Event::default().event("state").data(&*data)), (rx, None)))
     });
+    let progress = futures_util::stream::unfold(prx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(data) => {
+                    return Some((Ok(Event::default().event("progress").data(&*data)), rx));
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
     let notices = futures_util::stream::unfold(app.notices(), |mut rx| async move {
         loop {
             match rx.recv().await {
@@ -578,7 +637,8 @@ async fn events(State(app): State<App>) -> Sse<impl Stream<Item = Result<Event, 
             }
         }
     });
-    Sse::new(futures_util::stream::select(stream, notices)).keep_alive(KeepAlive::default())
+    let combined = futures_util::stream::select(stream, progress);
+    Sse::new(futures_util::stream::select(combined, notices)).keep_alive(KeepAlive::default())
 }
 
 #[derive(Deserialize)]
