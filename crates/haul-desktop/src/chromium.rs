@@ -2185,6 +2185,13 @@ impl Cdp {
                             // A late unsolicited navigation is still an ad
                             // candidate if it imitates a file or a known host.
                             true
+                        } else if site.as_deref().is_some_and(|s| !walk.may_visit(s))
+                            && !hosts::walk_ends_at(&real)
+                        {
+                            // Past the sites a walk may be on (issue #85):
+                            // the page stays where the walk can still end
+                            // it honestly, as an unsolicited move is refused.
+                            true
                         } else if hosts::walk_ends_at(&real) && !hosts::names_a_file(url) {
                             tracing::info!(item = %keep.item, url = %real, "the walked page leads to a site Haul knows");
                             self.led_to = Some(real.into_owned());
@@ -3049,11 +3056,16 @@ fn walk(cdp: &mut Cdp, s: Option<&str>, p: &Pass<'_>) -> Option<Outcome> {
         Next::Wait => None,
         Next::Over => {
             // Where it ended, for whoever reads why (an error page, an ad's,
-            // a step no words told of).
+            // a step no words told of). A walk that ended on another site
+            // than it set out from says so (issue #85).
             let seen = look(cdp, s);
+            let left = cdp
+                .walk
+                .as_ref()
+                .and_then(|w| w.left_site().map(str::to_string));
             emit(
                 "nowhere",
-                json!({ "captcha": waits, "showed": serde_json::from_str::<Value>(&seen.page).unwrap_or(Value::Null) }),
+                json!({ "captcha": waits, "left_site": left, "showed": serde_json::from_str::<Value>(&seen.page).unwrap_or(Value::Null) }),
             );
             Some(if waits {
                 Outcome::WantsPerson(seen)

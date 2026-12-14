@@ -37,6 +37,8 @@ enum Expect {
     File(&'static str),
     /// The walk stopped for a person: a puzzle it would not press.
     WantsPerson,
+    /// The walk ended nowhere, on no site Haul knows (issue #85).
+    Nowhere,
 }
 
 struct Scenario {
@@ -185,6 +187,15 @@ const SCENARIOS: &[Scenario] = &[
         expect: Expect::WantsPerson,
         floor: 1,
         within: 12,
+        gap: false,
+    },
+    Scenario {
+        name: "a press that lands on an advertiser's article stops there",
+        start: "short.localhost/detour",
+        lists: false,
+        expect: Expect::Nowhere,
+        floor: 1,
+        within: 15,
         gap: false,
     },
     Scenario {
@@ -493,6 +504,28 @@ setTimeout(() => {
         ("short.localhost", "POST", "/stall") => {
             answered(body, "https://pixeldrain.com/u/stall0001")
         }
+
+        // A shortener whose Continue sends the tab to an advertiser's
+        // article (issue #85): the article's buttons go nowhere and link
+        // to no site Haul knows.
+        ("short.localhost", "GET", "/detour") => html(&format!(
+            r#"<title>Short link</title>
+<button id="go" style="{BUTTON}" onclick="location.href='http://articles.localhost:{{P}}/story'">Continue</button>"#
+        )),
+        ("articles.localhost", "GET", "/story") => html(
+            r#"<title>Ten things to know</title><h1>Ten things to know</h1>
+<div id="dialog" style="position:fixed;inset:0;background:#0008;display:flex;align-items:center;justify-content:center">
+  <div style="background:#fff;padding:20px"><p>We value your privacy</p>
+  <button id="accept" style="font-size:20px;padding:10px 30px">Accept</button></div>
+</div>
+<button id="more" style="font-size:20px;padding:10px 30px">Continue reading</button>
+<button id="next" style="font-size:20px;padding:10px 30px">Next</button>
+<script>
+document.getElementById('accept').onclick = () => { document.getElementById('dialog').remove(); };
+document.getElementById('more').onclick = () => window.scrollBy(0, 300);
+document.getElementById('next').onclick = () => window.scrollBy(0, 300);
+</script>"#,
+        ),
 
         ("articles.localhost", "GET", "/adredirect") => html(&format!(
             r#"<title>Ten things</title><p id="t"></p>
@@ -1017,6 +1050,7 @@ fn walk_one(
                 .join(" "),
         ),
         (Expect::WantsPerson, Ok(Outcome::WantsPerson(_))) => (true, "wants a person".into()),
+        (Expect::Nowhere, Ok(Outcome::Settled)) => (true, "nowhere".into()),
         (_, Ok(Outcome::WantsPerson(look))) => (false, format!("wants a person: {}", look.page)),
         (_, other) => (false, format!("{other:?}")),
     };

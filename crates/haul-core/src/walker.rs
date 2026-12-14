@@ -65,6 +65,12 @@ pub struct Walker {
     page_since: Instant,
     captcha_since: Option<Instant>,
     reloaded: HashMap<String, u32>,
+    /// The sites the walk has been on, in the order it reached them: the
+    /// first is where it set out. A walk presses on a site it landed on
+    /// only [`Walker::MAX_FOREIGN_PRESSES`] times in all (issue #85), and
+    /// the browser refuses a site past [`Walker::MAX_SITES`].
+    sites: Vec<String>,
+    foreign_presses: u32,
 }
 
 impl Walker {
@@ -94,6 +100,16 @@ impl Walker {
     /// that keeps it busy for ever (a dialog that comes back, hops that
     /// never end) holds up the pages passed after it.
     pub const LONGEST: Duration = Duration::from_secs(300);
+    /// Presses on sites other than the one the walk set out from (a site
+    /// Haul knows, where the walk ends, does not count): a shortener's
+    /// hops between its own pages are same-site, and the press that lands
+    /// somewhere new is spent there. Without a bound, a press that sent
+    /// the page to an advertiser's article walks that article for as long
+    /// as it has buttons (issue #85).
+    pub const MAX_FOREIGN_PRESSES: u32 = 3;
+    /// Distinct sites a walk may be on, its own included: past this the
+    /// browser refuses the navigation, as it refuses an unsolicited one.
+    pub const MAX_SITES: usize = 4;
 
     pub fn new(now: Instant) -> Self {
         Self {
@@ -109,6 +125,8 @@ impl Walker {
             page_since: now,
             captcha_since: None,
             reloaded: HashMap::new(),
+            sites: Vec::new(),
+            foreign_presses: 0,
         }
     }
 
@@ -145,6 +163,16 @@ impl Walker {
         if now.duration_since(self.started) >= Self::LONGEST {
             return Next::Over;
         }
+        // The site this page is on, counted once: where the walk set out
+        // from is first, and a site Haul knows ends the walk elsewhere
+        // ([`crate::hosts::walk_ends_at`]) without spending the budget.
+        let site = crate::hosts::site_of(address);
+        let known_site = self.sites.iter().any(|s| s == &site);
+        if !known_site {
+            self.sites.push(site.clone());
+        }
+        let foreign = self.sites.first().is_some_and(|home| home != &site)
+            && !crate::hosts::walk_ends_at(address);
         if address != self.page {
             self.page = address.to_string();
             self.previous_label = None;
@@ -216,6 +244,12 @@ impl Walker {
                 .copied()
                 .unwrap_or(0)
         };
+        // Away from home, a few presses are the hops onward; past them the
+        // walk is pressing on someone else's page (issue #85): over, with
+        // where it ended told by [`Walker::left_site`].
+        if foreign && self.foreign_presses >= Self::MAX_FOREIGN_PRESSES {
+            return Next::Over;
+        }
         let Some(step) = steps
             .iter()
             .filter(|s| presses(s) < Self::AT_MOST)
@@ -224,6 +258,9 @@ impl Walker {
         else {
             return self.idle(now);
         };
+        if foreign {
+            self.foreign_presses += 1;
+        }
         *self
             .pressed
             .entry((self.page.clone(), step.key.clone()))
@@ -258,6 +295,23 @@ impl Walker {
     pub fn presses(&self) -> u32 {
         self.presses
     }
+
+    /// The site the walk ended on when it is not the one it set out from:
+    /// a detour onto an advertiser's page, told apart from an honest dead
+    /// end on its own site (issue #85).
+    pub fn left_site(&self) -> Option<&str> {
+        match (self.sites.first(), self.sites.last()) {
+            (Some(home), Some(last)) if home != last => Some(last),
+            _ => None,
+        }
+    }
+
+    /// Whether the walk has been on `site` already, and how many it has
+    /// been on: what the browser asks before letting a navigation take it
+    /// to a site past [`Walker::MAX_SITES`].
+    pub fn may_visit(&self, site: &str) -> bool {
+        self.sites.iter().any(|s| s == site) || self.sites.len() < Self::MAX_SITES
+    }
 }
 
 #[cfg(test)]
@@ -290,6 +344,64 @@ mod tests {
         assert!(w.may_leave(late + Duration::from_secs(4)));
         assert!(w.may_leave(late + Duration::from_secs(12)), "the hop after");
         assert!(!w.may_leave(late + Duration::from_secs(40)));
+    }
+
+    /// Away from the site it set out from, a walk presses only a few times
+    /// (the hops onward), then it is over: an advertiser's article with
+    /// buttons is not walked for as long as it has them (issue #85). On
+    /// its own site presses are unbounded by this.
+    #[test]
+    fn a_walk_presses_only_a_few_times_off_its_own_site() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = Walker::new(t);
+        let home = steps(&["0 Continue"]);
+        let away = steps(&["0 Read more", "1 Subscribe"]);
+        assert_eq!(w.next(PAGE, &home, false, t), Next::Press(&home[0]));
+        assert_eq!(w.left_site(), None, "still home");
+        let other = "https://articles.example/story";
+        for i in 0..Walker::MAX_FOREIGN_PRESSES {
+            let now = at(10 + u64::from(i) * 10);
+            assert!(
+                matches!(w.next(other, &away, false, now), Next::Press(_)),
+                "foreign press {}",
+                i + 1
+            );
+        }
+        assert_eq!(
+            w.next(other, &away, false, at(100)),
+            Next::Over,
+            "past the budget the walk is over"
+        );
+        assert_eq!(w.left_site(), Some("articles.example"), "where it ended");
+        // Back home, presses are the walk's own again.
+        assert!(matches!(
+            w.next(PAGE, &home, false, at(200)),
+            Next::Press(_)
+        ));
+    }
+
+    /// Sites past the budget are refused before they are visited; a site
+    /// already visited, or a known host's, is not (issue #85).
+    #[test]
+    fn a_walk_may_be_on_only_so_many_sites() {
+        let t = Instant::now();
+        let mut w = Walker::new(t);
+        let page = steps(&["0 Continue"]);
+        for (i, url) in [
+            "https://one.example/a",
+            "https://two.example/b",
+            "https://three.example/c",
+            "https://four.example/d",
+        ]
+        .iter()
+        .enumerate()
+        {
+            w.next(url, &page, false, t + Duration::from_secs(i as u64 * 10));
+        }
+        assert!(w.may_visit("one.example"), "visited");
+        assert!(w.may_visit("four.example"), "the last allowed");
+        assert!(!w.may_visit("five.example"), "past the budget");
     }
 
     /// A busy machine's browser asks for the first page long after the
