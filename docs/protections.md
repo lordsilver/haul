@@ -78,6 +78,13 @@ walks other sites through the generic route. Probed 2026-12-14:
 - Apex probes cannot see path-scoped rules: real file links on MediaFire,
   1fichier, Rapidgator and the family sites were not probed (no live ids), and
   a WAF rule scoped to `/download` or similar would hide from an apex scan.
+- A clean apex also does not mean a clean path: `cf_clearance` encodes the
+  tier solved (non-interactive < managed < interactive), so a path-scoped rule
+  demanding a higher tier forces a fresh solve on top of it; Challenge
+  Passage explicitly does not cover rate-limiting rules; and a solve earned
+  in one Cloudflare zone does not carry a redirect into a different zone —
+  Turnstile pre-clearance is accepted only on hostnames configured on the
+  active zone.
 - Arbitrary pasted links fall through to the generic route, where anything can
   appear at runtime; the solver seam keys solely on `cf-mitigated`.
 - "Unverified" gates above mean the download flow was not exercised, not that
