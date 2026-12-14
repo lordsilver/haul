@@ -39,6 +39,10 @@ const NEEDS_YOU: i32 = 1;
 /// The port browser integrations expect; another free one when it is taken.
 const PORT: u16 = 8765;
 
+/// The local port this instance's web server bound to, so cold-start
+/// navigation never depends on reading `window.url()` before the first load.
+struct ServerPort(u16);
+
 fn main() {
     let data_dir = paths::data_dir();
     let mut context = tauri::generate_context!();
@@ -84,6 +88,9 @@ fn main() {
         .expect("building the app");
     app.run(|app, event| {
         if let RunEvent::Exit = event {
+            if let Some(browser) = app.try_state::<Arc<browser::Browser>>() {
+                browser.stop_all_passes();
+            }
             chromium::shutdown_pool();
             if let Some(engine) = app.try_state::<Engine>() {
                 tauri::async_runtime::block_on(engine.shutdown());
@@ -118,6 +125,7 @@ async fn start(app: &AppHandle, data_dir: PathBuf) -> Result<(), String> {
         }
     };
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    app.manage(ServerPort(port));
     tracing::info!("UI and API on http://127.0.0.1:{port}/");
 
     let browser = Arc::new(browser::Browser::new(app.clone(), engine.clone()));
@@ -293,17 +301,24 @@ fn handle_args(app: &AppHandle, args: impl IntoIterator<Item = String>, cwd: &Pa
     });
 }
 
+fn home_url(app: &AppHandle, fragment: &str) -> Option<tauri::Url> {
+    let port = app.try_state::<ServerPort>()?.0;
+    let mut url: tauri::Url = format!("http://127.0.0.1:{port}/").parse().ok()?;
+    url.set_fragment(Some(fragment));
+    Some(url)
+}
+
 /// Shows the main window with its Add dialog filled in with `links`.
 fn open_add_dialog(app: &AppHandle, links: &str) {
     let Some(window) = app.get_webview_window(MAIN) else {
         return;
     };
-    let opened = window.url().and_then(|mut url| {
-        url.set_fragment(Some(&haul_web::add_route(links)));
-        window.navigate(url)
-    });
-    if let Err(e) = opened {
-        tracing::warn!("opening the Add dialog: {e}");
+    if let Some(url) = home_url(app, &haul_web::add_route(links)) {
+        if let Err(e) = window.navigate(url) {
+            tracing::warn!("opening the Add dialog: {e}");
+        }
+    } else {
+        tracing::warn!("opening the Add dialog: server port not ready");
     }
     show_main(app);
 }
@@ -383,9 +398,8 @@ fn reveal_waiting(app: &AppHandle, from_waiting: bool) {
     };
     if let Some(place) = place
         && let Some(window) = app.get_webview_window(MAIN)
-        && let Ok(mut url) = window.url()
+        && let Some(url) = home_url(app, place)
     {
-        url.set_fragment(Some(place));
         let _ = window.navigate(url);
     }
     let waiting: Vec<String> = waiting.into_iter().chain(wrappers).collect();

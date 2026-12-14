@@ -659,9 +659,16 @@ Section Install
   !endif
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; Haul: stop any stray bundled Chromium before replacing the browser folder.
+  ${If} ${FileExists} "$INSTDIR\browser\chrome.exe"
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\browser\chrome.exe" "${PRODUCTNAME}"
+  ${EndIf}
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
+
+  ; Haul: remove previous bundled browser files so upgrades leave no stale versioned DLLs.
+  RMDir /r "$INSTDIR\browser"
 
   ; Copy resources
   {{#each resources_dirs}}
@@ -796,6 +803,10 @@ Section Uninstall
   !endif
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; Haul: stop any stray bundled Chromium before removing the browser folder.
+  ${If} ${FileExists} "$INSTDIR\browser\chrome.exe"
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\browser\chrome.exe" "${PRODUCTNAME}"
+  ${EndIf}
 
   ; Delete the app directory and its content from disk
   ; Copy main executable
@@ -833,6 +844,8 @@ Section Uninstall
   {{#each resources_ancestors}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"
   {{/each}}
+  ; Haul: remove the bundled browser directory including any files left from prior versions.
+  RMDir /r /REBOOTOK "$INSTDIR\browser"
   RMDir "$INSTDIR"
 
   ; Remove shortcuts if not updating

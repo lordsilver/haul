@@ -47,13 +47,41 @@ pub(crate) fn pick_save(
 /// process fails with "The requested operation requires elevation" (error
 /// 740). Returns once it has started, or once the person declined.
 #[cfg(windows)]
-pub(crate) fn run_installer(installer: &std::path::Path, args: &str) -> Result<(), String> {
+pub(crate) fn run_installer(
+    app: &AppHandle,
+    installer: &std::path::Path,
+    args: &str,
+) -> Result<(), String> {
     use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
 
-    use windows_sys::Win32::UI::{
-        Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
-        WindowsAndMessaging::SW_SHOWNORMAL,
+    use windows_sys::Win32::{
+        System::Com::{
+            COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+        },
+        UI::{
+            Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
     };
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: matches a successful `CoInitializeEx` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+    // SAFETY: `ShellExecuteExW` expects COM initialized on the calling thread;
+    // `CoUninitialize` is called only when `CoInitializeEx` returns S_OK / S_FALSE (>= 0).
+    let hr = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let _com = ComGuard(hr >= 0);
 
     /// ERROR_CANCELLED: the person said no to the permission prompt.
     const DECLINED: i32 = 1223;
@@ -68,6 +96,12 @@ pub(crate) fn run_installer(installer: &std::path::Path, args: &str) -> Result<(
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOASYNC;
+    if let Some(hwnd) = app
+        .get_webview_window(crate::MAIN)
+        .and_then(|w| w.hwnd().ok())
+    {
+        info.hwnd = hwnd.0;
+    }
     info.lpVerb = verb.as_ptr();
     info.lpFile = file.as_ptr();
     info.lpParameters = params.as_ptr();
@@ -84,6 +118,10 @@ pub(crate) fn run_installer(installer: &std::path::Path, args: &str) -> Result<(
 }
 
 #[cfg(not(windows))]
-pub(crate) fn run_installer(_installer: &std::path::Path, _args: &str) -> Result<(), String> {
+pub(crate) fn run_installer(
+    _app: &AppHandle,
+    _installer: &std::path::Path,
+    _args: &str,
+) -> Result<(), String> {
     Err("only the Windows app installs updates itself".into())
 }

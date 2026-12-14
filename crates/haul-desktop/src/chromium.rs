@@ -16,7 +16,7 @@
 //! automation is told apart by (`Runtime.enable`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{SocketAddr, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -301,6 +301,35 @@ struct PoolKey {
     headless: bool,
 }
 
+/// DevTools ports currently reserved by live or starting warm browsers,
+/// preventing concurrent `launch_warm` calls from handing out the same port.
+static USED_PORTS: LazyLock<Mutex<HashSet<u16>>> = LazyLock::new(Mutex::default);
+
+fn reserve_devtools_port() -> Result<u16, String> {
+    for _ in 0..16 {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .map_err(|e| format!("a port for DevTools: {e}"))?
+            .port();
+        if haul_core::lock::held(&USED_PORTS).insert(port) {
+            return Ok(port);
+        }
+    }
+    Err("a port for DevTools: could not reserve an unused port".into())
+}
+
+struct WarmGuard {
+    port: u16,
+    hiding: Arc<AtomicBool>,
+}
+
+impl Drop for WarmGuard {
+    fn drop(&mut self) {
+        self.hiding.store(false, Ordering::Relaxed);
+        haul_core::lock::held(&USED_PORTS).remove(&self.port);
+    }
+}
+
 struct WarmBrowser {
     key: PoolKey,
     browser: Browser,
@@ -308,7 +337,7 @@ struct WarmBrowser {
     /// Idle `about:blank` anchor tab kept open so closing a pass's tab does
     /// not exit the browser process.
     anchor: Option<String>,
-    hiding: Arc<AtomicBool>,
+    guard: WarmGuard,
     last_used: Instant,
 }
 
@@ -321,9 +350,11 @@ impl WarmBrowser {
     }
 
     fn close(mut self, item: &str, url: &str) {
-        close_gently(&mut self.browser, self.port);
-        self.hiding.store(false, Ordering::Relaxed);
+        // Check whether the child already exited on its own (handed the profile
+        // off to a stray instance) before we ask it to close.
         let handed_over = self.browser.child.try_wait().ok().flatten().is_some();
+        close_gently(&mut self.browser, self.port);
+        self.guard.hiding.store(false, Ordering::Relaxed);
         let profile = self.key.profile.clone();
         drop(self.browser);
         #[cfg(windows)]
@@ -440,17 +471,34 @@ fn pool() -> &'static Pool {
 }
 
 /// Closes every parked warm browser cleanly (called when the desktop app
-/// exits or tests finish).
+/// exits or tests finish). Uses bounded `try_lock` retries so a slot held by
+/// an active pass cannot block app exit or updates indefinitely.
 pub fn shutdown_pool() {
-    let entries: Vec<Arc<Mutex<Option<WarmBrowser>>>> = {
+    let mut pending: Vec<Arc<Mutex<Option<WarmBrowser>>>> = {
         let mut slots = haul_core::lock::held(&pool().slots);
         slots.drain().map(|(_, v)| v).collect()
     };
     let mut parked = Vec::new();
-    for slot in entries {
-        if let Some(warm) = haul_core::lock::held(&slot).take() {
-            parked.push(warm);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let mut busy = Vec::new();
+        for slot in pending {
+            let taken = match slot.try_lock() {
+                Ok(mut guard) => Some(guard.take()),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner().take()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            };
+            match taken {
+                Some(Some(warm)) => parked.push(warm),
+                Some(None) => {}
+                None => busy.push(slot),
+            }
         }
+        if busy.is_empty() || Instant::now() >= deadline {
+            break;
+        }
+        pending = busy;
+        std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::scope(|scope| {
         for warm in parked {
@@ -476,16 +524,18 @@ fn should_keep_warm(result: &Result<Outcome, String>) -> bool {
 
 fn launch_warm(p: &Pass<'_>, key: PoolKey) -> Result<WarmBrowser, String> {
     std::fs::create_dir_all(&p.profile).map_err(|e| format!("{}: {e}", p.profile.display()))?;
-    mark_closed_cleanly(&p.profile);
     #[cfg(windows)]
     end_stray_profile(&p.profile, p.item, p.url, "before");
+    mark_closed_cleanly(&p.profile);
     // A port of our own choosing: with `--remote-debugging-port=0` (the
     // browser picks one) Turnstile asked for its box every time, with a
     // port named it passed (docs/decisions.md).
-    let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-        .and_then(|l| l.local_addr())
-        .map_err(|e| format!("a port for DevTools: {e}"))?
-        .port();
+    let port = reserve_devtools_port()?;
+    let hiding = Arc::new(AtomicBool::new(!key.headless));
+    let guard = WarmGuard {
+        port,
+        hiding: hiding.clone(),
+    };
     let mut args = vec![
         format!("--remote-debugging-port={port}"),
         format!("--user-data-dir={}", p.profile.display()),
@@ -537,7 +587,6 @@ fn launch_warm(p: &Pass<'_>, key: PoolKey) -> Result<WarmBrowser, String> {
         hide: Arc::new(AtomicU32::new(child.id())),
         child,
     };
-    let hiding = Arc::new(AtomicBool::new(!key.headless));
     if !key.headless {
         let (hiding, pid) = (hiding.clone(), browser.hide.clone());
         std::thread::spawn(move || {
@@ -559,7 +608,7 @@ fn launch_warm(p: &Pass<'_>, key: PoolKey) -> Result<WarmBrowser, String> {
         browser,
         port,
         anchor: None,
-        hiding,
+        guard,
         last_used: Instant::now(),
     })
 }
@@ -780,6 +829,10 @@ impl Job {
         // SAFETY: no attributes and no name, as the call allows.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {
+            tracing::warn!(
+                "CreateJobObjectW failed: {}",
+                std::io::Error::last_os_error()
+            );
             return None;
         }
         let job = Job(handle);
@@ -869,9 +922,18 @@ fn end_stray_profile(profile: &Path, item: &str, url: &str, when: &str) {
         let mut pid = 0;
         // SAFETY: `window` is a window handle, `pid` a place for its process.
         unsafe { GetWindowThreadProcessId(window, &mut pid) };
+        if pid == 0 {
+            tracing::warn!(
+                item = %item,
+                "a browser holds {}, and Haul could not read its pid: {}",
+                profile.display(),
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
         // SAFETY: no handle is inherited; the result is checked.
         let process = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
-        if pid == 0 || process.is_null() {
+        if process.is_null() {
             tracing::warn!(
                 item = %item,
                 "a browser (pid {pid}) holds {}, and Haul cannot end it: {}",
@@ -1601,9 +1663,11 @@ fn version(port: u16) -> Option<Value> {
 
 fn version_with_timeout(port: u16, timeout: Duration) -> Option<Value> {
     use std::io::{Read, Write};
+    const MAX_VERSION_BYTES: usize = 64 * 1024;
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&address, timeout).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
     write!(
         stream,
         "GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
@@ -1615,14 +1679,16 @@ fn version_with_timeout(port: u16, timeout: Duration) -> Option<Value> {
     let body = loop {
         let n = stream.read(&mut chunk).ok()?;
         if n == 0 {
-            break String::from_utf8_lossy(&answer)
-                .split_once("\r\n\r\n")?
-                .1
-                .to_string();
+            let sep = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
+            break String::from_utf8_lossy(&answer[sep + 4..]).into_owned();
+        }
+        if answer.len().saturating_add(n) > MAX_VERSION_BYTES {
+            return None;
         }
         answer.extend_from_slice(&chunk[..n]);
-        let text = String::from_utf8_lossy(&answer);
-        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+        if let Some(sep) = answer.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&answer[..sep]);
+            let body_bytes = &answer[sep + 4..];
             let length = head
                 .lines()
                 .find_map(|l| {
@@ -1631,8 +1697,10 @@ fn version_with_timeout(port: u16, timeout: Duration) -> Option<Value> {
                         .map(|v| v.trim().parse::<usize>().ok())
                 })
                 .flatten();
-            if length.is_some_and(|len| body.len() >= len) {
-                break body.to_string();
+            if let Some(len) = length
+                && body_bytes.len() >= len
+            {
+                break String::from_utf8_lossy(&body_bytes[..len]).into_owned();
             }
         }
     };
@@ -1802,9 +1870,26 @@ struct Keep {
 
 impl Cdp {
     fn connect(endpoint: &str) -> Result<Self, String> {
-        let (ws, _) = tungstenite::connect(endpoint).map_err(|e| format!("DevTools: {e}"))?;
+        use std::net::ToSocketAddrs;
+        let url = tauri::Url::parse(endpoint).map_err(|e| format!("DevTools URL: {e}"))?;
+        let host = url.host_str().unwrap_or("127.0.0.1");
+        let port = url
+            .port_or_known_default()
+            .ok_or_else(|| "DevTools URL has no port".to_string())?;
+        let addr = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("DevTools: {e}"))?
+            .next()
+            .ok_or_else(|| "DevTools: no address".to_string())?;
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+            .map_err(|e| format!("DevTools: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let (ws, _) = tungstenite::client(endpoint, MaybeTlsStream::Plain(stream))
+            .map_err(|e| format!("DevTools: {e}"))?;
         if let MaybeTlsStream::Plain(stream) = ws.get_ref() {
             let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         }
         Ok(Self {
             ws,
@@ -2185,7 +2270,7 @@ impl Cdp {
 mod taskbar {
     use windows_sys::{
         Win32::{
-            Foundation::{HWND, LPARAM},
+            Foundation::{GetLastError, HWND, LPARAM, SetLastError},
             UI::WindowsAndMessaging::{
                 EnumWindows, GW_OWNER, GWL_EXSTYLE, GetWindow, GetWindowLongPtrW,
                 GetWindowThreadProcessId, IsWindowVisible, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -2229,9 +2314,15 @@ mod taskbar {
     /// Sets or clears the tool-window style, which keeps a window off the
     /// taskbar; the change shows once the window is hidden and shown again.
     fn set_tool(hwnd: HWND, tool: bool) {
-        // SAFETY: reading and writing a window's extended style.
+        // SAFETY: reading and writing a window's extended style; clearing
+        // thread-local last error lets us distinguish a legitimate 0 style
+        // from a failed query (e.g. a window closed concurrently).
         unsafe {
+            SetLastError(0);
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if style == 0 && GetLastError() != 0 {
+                return;
+            }
             let want = if tool {
                 (style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
             } else {

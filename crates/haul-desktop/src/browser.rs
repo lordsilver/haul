@@ -86,6 +86,18 @@ impl Browser {
         }
     }
 
+    /// Stops every pass running out of sight (on app exit or update).
+    pub fn stop_all_passes(&self) {
+        for handle in passes(&self.passes).values() {
+            handle
+                .abandoned
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            handle
+                .stop
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Whether item `id`'s page is open, in a window or a full browser.
     pub fn is_passing(&self, id: &str) -> bool {
         self.app
@@ -115,7 +127,13 @@ impl Browser {
     fn bridge_to(&self, proxy: &str) -> Result<SocketAddr, String> {
         let mut slot = haul_core::lock::held(&self.bridge);
         if slot.is_none() {
-            *slot = Some(Bridge::start().map_err(|e| format!("proxy bridge: {e}"))?);
+            let start = || Bridge::start().map_err(|e| format!("proxy bridge: {e}"));
+            let bridge = if tokio::runtime::Handle::try_current().is_ok() {
+                start()?
+            } else {
+                tauri::async_runtime::block_on(async { start() })?
+            };
+            *slot = Some(bridge);
         }
         let bridge = slot.as_ref().expect("started above");
         bridge
@@ -183,8 +201,21 @@ impl Browser {
         let proxy = self.bridge_for(&host)?;
         let handle = chromium::Handle::default();
         passes(&self.passes).insert(id.to_string(), handle.clone());
+        struct PassEntry {
+            all: Arc<Mutex<HashMap<String, chromium::Handle>>>,
+            id: String,
+        }
+        impl Drop for PassEntry {
+            fn drop(&mut self) {
+                passes(&self.all).remove(&self.id);
+            }
+        }
+        let entry = PassEntry {
+            all: self.passes.clone(),
+            id: id.to_string(),
+        };
         let abandoned = handle.abandoned.clone();
-        let (app, engine, all) = (self.app.clone(), self.engine.clone(), self.passes.clone());
+        let (app, engine) = (self.app.clone(), self.engine.clone());
         let (id, url) = (id.to_string(), url.to_string());
         // One profile per site, kept: a check passed on one of its pages
         // (Cloudflare's clearance cookie) holds for the next. The other
@@ -192,6 +223,7 @@ impl Browser {
         let site = hosts::site_of(&url);
         let shot = paths::wants_person_shot(engine.data_dir(), &site);
         std::thread::spawn(move || {
+            let entry = entry;
             // A page that lists links hands them over as they show; Haul
             // keeps those to hosts it knows, which ends the pass.
             let lists = engine.page_lists(&id, &url);
@@ -259,7 +291,7 @@ impl Browser {
                 );
                 outcome = run_pass(true);
             }
-            passes(&all).remove(&id);
+            drop(entry);
             match outcome {
                 Ended::Page(chromium::Outcome::Files { files, agent, page }) => {
                     let said = PageSaid::Files {
@@ -442,6 +474,8 @@ impl Browser {
         let on_navigation = stay.clone();
         let item = id.to_string();
         let (on_load, loaded) = (item.clone(), page.clone());
+        let nonce = handoff_nonce();
+        let handoff = HANDOFF.replace("__HAUL_NONCE__", &nonce);
         let mut builder = WebviewWindowBuilder::new(&self.app, &label, WebviewUrl::External(page))
             .title(format!("{host}: solve the page to start the download"))
             .menu(page_menu(&self.app, id).map_err(|e| e.to_string())?)
@@ -454,10 +488,10 @@ impl Browser {
             })
             .initialization_script(OVERLAYS)
             .initialization_script(if lists { LISTS } else { "" })
-            .initialization_script(HANDOFF)
+            .initialization_script(handoff)
             .on_download(move |_, event| on_download.on_download(event))
             .on_new_window(move |url, _| capture.on_popup(url))
-            .on_navigation(move |url| match said(url) {
+            .on_navigation(move |url| match said(url, Some(&nonce)) {
                 Some(Said::Files { files, agent, page }) => {
                     on_handoff.take_files(files, agent, page);
                     false
@@ -474,6 +508,7 @@ impl Browser {
                     on_handoff.later(&reason, seconds);
                     false
                 }
+                None if url.host_str() == Some("haul.invalid") => false,
                 None => {
                     let go = lock(&on_navigation).navigating(url.as_str());
                     if go != Go::Let {
@@ -761,7 +796,8 @@ impl Desktop for Browser {
     /// anything (`/P`), and starts Haul again when done (`/R`). Haul closes
     /// first, as its files are being replaced.
     fn install_update(&self, installer: &std::path::Path) -> Result<(), String> {
-        crate::dialogs::run_installer(installer, "/P /UPDATE /R")?;
+        crate::dialogs::run_installer(&self.app, installer, "/P /UPDATE /R")?;
+        self.stop_all_passes();
         let app = self.app.clone();
         std::thread::spawn(move || {
             // Long enough for the answer to reach the page.
@@ -925,8 +961,20 @@ enum Said {
     Links(chromium::Shown),
 }
 
+/// Per-window random nonce bound into `handoff.js` so untrusted page scripts
+/// cannot forge `https://haul.invalid/...` navigations in WebView mode.
+fn handoff_nonce() -> String {
+    use std::{
+        collections::hash_map::RandomState,
+        hash::{BuildHasher, Hasher},
+    };
+    let a = RandomState::new().build_hasher().finish();
+    let b = RandomState::new().build_hasher().finish();
+    format!("{a:016x}{b:016x}")
+}
+
 /// The hand-off script's message, when `url` is one.
-fn said(url: &Url) -> Option<Said> {
+fn said(url: &Url, nonce: Option<&str>) -> Option<Said> {
     if url.host_str() != Some("haul.invalid") {
         return None;
     }
@@ -936,6 +984,11 @@ fn said(url: &Url) -> Option<Said> {
             .map(|(_, v)| v.into_owned())
             .filter(|v| !v.is_empty())
     };
+    if let Some(expected) = nonce
+        && pair("_n").as_deref() != Some(expected)
+    {
+        return None;
+    }
     let reason = || pair("reason").unwrap_or_else(|| "the page says the file was deleted".into());
     let list = |key: &str| -> Vec<String> {
         pair(key)
@@ -1378,7 +1431,7 @@ mod tests {
         sent.query_pairs_mut()
             .append_pair("files", files)
             .append_pair("agent", "UA");
-        let Some(Said::Files { files, agent, .. }) = said(&sent) else {
+        let Some(Said::Files { files, agent, .. }) = said(&sent, None) else {
             panic!("no files");
         };
         let links: Vec<&str> = files.iter().map(|(l, _)| l.as_str()).collect();
@@ -1390,18 +1443,25 @@ mod tests {
         assert_eq!(files[0].1.name.as_deref(), Some("a b.rar"));
         assert_eq!(files[0].1.size, Some(5));
         assert_eq!(agent.as_deref(), Some("UA"));
+        // With a window nonce active, forged handoffs without it are refused.
+        assert_eq!(said(&sent, Some("abc123")), None);
+        sent.query_pairs_mut().append_pair("_n", "abc123");
+        assert!(matches!(
+            said(&sent, Some("abc123")),
+            Some(Said::Files { .. })
+        ));
         for other in [
             "https://vik1ngf1le.online/f/x",
             "https://haul.invalid/take?files=%5B%7B%22url%22%3A%22javascript%3Ax%22%7D%5D",
             "https://haul.invalid/take",
         ] {
-            assert_eq!(said(&other.parse().unwrap()), None, "{other}");
+            assert_eq!(said(&other.parse().unwrap(), None), None, "{other}");
         }
     }
 
     #[test]
     fn a_page_says_how_long_its_host_limits_the_address() {
-        let later = |url: &str| said(&url.parse().unwrap());
+        let later = |url: &str| said(&url.parse().unwrap(), None);
         let limit = |seconds| {
             Some(Said::Later {
                 reason: "limit".into(),

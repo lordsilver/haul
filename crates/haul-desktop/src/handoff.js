@@ -31,16 +31,30 @@
     const status = performance.getEntriesByType("navigation")[0]?.responseStatus;
     return status ? status >= 400 : /^just a moment/i.test(document.title);
   };
+  const nonce = "__HAUL_NONCE__";
   const send = (message, address) => {
     window.__haulHandoff = message;
-    if (!window.__haulDevTools) location.href = address;
+    if (!window.__haulDevTools) {
+      const target = new URL(address);
+      if (nonce && nonce !== "__HAUL_" + "NONCE__") target.searchParams.set("_n", nonce);
+      location.href = target.href;
+    }
   };
   // `page`: on a wrapper's page Haul's own code reads, the parts of it that
   // code reads, which stand in for the files when Haul finds what it holds.
   const hand = (files, page) => {
     if (handed || !files.length) return;
+    const absolute = files
+      .map((f) => {
+        try {
+          return { ...f, url: new URL(f.url, location.href).href };
+        } catch {
+          return null;
+        }
+      })
+      .filter(Boolean);
+    if (!absolute.length) return;
     handed = true;
-    const absolute = files.map((f) => ({ ...f, url: new URL(f.url, location.href).href }));
     const message = { files: absolute, agent: navigator.userAgent, ...(page ? { page } : {}) };
     send(message, "https://haul.invalid/take?" + new URLSearchParams({ ...message, files: JSON.stringify(absolute) }));
   };
@@ -164,9 +178,19 @@
         const look = async () => {
           const button = document.querySelector("a.download-btn[hx-get], a[hx-get*='/download?']");
           if (asked || !button) return;
+          let ask;
+          try {
+            ask = new URL(button.getAttribute("hx-get"), location.href).href;
+          } catch {
+            return;
+          }
           asked = true;
-          const ask = new URL(button.getAttribute("hx-get"), location.href).href;
-          const fromLink = decodeURIComponent(location.hash.slice(1)) || undefined;
+          let fromLink;
+          try {
+            fromLink = decodeURIComponent(location.hash.slice(1)) || undefined;
+          } catch {
+            fromLink = location.hash.slice(1) || undefined;
+          }
           const heading = document.querySelector("h1, h2")?.textContent.trim() || undefined;
           const name = fromLink || heading;
           try {
@@ -487,7 +511,11 @@
       let points = SAYS_DOWNLOAD.test(words) ? 10 : 0;
       if (e.tagName === "A") {
         if (names(e.href)) points += 8;
-        else if (new URL(e.href, location.href).hostname !== location.hostname) points -= 6;
+        else {
+          try {
+            if (new URL(e.href, location.href).hostname !== location.hostname) points -= 6;
+          } catch {}
+        }
         if (e.target && e.target !== "_self") points -= 3;
       }
       if (e.closest("form")) points += 2;
@@ -515,7 +543,13 @@
         window.__haulPressing = false;
         return;
       }
-      if (files.length === 1) return hand([{ url: files[0], name: decodeURIComponent(new URL(files[0]).pathname.split("/").pop()) || undefined }]);
+      if (files.length === 1) {
+        let name;
+        try {
+          name = decodeURIComponent(new URL(files[0]).pathname.split("/").pop()) || undefined;
+        } catch {}
+        return hand([{ url: files[0], name }]);
+      }
       if (window.__haulWalks) return;
       const best = [...document.querySelectorAll('a[href], button, input[type="submit"], input[type="button"], [role="button"]')]
         .filter((e) => !e.closest(sponsored) && shown(e))
@@ -539,6 +573,7 @@
     let calm = 0;
     let seen = "";
     setInterval(() => {
+      if (handed) return;
       const check =
         window._cf_chl_opt ||
         document.getElementById("challenge-form") ||
