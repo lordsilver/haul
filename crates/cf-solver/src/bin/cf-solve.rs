@@ -2,7 +2,7 @@ use research_cf::{DEFAULT_TUNNEL, Error, Options, Outcome};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: cf-solve <url> [--wait seconds] [--machine directory] [--proxy url] [--tunnel] [--seed number] [--country code] [--detect-country] [--synthetic] [--unsafe-gpu] [--clearance] [--minimal] [--rounds n] [--refresh n] [--repeat n] [--concurrency n] [--v8-flags flags]";
+const USAGE: &str = "usage: cf-solve <url> [--wait seconds] [--machine directory] [--proxy url] [--tunnel] [--seed number] [--country code] [--detect-country] [--synthetic] [--unsafe-gpu] [--clearance] [--minimal] [--rounds n] [--refresh n] [--repeat n] [--concurrency n] [--v8-flags flags]\nattempts Cloudflare checks and AWS WAF challenges (202/405) alike";
 
 fn number(arguments: &[String], name: &str) -> usize {
     arguments

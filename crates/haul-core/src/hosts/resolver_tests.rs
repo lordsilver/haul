@@ -2353,3 +2353,64 @@ async fn generic_escalates_when_a_button_prompt_never_clears() {
         Err(ResolveError::NeedsUser(Need::Check, _))
     ));
 }
+
+/// The same seam, AWS WAF's shape: the stand-in answers 202
+/// `x-amzn-waf-action: challenge` until a request carries the
+/// `aws-waf-token` the page's script wrote to `document.cookie`, and only
+/// then the file — so the resolve clears only if `challenged` sees the
+/// WAF answer, the solver runs its page and returns the token, and
+/// `add_clearance` hands it on. Any link dropped and the re-fetch is
+/// challenged again, and the resolve escalates to a person.
+#[cfg(feature = "cf-solver")]
+#[tokio::test]
+async fn generic_clears_an_aws_waf_check_with_the_solver() {
+    let body = "<html><head><script>document.cookie = 'aws-waf-token=solver-waf-token; Path=/'; location.reload();</script></head></html>";
+    let app = Router::new().route(
+        "/seam-waf",
+        get(move |headers: HeaderMap| async move {
+            let cookies = headers
+                .get("cookie")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default();
+            let cleared = cookies
+                .split(';')
+                .any(|pair| pair.trim().starts_with("aws-waf-token=solver-waf-token"));
+            if cleared {
+                (
+                    StatusCode::PARTIAL_CONTENT,
+                    [
+                        ("content-type", "application/octet-stream"),
+                        ("content-range", "bytes 0-0/4096"),
+                        ("content-disposition", "attachment; filename=\"seam.bin\""),
+                    ],
+                    vec![0u8],
+                )
+                    .into_response()
+            } else {
+                (
+                    StatusCode::ACCEPTED,
+                    [
+                        ("x-amzn-waf-action", "challenge"),
+                        ("content-type", "text/html; charset=UTF-8"),
+                    ],
+                    body,
+                )
+                    .into_response()
+            }
+        })
+        .head(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let base = serve(app).await;
+    let cfg = config(&base);
+    let (http, tokens) = (http(), Tokens::default());
+    let cx = context(&http, &cfg, &tokens);
+
+    let entries = generic::resolve(&cx, &format!("{base}/seam-waf"))
+        .await
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        (entries[0].name.as_deref(), entries[0].size),
+        (Some("seam.bin"), Some(4096))
+    );
+}

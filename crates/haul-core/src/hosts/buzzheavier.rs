@@ -168,7 +168,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
     // Cloudflare scores each request to the site: if plain rustls is
     // challenged, retry with Chrome 158 TLS/HTTP2 impersonation before
     // falling back to a browser pass.
-    let (status, headers) = if super::generic::challenged(r.headers()) {
+    let (status, headers) = if super::generic::challenged(r.status().as_u16(), r.headers()) {
         match super::impersonate::get_no_redirect(
             cx.http.proxy.as_deref(),
             &endpoint,
@@ -176,7 +176,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         )
         .await
         {
-            Some(imp) if !super::generic::challenged(&imp.headers) => {
+            Some(imp) if !super::generic::challenged(imp.status, &imp.headers) => {
                 cx.http.gates_on_handshake(&endpoint);
                 (imp.status, imp.headers)
             }

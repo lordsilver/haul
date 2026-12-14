@@ -36,7 +36,7 @@ async fn lookup(cx: &Cx<'_>, url: &str) -> Result<File, ResolveError> {
         .send()
         .await?;
     super::wait_429(&r, "rootz", 90)?;
-    if super::generic::challenged(r.headers()) {
+    if super::generic::challenged(r.status().as_u16(), r.headers()) {
         return Err(super::generic::guarded_by(url, r).await);
     }
     super::rate_limited(&r)?;

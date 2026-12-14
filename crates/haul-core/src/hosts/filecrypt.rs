@@ -351,9 +351,10 @@ const NOT_FOUND: &str =
 /// wait out, a container that is gone, or a refusal a person may get past.
 async fn refusal(r: reqwest::Response, what: &str) -> Result<reqwest::Response, ResolveError> {
     super::wait_429(&r, "filecrypt.cc", 90)?;
-    // Cloudflare's check in front of the page (with a 403, or a 503): a
-    // browser passes it, which the desktop app does out of sight.
-    if super::generic::challenged(r.headers()) {
+    // A browser check in front of the page (Cloudflare's, with a 403 or a
+    // 503; AWS WAF's likewise): a browser passes it, which the desktop app
+    // does out of sight.
+    if super::generic::challenged(r.status().as_u16(), r.headers()) {
         let url = super::real(r.url().as_str()).into_owned();
         return Err(super::generic::guarded_by(&url, r).await);
     }
@@ -741,7 +742,7 @@ async fn from_dlc(cx: &Cx<'_>, id: &str) -> Result<Unwrapped, ResolveError> {
         .send()
         .await?;
     super::wait_429(&r, "filecrypt.cc", 90)?;
-    if super::generic::challenged(r.headers()) {
+    if super::generic::challenged(r.status().as_u16(), r.headers()) {
         let dlc_url = format!("{}/DLC/{id}.dlc", cx.cfg.endpoints.filecrypt);
         return Err(super::generic::guarded_by(&dlc_url, r).await);
     }

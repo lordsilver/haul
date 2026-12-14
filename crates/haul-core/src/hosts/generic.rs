@@ -50,11 +50,13 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
     if status == 429 {
         rate_limited(&r)?;
     }
-    if challenged(r.headers()) {
-        // Retry passive Cloudflare TLS/HTTP2 challenges with Chrome 158
-        // impersonation before escalating to a browser pass.
+    if challenged(status, r.headers()) {
+        // Retry passive TLS/HTTP2-scored challenges (Cloudflare's, or AWS
+        // WAF's answered as one) with Chrome 158 impersonation before
+        // escalating to a browser pass: harmless where the check is scored
+        // on the page it runs, not on the handshake.
         if let Some(imp) = super::impersonate::get_follow(cx.http.proxy.as_deref(), url, PEEK).await
-            && !challenged(&imp.headers)
+            && !challenged(imp.status, &imp.headers)
         {
             cx.http.gates_on_handshake(url);
             if imp.status < 400 && !is_text_html(&imp.headers) {
@@ -104,7 +106,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             true => get()
                 .await
                 .ok()
-                .filter(|g| challenged(g.headers()))
+                .filter(|g| challenged(g.status().as_u16(), g.headers()))
                 .unwrap_or(r),
             false => r,
         };
@@ -137,7 +139,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             r = re;
             status = r.status().as_u16();
         }
-        if challenged(r.headers()) {
+        if challenged(status, r.headers()) {
             return Err(guarded_by(url, r).await);
         }
     }
@@ -217,12 +219,20 @@ pub(crate) fn gated_page(url: &str, gate: Option<gates::PageGate>) -> ResolveErr
     }
 }
 
-/// Whether a site answered with Cloudflare's browser check instead of the
-/// page: a person's browser usually passes it by itself.
-pub(super) fn challenged(headers: &reqwest::header::HeaderMap) -> bool {
+/// Whether a site answered with a browser check instead of the page —
+/// Cloudflare's (`cf-mitigated: challenge`, on whatever status it refuses
+/// with), or AWS WAF's (202 `x-amzn-waf-action: challenge`, 405
+/// `x-amzn-waf-action: captcha`): a person's browser usually passes either
+/// by itself, and the solver attempts both before that.
+pub(super) fn challenged(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
     headers
         .get("cf-mitigated")
         .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"challenge"))
+        || (matches!(status, 202 | 405)
+            && headers.get("x-amzn-waf-action").is_some_and(|v| {
+                v.as_bytes().eq_ignore_ascii_case(b"challenge")
+                    || v.as_bytes().eq_ignore_ascii_case(b"captcha")
+            }))
 }
 
 /// What a page behind a browser check needs: a browser, which the desktop
@@ -495,12 +505,13 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
     if r.status().as_u16() == 429 {
         return Look::Unknown;
     }
-    if challenged(r.headers()) {
-        // Retry passive Cloudflare TLS/HTTP2 challenges with Chrome 158
-        // impersonation so release posts, pastes, and TLS-gated sites extract
-        // links in ~220 ms without launching a browser.
+    if challenged(r.status().as_u16(), r.headers()) {
+        // Retry passive TLS/HTTP2-scored challenges (Cloudflare's, or AWS
+        // WAF's answered as one) with Chrome 158 impersonation so release
+        // posts, pastes, and TLS-gated sites extract links in ~220 ms
+        // without launching a browser.
         if let Some(imp) = super::impersonate::get_follow(cx.http.proxy.as_deref(), url, PAGE).await
-            && !challenged(&imp.headers)
+            && !challenged(imp.status, &imp.headers)
         {
             cx.http.gates_on_handshake(url);
             if imp.status == 429 {
@@ -608,7 +619,7 @@ pub(super) async fn page(
     if status == 429 {
         rate_limited(&r)?;
     }
-    if challenged(r.headers()) {
+    if challenged(status, r.headers()) {
         return Err(guarded_by(url, r).await);
     }
     rate_limited(&r)?;
@@ -1259,7 +1270,42 @@ mod password_tests {
 
 #[cfg(test)]
 mod challenge_tests {
-    use super::challenge_kind;
+    use super::{challenge_kind, challenged};
+
+    /// Both checks name themselves in a header: Cloudflare's on any status
+    /// it refuses with, AWS WAF's only on the statuses its check answers
+    /// with (202 challenge, 405 captcha) — its header on a plain answer is
+    /// no check, and an unrecognized action is none either.
+    #[test]
+    fn an_answer_names_its_check_by_its_headers() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut map = reqwest::header::HeaderMap::new();
+            for &(name, value) in pairs {
+                map.insert(
+                    reqwest::header::HeaderName::from_static(name),
+                    reqwest::header::HeaderValue::from_static(value),
+                );
+            }
+            map
+        };
+        let cases = [
+            (403, vec![("cf-mitigated", "challenge")], true),
+            (503, vec![("cf-mitigated", "CHALLENGE")], true),
+            (403, vec![("cf-mitigated", "block")], false),
+            (202, vec![("x-amzn-waf-action", "challenge")], true),
+            (405, vec![("x-amzn-waf-action", "Captcha")], true),
+            (202, vec![("x-amzn-waf-action", "allow")], false),
+            (200, vec![("x-amzn-waf-action", "challenge")], false),
+            (200, vec![], false),
+        ];
+        for (status, pairs, want) in cases {
+            assert_eq!(
+                challenged(status, &headers(&pairs)),
+                want,
+                "status {status} with {pairs:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_check_page_names_its_kind() {

@@ -98,7 +98,7 @@ async fn fetch(cx: &Cx<'_>, url: &str, referer: &str) -> Result<String, ResolveE
         .send()
         .await?;
     super::wait_429(&r, "mirrored.to", 60)?;
-    if super::generic::challenged(r.headers()) {
+    if super::generic::challenged(r.status().as_u16(), r.headers()) {
         return Err(super::generic::guarded_by(url, r).await);
     }
     super::wait_from(&r, "mirrored.to", 60)?;

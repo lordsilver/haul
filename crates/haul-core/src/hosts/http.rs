@@ -20,8 +20,10 @@ pub struct Http {
     /// agent it was given to. Applied per request on the shared client pools.
     pub(super) as_browser: Arc<Mutex<HashMap<String, (String, reqwest::header::HeaderValue)>>>,
     /// Sites (by [`site_of`]) that turned these clients' TLS handshake away
-    /// with Cloudflare's check and let a browser's through: their files are
+    /// with a browser check and let a browser's through: their files are
     /// asked for with a browser's handshake first ([`Http::send_file`]).
+    /// An AWS WAF check never joins this set: it is scored on the page,
+    /// not the handshake, so the retry answers as the first did.
     pub(super) gated: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -33,10 +35,12 @@ impl Http {
     }
 
     /// Sends `request`, built on [`Http::client`], for a file. A site that
-    /// turns this client away with Cloudflare's check (by its TLS handshake:
+    /// turns this client away with a browser check (by its TLS handshake:
     /// it holds no clearance a browser handed over) is asked again with a
     /// browser's handshake, and from then on with that first. The answer is
     /// the browser handshake's when it got past the check, else this one's.
+    /// An AWS WAF answer is challenged too, so it draws the same one retry —
+    /// which its page-scored check answers as before, harmlessly.
     pub async fn send_file(
         &self,
         request: reqwest::RequestBuilder,
@@ -59,14 +63,19 @@ impl Http {
         }
         let again = request.try_clone();
         let answer = client.execute(request).await?;
-        if cleared || gated || !super::generic::challenged(answer.headers()) {
+        if cleared
+            || gated
+            || !super::generic::challenged(answer.status().as_u16(), answer.headers())
+        {
             return Ok(answer);
         }
         let Some(again) = again else {
             return Ok(answer);
         };
         match super::impersonate::send(self.proxy.as_deref(), self.fresh, &again).await {
-            Some(other) if !super::generic::challenged(other.headers()) => {
+            Some(other)
+                if !super::generic::challenged(other.status().as_u16(), other.headers()) =>
+            {
                 tracing::info!(
                     site,
                     "the site lets a browser's handshake through: files from it are asked for so"

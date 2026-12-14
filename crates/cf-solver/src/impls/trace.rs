@@ -70,4 +70,15 @@ pub fn cookie_set(realm: RealmId, name: &str, value: &str) {
             .borrow_mut()
             .push((realm, name.to_string(), value.to_string()))
     });
+    // The jar's copy is what a request and the clearance read: this record
+    // is per thread, and both are built on others.
+    if !name.is_empty() {
+        let session = crate::session::current();
+        session
+            .jar
+            .lock()
+            .expect("cookie jar")
+            .issued
+            .push((name.to_string(), value.to_string()));
+    }
 }

@@ -408,7 +408,17 @@ fn challenge_page(status: u16, headers: &[(String, String)], body: &[u8]) -> boo
     let mitigated = headers.iter().any(|(name, value)| {
         name.eq_ignore_ascii_case("cf-mitigated") && value.eq_ignore_ascii_case("challenge")
     });
-    mitigated || (matches!(status, 0 | 403 | 503) && contains(body, b"cf_chl_opt"))
+    // AWS WAF answers a check with 202 (`x-amzn-waf-action: challenge`) or a
+    // captcha with 405, the page carrying its SDK (`AwsWafIntegration`) to
+    // run; a 403 naming the header states the same check refused. Each is a
+    // page to attempt, its token ending among the clearance cookies below.
+    let waf = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-amzn-waf-action")
+            && ((status == 202 && value.eq_ignore_ascii_case("challenge"))
+                || (status == 405 && value.eq_ignore_ascii_case("captcha"))
+                || status == 403)
+    });
+    mitigated || waf || (matches!(status, 0 | 403 | 503) && contains(body, b"cf_chl_opt"))
 }
 
 fn blocked_page(status: u16, headers: &[(String, String)], body: &[u8]) -> bool {
@@ -566,10 +576,21 @@ fn clearance(url: &str, host_name: &str, jar: &Arc<Mutex<transport::Jar>>) -> Cl
         referrer: None,
     };
     let locked = jar.lock().expect("cookie jar");
+    // The jar holds what servers set (`Set-Cookie`); a page's own scripts
+    // write theirs to `document.cookie` (the AWS WAF SDK writes its
+    // `aws-waf-token` there, validated server-side) — those live on the
+    // realm the page ran in, so they are merged in here, a `Set-Cookie`
+    // of the same name keeping its place.
+    let mut cookies = locked.cookies.get(host_name).cloned().unwrap_or_default();
+    if cookies.iter().all(|(name, _)| name != "aws-waf-token")
+        && let Some(token) = locked.issued_cookie("aws-waf-token")
+    {
+        cookies.push(("aws-waf-token".to_string(), token));
+    }
     Clearance {
         url: url.to_string(),
         host: host_name.to_string(),
-        cookies: locked.cookies.get(host_name).cloned().unwrap_or_default(),
+        cookies,
         headers: transport::headers_for(&profile, &locked, &request),
         user_agent: profile.user_agent.clone(),
         exit_address: session::current().exit().map(|exit| exit.address),
@@ -776,6 +797,57 @@ setInterval(function () {}, 100000);
         }
     }
 
+    /// An AWS WAF check page: 202 `x-amzn-waf-action: challenge`, its
+    /// SDK-shaped script computing a checksum with `crypto.subtle.digest`
+    /// and writing the token to `document.cookie` before reloading. The
+    /// reload answers 200 only with that cookie on the wire, so the page
+    /// clears both by the token being sent and by the solve returning it
+    /// among the clearance cookies — a token dropped at either seam reads
+    /// as a second challenge, not a pass. The digest call through the
+    /// reload also proves the SDK's checksum surface runs here
+    /// (`crypto.subtle.digest`, `getRandomValues`, `TextEncoder`).
+    struct AwsWafPage;
+
+    impl Transport for AwsWafPage {
+        fn dispatch(&self, request: HttpRequest, reply: Reply) {
+            if request.kind == "document" {
+                let cookie = request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+                    .map(|(_, value)| value.clone())
+                    .unwrap_or_default();
+                if cookie
+                    .split(';')
+                    .any(|pair| pair.trim().starts_with("aws-waf-token=solver-waf-token"))
+                {
+                    reply.respond(HttpResponse::new(200, Vec::new(), b"ok".to_vec()));
+                } else {
+                    let body = br#"<html><head><script>
+new TextEncoder().encode("x");
+crypto.subtle.digest("SHA-256", new TextEncoder().encode("payload")).then(function (digest) {
+  var bytes = new Uint8Array(digest);
+  var sum = "";
+  for (var i = 0; i < bytes.length; i++) { sum += ("0" + bytes[i].toString(16)).slice(-2); }
+  document.cookie = "aws-waf-token=solver-waf-token-" + sum + "; Path=/; Max-Age=300";
+  location.reload();
+});
+</script></head><body></body></html>"#;
+                    reply.respond(HttpResponse::new(
+                        202,
+                        vec![
+                            ("x-amzn-waf-action".into(), "challenge".into()),
+                            ("content-type".into(), "text/html; charset=UTF-8".into()),
+                        ],
+                        body.to_vec(),
+                    ));
+                }
+            } else {
+                reply.fail("stand-in transport: no answer");
+            }
+        }
+    }
+
     /// The drag primitive moves the pointer while held (candidate rank 5,
     /// since no checkbox/button is on this page) and the page completes on
     /// a trajectory with enough moves and the right endpoint; without the
@@ -880,6 +952,28 @@ setInterval(function () {{}}, 100000);
         assert!(
             !done.load(Ordering::SeqCst),
             "the checkbox was pressed on a grid page (/done fetched)"
+        );
+    }
+
+    #[test]
+    fn an_aws_waf_challenge_clears_and_its_token_is_returned() {
+        initialise_engine(None);
+        let options = Options::new("https://site.example/")
+            .with_transport(Arc::new(AwsWafPage))
+            .with_wait(Duration::from_secs(10))
+            .with_max_rounds(1);
+        let outcome = solve(&options).expect("the AWS WAF page did not clear");
+        assert!(outcome.cleared, "not cleared: {:?}", outcome.verdict);
+        let token = outcome
+            .clearance
+            .cookies
+            .iter()
+            .find(|(name, _)| name == "aws-waf-token")
+            .map(|(_, value)| value.clone())
+            .expect("clearance cookies carry no aws-waf-token");
+        assert!(
+            token.starts_with("solver-waf-token-") && token.len() > "solver-waf-token-".len(),
+            "unexpected token {token}"
         );
     }
 

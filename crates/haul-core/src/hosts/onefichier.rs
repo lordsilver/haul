@@ -213,7 +213,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         .send()
         .await?;
     super::wait_429(&r, "1fichier", 90)?;
-    if super::generic::challenged(r.headers()) {
+    if super::generic::challenged(r.status().as_u16(), r.headers()) {
         return Err(super::generic::guarded_by(url, r).await);
     }
     super::rate_limited(&r)?;

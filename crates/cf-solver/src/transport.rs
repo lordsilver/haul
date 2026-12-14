@@ -153,6 +153,12 @@ fn fetch_site(url: &url::Url, referrer: Option<&url::Url>) -> &'static str {
 
 pub struct Jar {
     pub cookies: HashMap<String, Vec<(String, String)>>,
+    /// Cookies a page's scripts wrote to `document.cookie`, in write order.
+    /// They never arrive by `Set-Cookie` (the AWS WAF SDK writes its
+    /// `aws-waf-token` there), so they are kept beside the server's own —
+    /// on the jar, because a request is built wherever the transport runs,
+    /// off any thread that entered the session.
+    pub issued: Vec<(String, String)>,
     pub high_entropy_origins: Vec<String>,
 }
 
@@ -160,23 +166,44 @@ impl Jar {
     pub fn new() -> Jar {
         Jar {
             cookies: HashMap::new(),
+            issued: Vec::new(),
             high_entropy_origins: Vec::new(),
         }
+    }
+
+    /// The last value `name` was written with by a page's script (`None`
+    /// when it never was, or the write expired it).
+    pub fn issued_cookie(&self, name: &str) -> Option<String> {
+        self.issued
+            .iter()
+            .rev()
+            .find(|(issued, _)| issued == name)
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.is_empty())
     }
 }
 
 pub fn cookie_header(jar: &Jar, host: &str) -> Option<String> {
-    let cookies = jar.cookies.get(host)?;
-    if cookies.is_empty() {
-        return None;
+    let mut cookies = jar.cookies.get(host).cloned().unwrap_or_default();
+    // What the page's scripts wrote rides along with what the server set —
+    // the reload a token was written for must carry it. A `Set-Cookie` of
+    // the same name keeps its place ahead of them.
+    for (name, value) in &jar.issued {
+        if cookies.iter().all(|(held, _)| held != name) {
+            cookies.push((name.clone(), value.clone()));
+        }
     }
-    Some(
-        cookies
-            .iter()
-            .map(|(name, value)| format!("{name}={value}"))
-            .collect::<Vec<_>>()
-            .join("; "),
-    )
+    if cookies.is_empty() {
+        None
+    } else {
+        Some(
+            cookies
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
 }
 
 pub(crate) fn store_cookies(jar: &mut Jar, host: &str, values: &[String]) {

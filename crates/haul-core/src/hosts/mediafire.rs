@@ -97,7 +97,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         .send()
         .await?;
     super::wait_429(&page, "mediafire", 90)?;
-    if super::generic::challenged(page.headers()) {
+    if super::generic::challenged(page.status().as_u16(), page.headers()) {
         return Err(super::generic::guarded_by(url, page).await);
     }
     super::rate_limited(&page)?;
