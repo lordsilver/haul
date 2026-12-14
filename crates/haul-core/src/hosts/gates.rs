@@ -25,6 +25,12 @@ pub enum Gate {
     /// CutCaptcha's checkbox and, for a visit its service doubts, jigsaw,
     /// which the desktop app answers in its browser.
     Cutcaptcha,
+    /// A press-and-hold control: sustained pointer events, not a discrete
+    /// click, are what completes it.
+    PressHold,
+    /// A ticketed download: the page mints a job and the client polls (or
+    /// subscribes) until the file is staged and its link appears.
+    Ticketed,
 }
 
 impl Gate {
@@ -35,7 +41,11 @@ impl Gate {
     pub fn passes_in_browser(self) -> bool {
         matches!(
             self,
-            Self::Turnstile | Self::Altcha | Self::FriendlyCaptcha | Self::Cutcaptcha
+            Self::Turnstile
+                | Self::Altcha
+                | Self::FriendlyCaptcha
+                | Self::Cutcaptcha
+                | Self::PressHold
         )
     }
 
@@ -49,6 +59,8 @@ impl Gate {
             Self::FriendlyCaptcha => "Friendly Captcha",
             Self::Geetest => "a GeeTest puzzle",
             Self::Cutcaptcha => "a CutCaptcha puzzle",
+            Self::PressHold => "a press-and-hold check",
+            Self::Ticketed => "a ticketed download (a job to poll)",
         }
     }
 }
@@ -81,6 +93,27 @@ const MARKS: &[(Gate, &[&str])] = &[
     (Gate::Geetest, &["geetest", "gt4.js", "initgeetest"]),
     // Its newer form names only its key (`data-sitekey="cc_…"`).
     (Gate::Cutcaptcha, &["cutcaptcha", "data-sitekey=\"cc_"]),
+    (
+        Gate::PressHold,
+        &[
+            "press & hold",
+            "press and hold",
+            "hold to confirm",
+            "keep holding",
+            "px-captcha",
+        ],
+    ),
+    (
+        Gate::Ticketed,
+        &[
+            "poll_after_ms",
+            "\"status\": \"queued\"",
+            "\"status\":\"queued\"",
+            "job_id",
+            "generating your download",
+            "preparing your file",
+        ],
+    ),
 ];
 
 /// The gate `page` shows, when it shows one Haul knows. A page's own code
@@ -278,6 +311,14 @@ mod tests {
                 r#"<script>var CUTCAPTCHA_MISERY_KEY = "abc123";</script>"#,
                 Gate::Cutcaptcha,
             ),
+            (
+                r#"<div id="px-captcha" role="button">Press &amp; Hold</div>"#,
+                Gate::PressHold,
+            ),
+            (
+                r#"{"job_id":"abc123","status":"queued","poll_after_ms":2000}"#,
+                Gate::Ticketed,
+            ),
         ];
         for (page, gate) in cases {
             assert_eq!(detect(page), Some(gate), "{page}");
@@ -337,9 +378,10 @@ mod tests {
         ] {
             assert!(gate.passes_in_browser(), "{}", gate.name());
         }
-        for gate in [Gate::Recaptcha, Gate::Hcaptcha, Gate::Geetest] {
+        for gate in [Gate::Recaptcha, Gate::Hcaptcha, Gate::Geetest, Gate::Ticketed] {
             assert!(!gate.passes_in_browser(), "{}", gate.name());
         }
+        assert!(Gate::PressHold.passes_in_browser());
     }
 
     #[test]

@@ -38,6 +38,114 @@ pub const DEFAULT_GEOMETRY: Geometry = Geometry {
     target_top: 20.5,
 };
 
+/// Whether `node` is a checkbox input.
+fn is_checkbox(node: NodeId, dom: &crate::dom::Dom) -> bool {
+    dom.node(node).is_html("input")
+        && dom
+            .attr(node, "type")
+            .map(|kind| kind.eq_ignore_ascii_case("checkbox"))
+            .unwrap_or(false)
+}
+
+/// Fires a plain (non-pointer) event such as `input`/`change`/`focus` on
+/// `target`, with the bubbling/composed shape a browser uses: `input` bubbles
+/// and is composed, `change` bubbles, `focus`/`blur` do not bubble (their
+/// `focusin`/`focusout` pair does). `related` is the focus partner for
+/// focus-family events.
+#[allow(clippy::too_many_arguments)]
+fn fire_plain<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    realm: RealmId,
+    target: NodeId,
+    kind: &str,
+    bubbles: bool,
+    composed: bool,
+    trusted: bool,
+    related: Option<NodeId>,
+) {
+    let context = host::context_of(scope, realm);
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let stamp = crate::impls::performance::now(realm);
+    let mut event = EventData::new(kind, bubbles, false, trusted, stamp);
+    event.composed = composed;
+    if let Some(related) = related {
+        event.related_target = Some(host::node_obj(related));
+    }
+    let (event_id, _) = crate::impls::events::create_event(scope, realm, "Event", event);
+    let target = host::node_obj(target);
+    crate::impls::events::dispatch(scope, target, event_id);
+}
+
+/// Moves focus in `realm`'s document to `node` (or clears it when `node` is
+/// `target` itself for a blur): fires `blur`/`focusout` on the previously
+/// focused element, then `focus`/`focusin` on the new one, and records the
+/// new `activeElement`. The record lives where `HTMLElement.focus()` keeps
+/// it, so a page that focuses by script and one we press agree.
+fn focus_node<'s>(scope: &mut v8::PinScope<'s, '_>, realm: RealmId, doc: NodeId, node: NodeId) {
+    let previous = with(|host| {
+        host.misc
+            .get("focus")
+            .and_then(|value| value.downcast_ref::<Vec<(NodeId, NodeId)>>())
+            .and_then(|focus| {
+                focus
+                    .iter()
+                    .find(|(owner, _)| *owner == doc)
+                    .map(|(_, focused)| *focused)
+            })
+    });
+    if previous == Some(node) {
+        return;
+    }
+    if let Some(previous) = previous {
+        fire_plain(scope, realm, previous, "blur", false, false, true, Some(node));
+        fire_plain(
+            scope,
+            realm,
+            previous,
+            "focusout",
+            true,
+            true,
+            true,
+            Some(node),
+        );
+    }
+    with(|host| {
+        let entry = host
+            .misc
+            .entry("focus")
+            .or_insert_with(|| Box::new(Vec::<(NodeId, NodeId)>::new()));
+        if let Some(focus) = entry.downcast_mut::<Vec<(NodeId, NodeId)>>() {
+            focus.retain(|(owner, _)| *owner != doc);
+            focus.push((doc, node));
+        }
+    });
+    fire_plain(scope, realm, node, "focus", false, false, true, previous);
+    fire_plain(scope, realm, node, "focusin", true, true, true, previous);
+}
+
+/// The activation behaviour a real pointer press carries and a script's
+/// `.click()` does not do for us: a checkbox flips, then `input` (bubbling,
+/// composed) and `change` (bubbling) fire on the control. A widget that
+/// manages its own state off `click` is unaffected; one that reads
+/// `checked` or listens for `change` on a delegated ancestor now sees it.
+fn activate_checkbox<'s>(scope: &mut v8::PinScope<'s, '_>, realm: RealmId, target: NodeId) {
+    if !dom(|dom| is_checkbox(target, dom)) {
+        return;
+    }
+    host::dom_mut(|dom| {
+        let checked = dom
+            .node(target)
+            .element()
+            .and_then(|element| element.checked)
+            .unwrap_or_else(|| dom.attr(target, "checked").is_some());
+        if let Some(element) = dom.node_mut(target).element_mut() {
+            element.checked = Some(!checked);
+        }
+    });
+    fire_plain(scope, realm, target, "input", true, true, true, None);
+    fire_plain(scope, realm, target, "change", true, false, true, None);
+}
+
 fn mouse(
     geometry: &Geometry,
     x: f64,
@@ -97,14 +205,8 @@ pub fn synthetic_click<'s>(scope: &mut v8::PinScope<'s, '_>, node: NodeId, trust
     let Some(realm) = crate::impls::scripts::realm_of_node(node) else {
         return;
     };
-    let is_checkbox = dom(|dom| {
-        dom.node(node).is_html("input")
-            && dom
-                .attr(node, "type")
-                .map(|kind| kind.eq_ignore_ascii_case("checkbox"))
-                .unwrap_or(false)
-    });
-    if is_checkbox {
+    let checkbox = dom(|dom| is_checkbox(node, dom));
+    if checkbox {
         host::dom_mut(|dom| {
             let checked = dom
                 .node(node)
@@ -122,9 +224,12 @@ pub fn synthetic_click<'s>(scope: &mut v8::PinScope<'s, '_>, node: NodeId, trust
         ..Default::default()
     };
     fire(scope, realm, node, "PointerEvent", "click", data, trusted);
-    if is_checkbox {
-        crate::impls::scripts::fire_element_event(scope, node, "input");
-        crate::impls::scripts::fire_element_event(scope, node, "change");
+    if checkbox {
+        // `input` bubbles and is composed, `change` bubbles: a delegated
+        // listener on an ancestor hears them, as in a browser. Trusted
+        // follows the click: a script's `.click()` stays untrusted.
+        fire_plain(scope, realm, node, "input", true, true, trusted, None);
+        fire_plain(scope, realm, node, "change", true, false, trusted, None);
     }
 }
 
@@ -139,7 +244,7 @@ fn find_prompt(doc: NodeId) -> Option<NodeId> {
         if let Some(shadow) = dom.node(body).element().and_then(|element| element.shadow) {
             roots.insert(0, shadow);
         }
-        let mut found: [Option<NodeId>; 4] = [None, None, None, None];
+        let mut found: [Option<NodeId>; 5] = [None, None, None, None, None];
         for root in roots {
             let mut stack = vec![root];
             while let Some(current) = stack.pop() {
@@ -147,25 +252,29 @@ fn find_prompt(doc: NodeId) -> Option<NodeId> {
                     let role = dom.attr(child, "role");
                     let named =
                         |kind: &str| role.is_some_and(|role| role.eq_ignore_ascii_case(kind));
-                    let rank = if dom.node(child).is_html("input")
+                    let rank = if press_and_hold(child) {
+                        // A hold control is the prompt itself: press it
+                        // before any checkbox a page also happens to carry.
+                        Some(0)
+                    } else if dom.node(child).is_html("input")
                         && dom
                             .attr(child, "type")
                             .map(|kind| kind.eq_ignore_ascii_case("checkbox"))
                             .unwrap_or(false)
                     {
-                        Some(0)
+                        Some(1)
                     } else if named("checkbox")
                         && !dom
                             .attr(child, "aria-checked")
                             .is_some_and(|checked| checked.eq_ignore_ascii_case("true"))
                     {
-                        Some(1)
+                        Some(2)
                     } else if (dom.node(child).is_html("button") || named("button"))
                         && dom.attr(child, "disabled").is_none()
                     {
-                        Some(2)
-                    } else if dom.node(child).is_html("label") {
                         Some(3)
+                    } else if dom.node(child).is_html("label") {
+                        Some(4)
                     } else {
                         None
                     };
@@ -182,6 +291,39 @@ fn find_prompt(doc: NodeId) -> Option<NodeId> {
             }
         }
         found.into_iter().flatten().next()
+    })
+}
+
+/// Whether `node` is a press-and-hold control: a `role="button"` (or a
+/// button-like element) whose own text or attributes name the gesture —
+/// "Press & Hold", "Hold to confirm", "Keep holding". Such a control
+/// completes only after a sustained hold, so `click_prompt` holds the
+/// pointer down instead of releasing at once.
+fn press_and_hold(node: NodeId) -> bool {
+    dom(|dom| {
+        let mut text = dom.child_text(node);
+        for id in dom.descendants(node) {
+            text.push_str(&dom.child_text(id));
+            text.push(' ');
+        }
+        let text = text.to_ascii_lowercase();
+        let named = |attr: &str| {
+            dom.attr(node, attr)
+                .map(|value| value.to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        let haystack = format!(
+            "{text} {} {} {}",
+            named("aria-label"),
+            named("title"),
+            named("id")
+        );
+        (haystack.contains("hold") && haystack.contains("press"))
+            || haystack.contains("press & hold")
+            || haystack.contains("press and hold")
+            || haystack.contains("hold to confirm")
+            || haystack.contains("keep holding")
+            || haystack.contains("px-captcha")
     })
 }
 
@@ -355,6 +497,10 @@ pub fn click_prompt<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
         }
     }
     let (x, y) = (geometry.client_x, geometry.client_y);
+    // A press focuses its control first (after `mousedown` in a browser, but
+    // before it here so `activeElement` is settled for the whole sequence):
+    // `blur`/`focusout` leave the old element, `focus`/`focusin` land here.
+    focus_node(scope, frame, doc, target);
     fire(
         scope,
         frame,
@@ -391,6 +537,44 @@ pub fn click_prompt<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
         mouse(&geometry, x, y, 1, 1, (0.0, 0.0)),
         true,
     );
+    // A press-and-hold control completes only after a sustained hold
+    // (~1.5-4 s), tracked from the pointerdown's timestamp: keep the button
+    // down with small movement events until the hold is long enough, then
+    // release. A plain click releases at once, as before.
+    if press_and_hold(target) {
+        let context = host::context_of(scope, frame);
+        let scope = &mut v8::ContextScope::new(scope, context);
+        let mut held_ms = 0.0_f64;
+        while held_ms < 2_000.0 {
+            held_ms += 200.0;
+            let sway = ((held_ms / 200.0) as i32 % 2) as f64 - 0.5;
+            fire(
+                scope,
+                frame,
+                press,
+                "PointerEvent",
+                "pointermove",
+                mouse(&geometry, x + sway, y, 1, 0, (sway, 0.0)),
+                true,
+            );
+            fire(
+                scope,
+                frame,
+                press,
+                "MouseEvent",
+                "mousemove",
+                mouse(&geometry, x + sway, y, 1, 0, (sway, 0.0)),
+                true,
+            );
+            // Let the page's timers run while held, as a held pointer does:
+            // the control measures elapsed time from its own clock.
+            crate::runtime::run_until(
+                scope,
+                std::time::Instant::now() + std::time::Duration::from_millis(200),
+                || false,
+            );
+        }
+    }
     fire(
         scope,
         frame,
@@ -420,6 +604,9 @@ pub fn click_prompt<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
         mouse(&geometry, x, y, 0, 1, (0.0, 0.0)),
         true,
     );
+    // The press's default action: a checkbox flips and reports it. Without
+    // this a control reading `checked` or a delegated `change` never moved.
+    activate_checkbox(scope, frame, target);
     host::log("prompt pressed");
     true
 }

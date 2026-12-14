@@ -682,6 +682,60 @@ mod tests {
         );
     }
 
+    /// A page whose checkbox a real press must flip: the script posts
+    /// `interactiveBegin`, listens (delegated, on `document`) for `change`,
+    /// and records what the press did to `window.__seen`. The solve then
+    /// proves the pointer path ran the default action — `checked` flipped
+    /// and a bubbling `change` reached the ancestor — by the page loading
+    /// its own completion fetch only when both held.
+    struct CheckboxPage;
+
+    impl Transport for CheckboxPage {
+        fn dispatch(&self, request: HttpRequest, reply: Reply) {
+            if request.kind == "document" {
+                let body = br#"<html><head><script>postMessage({ event: 'interactiveBegin' }, '*')</script></head><body>
+<form id="verify-form"><input type="checkbox" id="verify"></form>
+<script>
+var box = document.getElementById("verify");
+document.body.addEventListener("change", function (e) {
+  if (e.target.checked && document.activeElement === box) { location.href = "/done"; }
+});
+setInterval(function () {}, 100000);
+</script></body></html>"#;
+                reply.respond(HttpResponse::new(
+                    403,
+                    vec![("cf-mitigated".into(), "challenge".into())],
+                    body.to_vec(),
+                ));
+            } else if request.url.contains("/done") {
+                reply.respond(HttpResponse::new(200, Vec::new(), b"ok".to_vec()));
+            } else {
+                reply.fail("stand-in transport: no answer");
+            }
+        }
+    }
+
+    /// The pointer path flips `checked`, fires a bubbling `change`, and
+    /// focuses the control, so a page that completes only on all three
+    /// (`/done` fetched) clears; without the default action it would stall
+    /// unsolved. A regression here reads as `Unsolved`, not a pass.
+    #[test]
+    fn a_press_flips_the_checkbox_and_fires_change() {
+        initialise_engine(None);
+        let mut options = Options::new("https://site.example/")
+            .with_transport(Arc::new(CheckboxPage))
+            .with_wait(Duration::from_secs(10))
+            .with_max_rounds(1);
+        options.stall_limit = Some(Duration::from_millis(400));
+        let started = Instant::now();
+        let result = solve(&options);
+        assert!(
+            result.is_ok(),
+            "checkbox press did not complete the page: {result:?} after {:?}",
+            started.elapsed()
+        );
+    }
+
     #[test]
     fn without_a_stall_limit_a_silent_page_is_unsolved_err() {
         let (result, elapsed) = silent_solve(false, None);

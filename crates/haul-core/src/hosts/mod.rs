@@ -1102,7 +1102,21 @@ mod tests {
             RETRY_AFTER,
             HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
         );
+        // A past date asks for no wait: the fallback stands.
         assert_eq!(retry_after(&h, 90), 90);
+        // A future HTTP date (RFC 9110's other form) is honored: the wait it
+        // names, not the fallback. Built from now so the test never ages out.
+        let until = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+        let text = headers::http_date_text(until);
+        h.insert(
+            RETRY_AFTER,
+            HeaderValue::from_str(&text).expect("http date is a header value"),
+        );
+        let waited = retry_after(&h, 90);
+        assert!(
+            (115..=120).contains(&waited),
+            "a future Retry-After date should wait ~120s, got {waited}"
+        );
         h.insert(RETRY_AFTER, HeaderValue::from_static("12"));
         assert_eq!(retry_after(&h, 90), 12);
         assert_eq!(remote_dns("socks5://u:p@h:1080"), "socks5h://u:p@h:1080");

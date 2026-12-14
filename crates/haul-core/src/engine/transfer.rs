@@ -92,6 +92,11 @@ enum Fail {
     Gone(String),
     /// The connection broke mid-transfer; worth resuming on the same mirror.
     Transient(String),
+    /// A minted link refused a resume (403/410 with bytes already held): its
+    /// expiry was checked per request and it ran out. The partial bytes stay,
+    /// the cached entry goes, and the next try re-resolves the source for a
+    /// fresh link (see `expired_link`).
+    Expired(String),
     /// The host refused one more download while `allowed` others from it ran.
     Busy {
         allowed: usize,
@@ -393,6 +398,23 @@ impl Engine {
                         it.wait_until(until, message, Trouble::Other);
                     }
                     self.hold_passes(&mut st, now);
+                }
+                Err(Fail::Expired(message)) => {
+                    // The minted link expired: forget the cached entry for
+                    // this source, so the retry re-resolves it for a fresh
+                    // link (see `expired_link`). A retry of the dead link
+                    // would only be refused again. The partial bytes stay;
+                    // the retry resumes from them.
+                    st.host(host).penalize(now);
+                    let it = st.items.get_mut(id).expect("exists");
+                    drop_used_pre(it, url);
+                    it.retries += 1;
+                    let wait = (2u64 << (it.retries - 1).min(5)).min(60);
+                    it.wait_until(
+                        now + Duration::from_secs(wait),
+                        format!("{host}: {message}"),
+                        Trouble::Other,
+                    );
                 }
                 Err(Fail::Transient(message))
                     if st
@@ -740,6 +762,17 @@ impl Engine {
             return Ok(Answer::Complete);
         }
         if status != 200 && status != 206 {
+            // A minted link that has run out: the host checks its expiry per
+            // request, so a resume after a pause can be refused (403 with an
+            // expired-link answer, or 410) though the same link served minutes
+            // ago. That is not a dead file: the partial bytes stay, the cached
+            // entry goes, and the next attempt re-resolves the source for a
+            // fresh link and resumes from them. Only a resume (bytes already
+            // held) reads this way; a fresh fetch refused so has no other
+            // meaning to fall back on.
+            if have > 0 && matches!(status, 403 | 410) {
+                return Err(expired_link(have, status));
+            }
             // Other downloads from the host under way: a refusal then means it
             // takes no more at once.
             // Counted on this exit: a host limits one address.
@@ -1241,6 +1274,16 @@ async fn lost_partial(part: &Path, have: u64, why: &str) -> Fail {
     ))
 }
 
+/// A minted link refused a resume (`403`/`410` with bytes already held): the
+/// link ran out, not the file. The partial bytes stay; `finish` drops the
+/// row's cached entry for the source, so the retry re-resolves it and resumes
+/// from a fresh link instead of asking the dead one again.
+fn expired_link(have: u64, status: u16) -> Fail {
+    Fail::Expired(format!(
+        "its link ran out (HTTP {status} after {have} bytes): getting a fresh one"
+    ))
+}
+
 /// The `len` bytes of the file at `path` from `from` on.
 async fn read_tail(path: &Path, from: u64, len: u64) -> std::io::Result<Vec<u8>> {
     let mut file = tokio::fs::File::open(path).await?;
@@ -1266,6 +1309,9 @@ fn log_outcome(id: &str, url: &str, result: &Result<Outcome, Fail>) {
         }
         Err(Fail::Transient(message)) => {
             tracing::warn!(item = id, url, "transfer broke: {message}")
+        }
+        Err(Fail::Expired(message)) => {
+            tracing::info!(item = id, url, "link expired, re-resolving: {message}")
         }
         Err(Fail::Busy { allowed, message }) => {
             tracing::info!(item = id, url, allowed, "host busy: {message}")

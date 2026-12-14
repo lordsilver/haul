@@ -127,13 +127,122 @@ pub(crate) async fn read_text_bounded(
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Seconds from `Retry-After`, or `default` when absent or a date, capped at 24h.
+/// Seconds from `Retry-After`: a count of seconds, or an HTTP date (RFC 9110
+/// allows both forms; a host naming a date used to get the fallback wait
+/// instead of the one it asked for). `default` when neither parses, capped
+/// at 24h.
 pub(crate) fn retry_after(headers: &HeaderMap, default: u64) -> u64 {
-    headers
-        .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+    let raw = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok());
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .or_else(|| raw.and_then(http_date_seconds))
         .unwrap_or(default)
         .min(MAX_RETRY_AFTER)
+}
+
+/// Seconds until the HTTP date `raw` names, or `None` when it is no date or
+/// already past: a past date asks for no wait, and the caller falls back.
+/// Only the IMF-fixdate form (`Wed, 21 Oct 2015 07:28:00 GMT`) is read — the
+/// form `Retry-After` dates take; the obsolete RFC 850/asctime forms are not.
+fn http_date_seconds(raw: &str) -> Option<u64> {
+    let at = parse_http_date(raw.trim())?;
+    let now = std::time::SystemTime::now();
+    Some(at.duration_since(now).ok()?.as_secs())
+}
+
+/// Parses an IMF-fixdate into a `SystemTime`, by calendar arithmetic (days
+/// since the epoch), so no date crate is needed for one header.
+fn parse_http_date(raw: &str) -> Option<std::time::SystemTime> {
+    // `Wdy, DD Mon YYYY HH:MM:SS GMT` — fixed positions, weekday skipped.
+    let b = raw.as_bytes();
+    if b.len() != 29
+        || &raw[25..] != " GMT"
+        || b[3] != b','
+        || b[4] != b' '
+        || b[7] != b' '
+        || b[11] != b' '
+        || b[16] != b' '
+        || b[19] != b':'
+        || b[22] != b':'
+    {
+        return None;
+    }
+    let digits = |lo: usize, hi: usize| raw[lo..hi].parse::<u32>().ok();
+    let day = digits(5, 7)?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == &raw[8..11])? as u32
+        + 1;
+    let year = digits(12, 16)? as i64;
+    let (hour, minute, second) = (digits(17, 19)?, digits(20, 22)?, digits(23, 25)?);
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day)?;
+    let since_epoch = days
+        .checked_mul(86_400)?
+        .checked_add((hour * 3600 + minute * 60 + second) as i64)?;
+    let epoch = std::time::SystemTime::UNIX_EPOCH;
+    if since_epoch >= 0 {
+        epoch.checked_add(std::time::Duration::from_secs(since_epoch as u64))
+    } else {
+        epoch.checked_sub(std::time::Duration::from_secs(since_epoch.unsigned_abs()))
+    }
+}
+
+/// An IMF-fixdate for `at`, for tests that build a future `Retry-After`. The
+/// inverse of [`parse_http_date`], by the same civil arithmetic.
+#[cfg(test)]
+pub(crate) fn http_date_text(at: std::time::SystemTime) -> String {
+    let since = at
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = (since / 86_400) as i64;
+    let secs = since % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    // 1970-01-01 was a Thursday; index 0 is Sunday.
+    let weekday = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][((days + 4).rem_euclid(7)) as usize];
+    let month_name = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        [(month - 1) as usize];
+    format!(
+        "{weekday}, {day:02} {month_name} {year:04} {:02}:{:02}:{:02} GMT",
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// The civil date `days` days from 1970-01-01 (the inverse of
+/// [`days_from_civil`]).
+#[cfg(test)]
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+/// Days from 1970-01-01 to `year`-`month`-`day` (Howard Hinnant's algorithm),
+/// or `None` for a month/day the calendar has no such date in.
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    if !(1..=12).contains(&month) || day == 0 || day > 31 {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = ((month + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
 
 /// A 429 from `host` as the wait it asks for, checked *before* Cloudflare's
