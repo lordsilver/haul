@@ -1,0 +1,57 @@
+{
+  "edge": {
+    "cold_ms": 231,
+    "rss_mb": 159,
+    "geometry": "pass x=99 w=120",
+    "timer": "pass",
+    "iframe-postMessage": "pass got=from-frame",
+    "fixture:anchor": "pass",
+    "fixture:icon-popup": "pass",
+    "fixture:late-section": "pass",
+    "fixture:batches": "pass",
+    "isolated-world": "pass marker=undefined",
+    "fetch-fail-nav": "pass mode=failed alive=true"
+  },
+  "obs": {
+    "cold_ms": 93,
+    "rss_mb": 42,
+    "geometry": "pass x=99 w=120",
+    "timer": "pass",
+    "iframe-postMessage": "pass got=from-frame",
+    "fixture:anchor": "pass",
+    "fixture:icon-popup": "pass",
+    "fixture:late-section": "pass",
+    "fixture:batches": "pass",
+    "isolated-world": "FAIL marker=string",
+    "fetch-fail-nav": "pass mode=failed alive=true"
+  },
+  "obs-no-render": {
+    "cold_ms": 65,
+    "rss_mb": 37,
+    "geometry": "FAIL x=890 w=100",
+    "timer": "pass",
+    "iframe-postMessage": "pass got=from-frame",
+    "fixture:anchor": "pass",
+    "fixture:icon-popup": "pass",
+    "fixture:late-section": "pass",
+    "fixture:batches": "pass",
+    "isolated-world": "FAIL marker=string",
+    "fetch-fail-nav": "pass mode=failed alive=true"
+  },
+  "obs-stealth": {
+    "cold_ms": 69,
+    "rss_mb": 42,
+    "geometry": "pass x=99 w=120",
+    "timer": "pass",
+    "iframe-postMessage": "pass got=from-frame",
+    "fixture:anchor": "pass",
+    "fixture:icon-popup": "pass",
+    "fixture:late-section": "pass",
+    "fixture:batches": "pass",
+    "isolated-world": "FAIL marker=string",
+    "fetch-fail-nav": "pass mode=failed alive=true"
+  },
+  "camoufox": {
+    "error": "browser.newContext: Protocol error (Browser.setDownloadOptions) — with and without acceptDownloads"
+  }
+}

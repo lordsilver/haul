@@ -78,3 +78,25 @@ Lightpanda and Samurai were not run: no native Windows binaries in the releases 
 ## What did ship from this work
 
 Haul now retries its first local DevTools connection sooner. Six runs of the simple-link case (each with its own calibration launch) went from a rounded median of 0.6 s to 0.5 s ([bench-cold](logs/bench-cold-0.log), [bench-quick](logs/bench-quick-0.log)). Edge ([log](logs/quickedge.log)) and Chrome ([log](logs/quickchrome.log)) passed all 23 regular scenarios. No browser engine or driver was added to the release.
+
+## Retest, 14 December 2026 (probe-engines.cjs)
+
+Same fixtures, one uniform CDP path (Puppeteer) for Edge and the three Obscura v0.2.9 Windows builds, probing what Haul's driver needs: real geometry, timers, iframe postMessage, Haul's handoff + `WALK_STEPS` against four suite fixtures, `Page.createIsolatedWorld` isolation, and the `Fetch.failRequest` navigation guard. Raw output: `probe-results.json`.
+
+| Engine | Cold | RSS | Geometry | Fixtures (4) | Fetch guard | Isolated world |
+| --- | ---: | ---: | --- | --- | --- | --- |
+| Edge (Playwright launch path in Dec trial; Puppeteer here) | 231 ms | 159 MB | pass | 4/4 | pass | **pass** |
+| Obscura | 93 ms | 42 MB | pass | 4/4 | pass | **FAIL** (page marker visible) |
+| Obscura no-render | 65 ms | 37 MB | FAIL (no layout) | 4/4 | pass | **FAIL** |
+| Obscura stealth | 69 ms | 42 MB | pass | 4/4 | pass | **FAIL** |
+
+The isolation gap from December is unchanged in v0.2.9, stealth build included: a marker the page sets is readable from Haul's separate world, which is the one property the walk's Cloudflare-facing design rests on (decisions.md, "Pages on other sites are walked"). Speed and memory advantages are real (2.5–3.5× cold, ~4× RSS) and the stealth build adds a BoringSSL transport identity, but neither addresses the blocker. **Obscura remains a trial candidate for simple listings only, not a pass engine.**
+
+### The other candidates from the catalogs
+
+- **Kitesurf** (Cloudflare, Blitz+Stylo·Boa): not a candidate. It is an experimental engine that runs on Cloudflare Workers (`workerd`, Dynamic Workers — Workers Paid), built with Bazel; there are no releases to download, and its README warns that local runs execute page JavaScript outside a hardened sandbox and must not open untrusted sites. Haul's job is opening untrusted shortener/ad pages from a desktop binary.
+- **Camoufox** (patched Firefox): not a candidate for this driver. Haul's Rust driver speaks CDP only — `Fetch.enable` navigation guarding, `Page.createIsolatedWorld`, `Browser.setDownloadBehavior`/`downloadWillBegin` file handoff — and Firefox-family engines offer BiDi/Juggler instead. Empirically here: Playwright could not create a context at all (`Browser.setDownloadOptions` protocol error, with and without downloads enabled), so even the capability probe could not load a page. Adopting it means a second driver stack, for an engine whose stealth premise (per-launch fingerprints) Haul's per-site profiles on stock Chromium already cover.
+- **CloakBrowser** (patched Chromium): disqualified on licensing, not capability. Every launch requires a license key (free tier: one concurrent session via email signup), and the binary's license forbids redistribution (OEM/SaaS terms) — Haul bundles its pass browser beside the executable. It was also already measured in the earlier trials (decisions.md, "Which browser passes those pages"): 6/6 silent Turnstile passes, identical to Edge, at 562 MB that Haul would have to ship or download. Nothing to retest without a key, and nothing shippable with one.
+- **Lightpanda / Samurai**: still no Windows builds in their releases at retest (Linux/macOS only), and no Docker/WSL on the test machine. Unchanged from December.
+
+**Conclusion unchanged:** Edge/Chrome (system) and the bundled pinned ungoogled-chromium remain the pass engines. Obscura's speedups apply to pages whose scripts barely wait — exactly the pages Haul's current paths already clear in seconds — while its isolation gap sits on the one invariant the walk cannot give up.
