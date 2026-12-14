@@ -5,7 +5,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use super::{Engine, State, pages::takes_clearance};
@@ -33,6 +33,9 @@ pub struct PassPlan {
     pub waiting_on_budget: bool,
     /// At least one row is waiting on a page pass or lookup.
     pub has_waiting: bool,
+    /// When no pass is runnable now, how long until a cooldown-held pass or
+    /// timed lookup becomes eligible again.
+    pub recheck_after: Option<Duration>,
 }
 
 /// A page passed during its row's current wait, and whether the pass was to
@@ -150,12 +153,68 @@ impl Engine {
             self.touch(&mut st);
         }
         let has_waiting = !waiting.is_empty();
+        let recheck_after = if has_waiting {
+            None
+        } else {
+            self.next_deferred_pass(&st, now)
+        };
         PassPlan {
             abandon,
             start,
             waiting_on_budget,
             has_waiting,
+            recheck_after,
         }
+    }
+
+    /// Earliest remaining wait for a pass or lookup currently deferred by a
+    /// host cooldown or a future [`crate::item::Fate`] retry timestamp.
+    fn next_deferred_pass(&self, st: &State, now: Instant) -> Option<Duration> {
+        if st.draining.is_some() {
+            return None;
+        }
+        let cfg = self.cfg();
+        let unix_now = crate::logging::unix_now();
+        let mut soonest: Option<Duration> = None;
+        let mut consider = |wait: Duration| {
+            soonest = Some(soonest.map_or(wait, |cur| cur.min(wait)));
+        };
+        for it in st.items.values() {
+            if it.status == Status::Captcha {
+                for m in &it.mirrors {
+                    if it.manual_urls.contains(m.as_str())
+                        && st.passes(m)
+                        && let Some(until) = self.pass_held_until(st, m, now)
+                    {
+                        consider(until.saturating_duration_since(now));
+                    }
+                }
+            }
+            if self.looks_up(it) {
+                for m in &it.mirrors {
+                    if !st.passes(m)
+                        || it.failed.contains(m.as_str())
+                        || it.looked.contains(m.as_str())
+                        || cfg.is_disabled(&m.host)
+                    {
+                        continue;
+                    }
+                    if let Some(until) = self.pass_held_until(st, m, now) {
+                        consider(until.saturating_duration_since(now));
+                    }
+                    if let Some(fate) = it.fates.get(m.as_str())
+                        && !fate.due(unix_now)
+                    {
+                        let due_at = match *fate {
+                            crate::item::Fate::ToldNothing { next, .. } => next,
+                            crate::item::Fate::Limited { until } => until,
+                        };
+                        consider(Duration::from_secs(due_at.saturating_sub(unix_now).max(1)));
+                    }
+                }
+            }
+        }
+        soonest
     }
 
     /// The downloads, then the wrappers, waiting for a person: those under

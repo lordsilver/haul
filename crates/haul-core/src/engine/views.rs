@@ -443,7 +443,7 @@ pub(super) fn archives(
             .find(|s| parts.iter().any(|p| p.status == *s))
             .unwrap_or(RowState::Queued);
         let complete = parts.iter().all(|p| p.status == RowState::Done);
-        let size: u64 = parts.iter().map(|p| p.size).sum();
+        let size: u64 = parts.iter().map(|p| p.size).fold(0u64, u64::saturating_add);
         let done: u64 = parts
             .iter()
             .map(|p| {
@@ -453,7 +453,7 @@ pub(super) fn archives(
                     p.done.min(if p.size > 0 { p.size } else { p.done })
                 }
             })
-            .sum();
+            .fold(0u64, u64::saturating_add);
         let sized = parts
             .iter()
             .all(|p| p.size > 0 || p.status == RowState::Done);
@@ -891,8 +891,10 @@ pub(super) fn counts(
         if !i.tentative {
             all += 1;
             match i.status {
-                RowState::Downloading | RowState::Resolving => downloading += 1,
-                RowState::Queued | RowState::Waiting | RowState::Checking => waiting += 1,
+                RowState::Downloading => downloading += 1,
+                RowState::Queued | RowState::Waiting | RowState::Checking | RowState::Resolving => {
+                    waiting += 1
+                }
                 _ => {}
             }
             if i.status == RowState::Checking {
@@ -920,7 +922,7 @@ pub(super) fn counts(
         match i.list {
             Some(List::Active) => {
                 active += 1;
-                left += i.size.saturating_sub(i.done);
+                left = left.saturating_add(i.size.saturating_sub(i.done));
             }
             Some(List::Attention) => attention += 1,
             Some(List::Failed) => failed += 1,

@@ -302,12 +302,23 @@ impl Rotating {
 /// `haul.log` becomes `haul.1.log`, `haul.1.log` becomes `haul.2.log`…, and
 /// the oldest beyond [`KEEP`] goes. Returns whether `path` was moved aside.
 fn rotate_files(path: &Path) -> bool {
+    // Move `path` aside first: if another process holds it open (Windows),
+    // return early without deleting or shifting existing rotated logs.
+    let staging = path.with_extension("rotating.log");
+    let _ = std::fs::remove_file(&staging);
+    if std::fs::rename(path, &staging).is_err() {
+        return false;
+    }
     let numbered = |n: usize| path.with_extension(format!("{n}.log"));
     let _ = std::fs::remove_file(numbered(KEEP));
     for n in (1..KEEP).rev() {
         let _ = std::fs::rename(numbered(n), numbered(n + 1));
     }
-    std::fs::rename(path, numbered(1)).is_ok()
+    if std::fs::rename(&staging, numbered(1)).is_err() {
+        let _ = std::fs::rename(&staging, path);
+        return false;
+    }
+    true
 }
 
 impl Write for Rotating {
@@ -562,6 +573,12 @@ mod tests {
         w.write_all(b"next\n").unwrap();
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "next\n");
         assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "line\n");
+
+        // When the active log cannot be moved aside, older rotated logs remain intact.
+        std::fs::remove_file(&log).unwrap();
+        assert!(!rotate_files(&log));
+        assert_eq!(std::fs::read_to_string(&kept[0]).unwrap(), "line\n");
+        assert_eq!(older(dir.path()).len(), KEEP);
     }
 
     /// Past the limit, the downloads written to longest ago go, and one

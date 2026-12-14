@@ -3413,8 +3413,9 @@ impl Engine {
             .filter(|it| it.wrapper && friction::release_of(&st.items, &it.id) == root)
             .map(|it| it.id.clone())
             .collect();
-        for w in &ids {
-            if let Some(it) = st.items.get_mut(w)
+        let mut reset = Vec::new();
+        for w in ids {
+            if let Some(it) = st.items.get_mut(&w)
                 && !it.running()
             {
                 tracing::info!(item = %w, "read again by the person");
@@ -3427,10 +3428,12 @@ impl Engine {
                 it.page_tried.clear();
                 it.reset_retries();
                 it.failed.clear();
+                it.gone.clear();
                 it.not_before = None;
+                reset.push(w);
             }
         }
-        ids
+        reset
     }
 
     /// Takes a wrapper off the list with the files it added that never
@@ -3537,15 +3540,31 @@ impl Engine {
                     it.page_tried.remove(m);
                     it.looked.remove(m);
                     it.fates.remove(m);
+                    it.slow_on.remove(m);
+                    if it.back_to.as_deref() == Some(m.as_str()) {
+                        it.back_to = None;
+                    }
                     if it.pre_for.as_deref() == Some(m.as_str()) {
                         it.pre = None;
                         it.pre_for = None;
                         it.manual = false;
                     }
                 }
-                it.slow_on.remove(host);
                 if it.prefer.as_deref() == Some(host) {
                     it.prefer = None;
+                }
+                if !it.running() {
+                    if it.status == Status::Captcha && it.manual_urls.is_empty() {
+                        it.status = if it.unstarted {
+                            Status::Paused
+                        } else {
+                            Status::Queued
+                        };
+                        it.clear_error();
+                    } else if it.status == Status::Waiting {
+                        it.not_before = None;
+                        it.status = Status::Queued;
+                    }
                 }
             }
             self.remove_rows(&mut st, &gone);
@@ -3574,6 +3593,7 @@ impl Engine {
             .map(|i| i.id.clone())
             .collect();
         self.remove_rows(&mut st, &gone);
+        drop_spent_wrappers(&mut st.items);
         self.touch(&mut st);
         drop(st);
         self.discard_parts(gone);
@@ -3883,6 +3903,7 @@ fn mark_unwrapped(
     row.manual_urls.clear();
     row.page_tried.clear();
     row.failed.clear();
+    row.gone.clear();
     row.not_before = None;
 }
 

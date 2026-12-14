@@ -150,19 +150,16 @@ impl Stay {
                 // A site this very window keeps trying to reach within
                 // `WITHIN` (3 refusals) is part of the host's flow, not an ad.
                 let now = Instant::now();
-                if let Some((at, times)) = self.sent_from.get_mut(&site) {
-                    if now.duration_since(*at) > WITHIN {
-                        (*at, *times) = (now, 1);
-                    } else if *times >= TIMES {
-                        tracing::info!(
-                            "{site} keeps coming back: taken as part of the host's pages"
-                        );
-                        ads().remove(&site);
-                        self.sites.insert(site);
-                        return Go::Let;
-                    } else {
-                        *times += 1;
-                    }
+                let (at, times) = self.sent_from.entry(site.clone()).or_insert((now, 0));
+                if now.duration_since(*at) > WITHIN {
+                    (*at, *times) = (now, 1);
+                } else if *times >= TIMES {
+                    tracing::info!("{site} keeps coming back: taken as part of the host's pages");
+                    ads().remove(&site);
+                    self.sites.insert(site);
+                    return Go::Let;
+                } else {
+                    *times += 1;
                 }
                 Go::Ad
             }
@@ -423,5 +420,16 @@ mod tests {
             }
         );
         assert_eq!(stay.open_now(now), None, "taken by the sending back");
+    }
+
+    #[test]
+    fn a_site_marked_as_ad_can_still_be_promoted_in_a_new_window() {
+        let site_url = "https://promoted-flow.example/step";
+        ads().insert("promoted-flow.example".into());
+        let mut stay = Stay::new(PAGE, Keep::Host);
+        for _ in 0..TIMES {
+            assert_eq!(stay.navigating(site_url), Go::Ad);
+        }
+        assert_eq!(stay.navigating(site_url), Go::Let);
     }
 }

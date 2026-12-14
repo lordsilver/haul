@@ -852,7 +852,7 @@ pub(super) fn card_of_release(
         .iter()
         .filter_map(|id| st.items.get(*id))
         .map(|it| it.size)
-        .sum();
+        .fold(0u64, u64::saturating_add);
     let summary = views::CardSummary {
         parts,
         files: ids.len(),

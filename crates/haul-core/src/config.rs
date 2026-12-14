@@ -438,7 +438,7 @@ fn advance_multiline(line: &str, state: &mut Option<&'static str>) {
                 i += 2;
                 continue;
             }
-            if line[i..].starts_with(delim) {
+            if bytes[i..].starts_with(delim.as_bytes()) {
                 *state = None;
                 i += 3;
                 continue;
@@ -448,12 +448,12 @@ fn advance_multiline(line: &str, state: &mut Option<&'static str>) {
             if bytes[i] == b'#' {
                 break;
             }
-            if line[i..].starts_with("\"\"\"") {
+            if bytes[i..].starts_with(b"\"\"\"") {
                 *state = Some("\"\"\"");
                 i += 3;
                 continue;
             }
-            if line[i..].starts_with("'''") {
+            if bytes[i..].starts_with(b"'''") {
                 *state = Some("'''");
                 i += 3;
                 continue;
@@ -1101,5 +1101,19 @@ mod tests {
                 .contains("theme = \"light\""),
             "never overwritten"
         );
+
+        // Multiline strings with non-ASCII UTF-8 and a leading UTF-8 BOM do
+        // not panic when rewriting commented keys.
+        let utf8 = dir.path().join("utf8.toml");
+        std::fs::write(
+            &utf8,
+            "\u{FEFF}download_dir = '''C:\\Users\\Jos\u{00E9}\\Downloads'''\n\
+             archive_passwords = [\"\"\"caf\u{00E9}\"\"\"]\n\
+             # theme = \"system\"\n",
+        )
+        .unwrap();
+        write_key(&utf8, &["theme"], Some("dark".into())).unwrap();
+        let rewritten = std::fs::read_to_string(&utf8).unwrap();
+        assert!(rewritten.contains("theme = \"dark\""), "{rewritten}");
     }
 }

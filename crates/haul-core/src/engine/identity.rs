@@ -96,9 +96,12 @@ pub(crate) fn resolve(
         .filter(|parts| parts.len() >= 2)
         .map(|mut parts| {
             parts.sort_by_key(|(p, r)| (p.number, r.id));
+            let found: Vec<PartName> = parts.iter().map(|(p, _)| p.clone()).collect();
+            let unique: BTreeSet<u32> = found.iter().map(|p| p.number).collect();
+            let part_count = (unique.len() + crate::parts::missing(&found).len()) as u32;
             Set {
                 name: parts[0].0.archive.clone(),
-                parts: parts.iter().map(|(p, _)| p.number).max().unwrap_or(0),
+                parts: part_count,
                 ids: parts.iter().map(|(_, r)| r.id.to_string()).collect(),
                 hosts: parts
                     .iter()
@@ -232,5 +235,24 @@ mod tests {
             r.reverse();
             assert_eq!(resolve(&r, |_| None, |_| true), first);
         }
+    }
+
+    #[test]
+    fn split_zip_and_old_rar_count_actual_parts() {
+        let zip_rows = vec![
+            row("z1", "Example.z01", "pixeldrain.com", true),
+            row("z2", "Example.zip", "pixeldrain.com", true),
+        ];
+        let plan = resolve(&zip_rows, |_| None, |_| true);
+        assert_eq!(plan.sets.len(), 1);
+        assert_eq!(plan.sets[0].parts, 2);
+
+        let rar_rows = vec![
+            row("r1", "Example.rar", "pixeldrain.com", true),
+            row("r2", "Example.r00", "pixeldrain.com", true),
+        ];
+        let plan = resolve(&rar_rows, |_| None, |_| true);
+        assert_eq!(plan.sets.len(), 1);
+        assert_eq!(plan.sets[0].parts, 2);
     }
 }

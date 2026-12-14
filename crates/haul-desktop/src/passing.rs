@@ -47,6 +47,11 @@ pub fn spawn(engine: Engine, browser: Arc<Browser>) {
                     changed = changes.changed() => if changed.is_err() { return },
                     () = tokio::time::sleep(Duration::from_secs(5)) => {}
                 }
+            } else if let Some(wait) = plan.recheck_after {
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return },
+                    () = tokio::time::sleep(wait.max(Duration::from_millis(50))) => {}
+                }
             } else if changes.changed().await.is_err() {
                 return;
             }

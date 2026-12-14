@@ -221,7 +221,7 @@ impl Engine {
                         it.exit = Some(exit);
                         it.url = Some(url.clone());
                         running += 1;
-                        busy += size;
+                        busy = busy.saturating_add(size);
                         changed = true;
                         tokio::spawn(self.clone().work(id, url, host, exit, cancel));
                     }
@@ -500,7 +500,7 @@ impl Engine {
             return None;
         }
         preferred.sort_by_key(|(rank, _)| *rank);
-        for (rank, m) in preferred {
+        for &(rank, m) in &preferred {
             if pass_rank.is_some_and(|page| page < rank) {
                 break;
             }
@@ -508,7 +508,7 @@ impl Engine {
                 return Some(Some((m.url.clone(), exit)));
             }
         }
-        if pass_rank.is_some()
+        if pass_rank.is_some_and(|page| preferred.first().is_none_or(|(rank, _)| page < *rank))
             && let Some(it) = st.items.get_mut(id)
         {
             // Shown as passing until its page's turn comes.
