@@ -295,7 +295,7 @@ export const StatusBar = memo(function StatusBar({ state: s }: { state: State | 
         <span className={item}>
           <LoaderCircle aria-hidden className="size-3.5 animate-spin" />
           {passing.queued
-            ? `${plural(passing.queued, 'page')} waiting for Haul's browser`
+            ? `${plural(passing.queued, 'page')} waiting for Haul's browser${passing.oldest_wait_secs >= 60 ? ` (oldest ${roughly(passing.oldest_wait_secs)})` : ''}`
             : `Haul's browser is reading ${plural(passing.now, 'page')}`}
         </span>
       ) : null}

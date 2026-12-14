@@ -290,8 +290,10 @@ pub(super) fn headless() -> bool {
 /// site before being closed gently.
 const WARM_IDLE: Duration = Duration::from_secs(120);
 
-/// Maximum number of idle warm browsers kept parked across sites at once.
-const MAX_WARM_BROWSERS: usize = 3;
+/// Maximum number of idle warm browsers kept parked across sites at once:
+/// one per pass lane ([`haul_core::Engine::plan_passes`]'s bound), so a
+/// burst does not cold-launch what six lanes could keep warm (issue #83).
+const MAX_WARM_BROWSERS: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PoolKey {

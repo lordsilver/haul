@@ -3,4 +3,9 @@
 /**
  * Pages Haul's browser passes now, and pages waiting for it.
  */
-export type Passing = { now: number, queued: number, };
+export type Passing = { now: number, queued: number, 
+/**
+ * Seconds the longest-waiting queued page has waited, 0 when none
+ * waits: a backlog draining reads apart from one stuck (issue #83).
+ */
+oldest_wait_secs: number, };

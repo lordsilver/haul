@@ -5,7 +5,7 @@
 //! is made of. Worked out here once per snapshot, so the pages only lay it
 //! out and every rule is tested with the engine.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use serde::Serialize;
 
@@ -867,6 +867,9 @@ pub struct HostParts {
 pub struct Passing {
     pub now: usize,
     pub queued: usize,
+    /// Seconds the longest-waiting queued page has waited, 0 when none
+    /// waits: a backlog draining reads apart from one stuck (issue #83).
+    pub oldest_wait_secs: u64,
 }
 
 /// The counts the navigation pane and the status bar show.
@@ -915,6 +918,7 @@ pub(super) fn counts(
     wrappers: &[WrapperView],
     cards: &[WrapperCard],
     paused: bool,
+    oldest_pass_wait: Duration,
 ) -> Counts {
     let mut all = 0usize;
     let mut active = 0usize;
@@ -1033,6 +1037,7 @@ pub(super) fn counts(
         passing: Passing {
             now: passing_now,
             queued: passing_queued,
+            oldest_wait_secs: oldest_pass_wait.as_secs(),
         },
         checking,
         need_you,
@@ -1631,7 +1636,7 @@ mod tests {
         assert_eq!(cards[1].ids, ["w3"], "a failed one keeps its own");
         assert_eq!(cards[2].name, "https://w.example/w4");
 
-        let c = counts(&items, &wrappers, &cards, false);
+        let c = counts(&items, &wrappers, &cards, false, Duration::ZERO);
         assert_eq!((c.all, c.active, c.paused, c.done), (3, 1, 1, 1));
         assert_eq!((c.wrappers, c.wrappers_alert), (3, Some(Alert::Critical)));
         assert!(!c.held);
@@ -1640,7 +1645,7 @@ mod tests {
             "the queued file; paused and done ones wait for nothing"
         );
         assert!(
-            counts(&items, &wrappers, &cards, true).held,
+            counts(&items, &wrappers, &cards, true, Duration::ZERO).held,
             "a pause that holds one back"
         );
     }
@@ -1655,11 +1660,21 @@ mod tests {
         ];
         let mut items = vec![item("page", "passing"), item("q", "queued")];
         super::items(&mut items, &[host("a.example")], &wrappers, false);
-        let c = counts(&items, &wrappers, &wrapper_cards(&wrappers, &items), false);
+        let c = counts(
+            &items,
+            &wrappers,
+            &wrapper_cards(&wrappers, &items),
+            false,
+            Duration::ZERO,
+        );
         assert_eq!(c.reading, 1, "the wrapper being opened");
         assert_eq!(
             c.passing,
-            Passing { now: 2, queued: 0 },
+            Passing {
+                now: 2,
+                queued: 0,
+                oldest_wait_secs: 0,
+            },
             "a wrapper and a download's page, out of sight"
         );
         assert_eq!(c.need_you, 1, "the wrapper that asks");
@@ -1671,7 +1686,7 @@ mod tests {
             it
         });
         super::items(&mut items, &[host("a.example")], &[], false);
-        let c = counts(&items, &[], &[], false);
+        let c = counts(&items, &[], &[], false, Duration::ZERO);
         assert_eq!(c.reading, 1, "the queued page");
         assert_eq!(c.passing.now, 1, "the one passing");
         assert_eq!((c.all, c.need_you), (0, 0));
@@ -1693,7 +1708,7 @@ mod tests {
         assert_eq!(cards.len(), 1, "the paste is on its page's card");
         assert_eq!((cards[0].status.as_str(), cards[0].empty), ("done", 1));
         assert_eq!(cards[0].error_shown, "");
-        let c = counts(&items, &wrappers, &cards, false);
+        let c = counts(&items, &wrappers, &cards, false, Duration::ZERO);
         assert_eq!(c.wrappers_alert, None, "nothing failed that matters");
 
         // Only pastes that list nothing: the page found no files.
@@ -1704,7 +1719,7 @@ mod tests {
         let cards = wrapper_cards(&wrappers, &[]);
         assert_eq!((cards[0].status.as_str(), cards[0].empty), ("error", 0));
         assert_eq!(
-            counts(&[], &wrappers, &cards, false).wrappers_alert,
+            counts(&[], &wrappers, &cards, false, Duration::ZERO).wrappers_alert,
             Some(Alert::Critical)
         );
     }
@@ -1734,7 +1749,7 @@ mod tests {
         );
         assert!(card.open_id.starts_with("container"), "{}", card.open_id);
         assert_eq!(
-            counts(&[], &wrappers, &cards, false).wrappers_alert,
+            counts(&[], &wrappers, &cards, false, Duration::ZERO).wrappers_alert,
             Some(Alert::Attention)
         );
     }
@@ -1757,7 +1772,13 @@ mod tests {
             item("pasted", "paused"),
         ];
         super::items(&mut items, &[host("a.example")], &wrappers, false);
-        let c = counts(&items, &wrappers, &wrapper_cards(&wrappers, &items), false);
+        let c = counts(
+            &items,
+            &wrappers,
+            &wrapper_cards(&wrappers, &items),
+            false,
+            Duration::ZERO,
+        );
         assert_eq!(c.ready, 2, "a wrapper's files nobody started");
     }
 

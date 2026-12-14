@@ -59,8 +59,13 @@ struct Waiting {
     lookup: bool,
 }
 
-/// Pages passed out of sight at once, each on a site of its own.
-pub const PASSES_AT_ONCE: usize = 3;
+/// Pages passed out of sight at once, each on a site of its own. The
+/// per-site rule below is the one Cloudflare reads (two of one site at
+/// once got its person asked); the count itself is only a memory bound,
+/// measured at ~200 MB a browser with a walk idle between its steps:
+/// a burst of releases once queued 19 deep behind three, waits of
+/// 50–116 s before a walk even started (issue #83).
+pub const PASSES_AT_ONCE: usize = 6;
 
 impl Engine {
     /// The browser's next step. A pass that fails to start should be told
