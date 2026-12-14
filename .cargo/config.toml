@@ -3,3 +3,9 @@
 [env]
 TS_RS_EXPORT_DIR = { value = "crates/haul-web/ui/src/lib/bindings", relative = true }
 TS_RS_LARGE_INT = "number"
+
+# rusty_v8.lib embeds /DEFAULTLIB:libcmt.lib (static CRT); against rustc's
+# dynamic CRT on MSVC that trips LNK4098 at link. Allow only that lint,
+# on MSVC targets only, so other warnings stay denied in CI.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-A", "linker_messages"]

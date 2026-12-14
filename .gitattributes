@@ -1,4 +1,8 @@
 # Built and generated: review their sources instead.
 crates/haul-web/ui/dist/** linguist-generated=true
+# Vite emits LF; pin it so a Windows checkout (autocrlf) cannot reintroduce
+# CRLF into the committed build and fail the Web UI CI check.
+crates/haul-web/ui/dist/** text eol=lf
+crates/haul-web/ui/dist/assets/*.woff2 binary
 crates/haul-web/ui/src/lib/bindings/** linguist-generated=true
 crates/haul-web/ui/pnpm-lock.yaml linguist-generated=true
