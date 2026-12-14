@@ -446,17 +446,17 @@ impl Engine {
         let looked_up = limited_lookup || self.looked_up_nothing(id);
         let mut st = self.lock();
         let now = Instant::now();
+        let said = seconds.map(|s| Duration::from_secs(s).min(PAGE_LIMIT_AT_MOST));
         if limited_lookup {
             tracing::info!(item = %id, "page later, looked up again after the host's wait: {reason}");
             st.budgets.of(&hosts::host_of(page), now).limited(now);
-            let until = crate::logging::unix_now() + seconds.unwrap_or(0);
+            let until = crate::logging::unix_now().saturating_add(said.map_or(0, |d| d.as_secs()));
             if let Some(it) = st.items.get_mut(id) {
                 it.fates.insert(page.to_string(), Fate::Limited { until });
             }
             st.tried
                 .retain(|(row, passed, _)| !(row == id && passed == page));
         }
-        let said = seconds.map(|s| Duration::from_secs(s).min(PAGE_LIMIT_AT_MOST));
         if let Some(wait) = said {
             let host = hosts::host_of(page);
             // The way out the page's pass took, and the next one's.
@@ -911,6 +911,8 @@ impl Engine {
             let at = st.items.get_index_of(id).map_or(st.items.len(), |i| i + 1);
             self.insert_row(&mut st, at, file);
             self.touch(&mut st);
+            drop(st);
+            self.settle_parts();
             return Ok(());
         }
         if it.name.is_none() && !deferred {

@@ -701,12 +701,34 @@ impl Engine {
         if folder == self.download_dir() {
             return;
         }
+        struct MovingGuard(Engine);
+        impl Drop for MovingGuard {
+            fn drop(&mut self) {
+                let mut st = self.0.lock();
+                st.moving = false;
+                self.0.touch(&mut st);
+                drop(st);
+                self.0.0.wake.notify_one();
+            }
+        }
         {
             let mut st = self.lock();
             st.moving = true;
             self.touch(&mut st);
         }
+        let _guard = MovingGuard(self.clone());
         self.stop_all(Duration::from_secs(10)).await;
+        let still_running = self.lock().items.values().any(Item::running);
+        if still_running {
+            let old = self.download_dir();
+            tracing::error!("moving partial downloads: transfers did not stop in time");
+            self.set_config_error(Some(format!(
+                "the partial downloads could not move to {}: running downloads did not stop in time; downloads stay in {}",
+                folder.display(),
+                old.display()
+            )));
+            return;
+        }
         let from = self.download_dir().join(".partial");
         let to = folder.join(".partial");
         let moved = tokio::task::spawn_blocking(move || move_partials(&from, &to))
@@ -732,12 +754,6 @@ impl Engine {
                 )));
             }
         }
-        {
-            let mut st = self.lock();
-            st.moving = false;
-            self.touch(&mut st);
-        }
-        self.0.wake.notify_one();
     }
 
     /// Schedules the next automatic retry of a failed item, if any is left.

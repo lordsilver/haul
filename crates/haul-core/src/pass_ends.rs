@@ -222,7 +222,7 @@ impl Tries {
             *n += 1;
         }
         self.last = Some(how);
-        if self.browser == 0 && self.ended[0] <= AGAIN {
+        if self.browser == 0 && self.ended.first().copied().unwrap_or(u32::MAX) <= AGAIN {
             return Next::Again { browser: 0 };
         }
         if self.browser == 0 && self.browsers.len() > 1 {

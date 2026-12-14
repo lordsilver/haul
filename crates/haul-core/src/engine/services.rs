@@ -92,6 +92,7 @@ impl Engine {
     /// when the settings changed), and makes them exits when the pick
     /// changed.
     async fn refresh_services(&self) {
+        let _refresh = self.0.services_lock.lock().await;
         let cfg = self.cfg();
         let wanted =
             cfg.nordvpn_on && cfg.account("nordvpn_password").is_some() && cfg.nordvpn_servers > 0;
@@ -118,7 +119,7 @@ impl Engine {
                 }
             }
             let candidates = vpn::nordvpn_candidates(&cfg, &self.lock().services.nordvpn);
-            checked = Some(self.check_servers(candidates).await);
+            checked = Some(self.check_servers(&cfg, candidates).await);
         }
         let (picked, proxies) = {
             let mut st = self.lock();
@@ -167,8 +168,11 @@ impl Engine {
     /// through itself, a few at a time; and why there are fewer, when there
     /// are. Credentials turned away stop the checks: the servers asked for
     /// are kept as they are, with the error.
-    async fn check_servers(&self, candidates: Vec<Server>) -> (Vec<Server>, Option<String>) {
-        let cfg = self.cfg();
+    async fn check_servers(
+        &self,
+        cfg: &crate::Config,
+        candidates: Vec<Server>,
+    ) -> (Vec<Server>, Option<String>) {
         let want = cfg.nordvpn_servers.min(candidates.len());
         let mut picked: Vec<Server> = Vec::new();
         let mut down = 0;
@@ -180,7 +184,7 @@ impl Engine {
             }
             let mut checks = tokio::task::JoinSet::new();
             for (n, server) in batch.iter().enumerate() {
-                let proxy = vpn::nordvpn_proxies(&cfg, std::slice::from_ref(server)).remove(0);
+                let proxy = vpn::nordvpn_proxies(cfg, std::slice::from_ref(server)).remove(0);
                 let (api, agent) = (cfg.endpoints.nordvpn.clone(), crate::config::USER_AGENT);
                 checks.spawn(async move { (n, vpn::nordvpn_check(&api, &proxy, agent).await) });
             }
@@ -238,9 +242,10 @@ impl Engine {
                 last = Instant::now();
                 self.refresh_services().await;
             }
+            let wait = REFRESH.saturating_sub(last.elapsed());
             tokio::select! {
                 _ = self.0.shutdown.cancelled() => return,
-                _ = tokio::time::sleep(REFRESH) => {}
+                _ = tokio::time::sleep(wait) => {}
                 _ = changes.changed() => {}
             }
         }

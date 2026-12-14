@@ -301,35 +301,41 @@ impl Engine {
         if files.is_empty() {
             return true;
         }
-        // Each archive's parts, by number, and whether each is usable.
-        let mut sets: BTreeMap<String, BTreeMap<u32, bool>> = BTreeMap::new();
+        // Each archive's parts, grouped by `PartName::key()`, and whether each is usable.
+        let mut sets: BTreeMap<(crate::parts::Form, String), Vec<(PartName, bool)>> =
+            BTreeMap::new();
         let mut singles = Vec::new();
         for f in &files {
+            let ok = usable(f, "");
             match f.name.as_deref().and_then(PartName::parse) {
                 Some(p) => {
-                    let ok = sets
-                        .entry(p.archive)
-                        .or_default()
-                        .entry(p.number)
-                        .or_default();
-                    *ok |= usable(f, "");
+                    let parts = sets.entry(p.key()).or_default();
+                    if let Some((_, prev)) = parts.iter_mut().find(|(x, _)| x.number == p.number) {
+                        *prev |= ok;
+                    } else {
+                        parts.push((p, ok));
+                    }
                 }
-                None => singles.push(usable(f, "")),
+                None => singles.push(ok),
             }
         }
-        if sets.is_empty() {
+        // A single `.rar` or `.zip` is a standalone file, not a multi-part archive.
+        let mut archives = Vec::new();
+        for (_, parts) in sets {
+            if parts.len() == 1 {
+                singles.push(parts[0].1);
+            } else {
+                archives.push(parts);
+            }
+        }
+        if archives.is_empty() {
             return !singles.iter().all(|ok| *ok);
         }
-        let whole = |parts: &BTreeMap<u32, bool>| {
-            let last = parts
-                .keys()
-                .copied()
-                .filter(|n| *n != u32::MAX)
-                .max()
-                .unwrap_or(0);
-            (1..=last).all(|n| parts.get(&n) == Some(&true)) && parts.values().all(|ok| *ok)
+        let whole = |parts: &[(PartName, bool)]| {
+            let names: Vec<PartName> = parts.iter().map(|(p, _)| p.clone()).collect();
+            crate::parts::missing(&names).is_empty() && parts.iter().all(|(_, ok)| *ok)
         };
-        !sets.values().any(whole)
+        !archives.iter().any(|p| whole(p))
     }
 }
 

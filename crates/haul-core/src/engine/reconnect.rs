@@ -85,16 +85,39 @@ pub struct ReconnectView {
 }
 
 /// Lets the line go again however a redial ends, a panic included.
-struct LineHeld(Engine);
+struct LineHeld {
+    engine: Engine,
+    released: bool,
+}
+
+impl LineHeld {
+    fn new(engine: Engine) -> Self {
+        Self {
+            engine,
+            released: false,
+        }
+    }
+
+    /// Releases the hold under an already-acquired state lock so callers can
+    /// clear old-IP cooldowns/lanes before the scheduler is woken.
+    fn release(mut self, st: &mut super::State) {
+        st.reconnecting = false;
+        st.reconnects.busy = false;
+        self.released = true;
+    }
+}
 
 impl Drop for LineHeld {
     fn drop(&mut self) {
-        let mut st = self.0.lock();
+        if self.released {
+            return;
+        }
+        let mut st = self.engine.lock();
         st.reconnecting = false;
         st.reconnects.busy = false;
-        self.0.touch(&mut st);
+        self.engine.touch(&mut st);
         drop(st);
-        self.0.0.wake.notify_one();
+        self.engine.0.wake.notify_one();
     }
 }
 
@@ -190,11 +213,10 @@ impl Engine {
             }
             st.reconnects.busy = true;
         }
-        let held = LineHeld(self.clone());
+        let held = LineHeld::new(self.clone());
         tracing::info!("getting a new address: {why}");
         self.hold_direct();
         let result = self.redial().await;
-        drop(held);
         let mut st = self.lock();
         st.reconnects.last = Some(Instant::now());
         match &result {
@@ -215,6 +237,7 @@ impl Engine {
                     }
                     it.slow_on.clear();
                 }
+                held.release(&mut st);
                 self.touch(&mut st);
             }
             Err(e) => {
@@ -228,6 +251,7 @@ impl Engine {
                 {
                     router.upnp_refused = true;
                 }
+                held.release(&mut st);
                 self.touch(&mut st);
                 drop(st);
                 self.emit([super::Event::Notice {

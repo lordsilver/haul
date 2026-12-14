@@ -247,7 +247,7 @@ impl Engine {
             let st = self.lock();
             let size = st.items.get(id).map_or(0, |i| i.size);
             let others = running_size(&st, Some(id));
-            if others > 0 && others + size > size_cap {
+            if others > 0 && others.saturating_add(size) > size_cap {
                 return Ok(Outcome::Deferred);
             }
         }
@@ -358,7 +358,8 @@ impl Engine {
                     }
                 }
                 Err(Fail::Wait { seconds, message }) => {
-                    let until = now + Duration::from_secs(seconds);
+                    let wait = Duration::from_secs(seconds.min(86_400));
+                    let until = now.checked_add(wait).unwrap_or(now);
                     // The wait is asked of this address.
                     st.lane(host, exit).asked_to_wait(until);
                     if let Some(it) = st.items.get_mut(id) {
@@ -579,17 +580,17 @@ impl Engine {
         // Counted from the request to the end of the transfer.
         let _serving = Serving::start(self, host, exit);
         let resp = or_cancel(cancel, request.send()).await??;
-        match self
+        let hashing = match self
             .answer(id, (host, exit), http, &part, &ask, resp)
             .await?
         {
-            Answer::Complete => {}
-            Answer::Body(body) => {
-                if let Some(known) = self.stream(id, entry, host, &part, *body, cancel).await? {
-                    return Ok(known);
-                }
-            }
-        }
+            Answer::Complete => None,
+            Answer::Body(body) => match self.stream(id, entry, host, &part, *body, cancel).await? {
+                StreamEnd::Known(known) => return Ok(known),
+                StreamEnd::Done(hashing) => hashing,
+            },
+        };
+        self.verify_checksum(id, &part, hashing, cancel).await?;
         let package = self
             .lock()
             .items
@@ -768,7 +769,7 @@ impl Engine {
         };
         let total = match (status, range) {
             (206, Some((_, Some(total)))) => Some(total),
-            _ => hosts::content_length(resp.headers()).map(|len| from + len),
+            _ => hosts::content_length(resp.headers()).and_then(|len| from.checked_add(len)),
         };
         // The bytes here stay the other host's until this one's agree.
         let checking = crossing && have > 0;
@@ -790,15 +791,9 @@ impl Engine {
                 it.name = disposition.map(|n| hosts::tidy_name(&n));
             }
             let named_now = unnamed && it.name.is_some();
-            if !checking {
-                if let Some(total) = total {
-                    it.size = total;
-                }
-                it.part_size = total.unwrap_or(0);
-                it.part_host = Some(host.to_string());
+            if !checking && let Some(total) = total {
+                it.size = total;
             }
-            it.done = have;
-            it.attempt_from = have;
             self.touch(&mut st);
             named_now
         };
@@ -814,6 +809,7 @@ impl Engine {
             from,
             total,
             named_now,
+            checking,
             overlap,
         })))
     }
@@ -832,17 +828,18 @@ impl Engine {
         part: &Path,
         body: Body,
         cancel: &CancellationToken,
-    ) -> Result<Option<Outcome>, Fail> {
+    ) -> Result<StreamEnd, Fail> {
         let Body {
             mut resp,
             have,
             from,
             total,
             named_now,
+            checking,
             mut overlap,
         } = body;
         if named_now && let Some(known) = self.known_file(id, cancel).await? {
-            return Ok(Some(known));
+            return Ok(StreamEnd::Known(known));
         }
         let file = tokio::fs::OpenOptions::new()
             .create(true)
@@ -851,6 +848,21 @@ impl Engine {
             .truncate(have == 0)
             .open(part)
             .await?;
+        // Only record this host as owner of `.part` (and reset `done` on a
+        // 200 OK fallback) once the file on disk has actually been opened and
+        // truncated, so an early cancellation/error cannot misattribute the
+        // previous host's partial bytes to `host`.
+        {
+            let mut st = self.lock();
+            if let Some(it) = st.items.get_mut(id) {
+                if !checking {
+                    it.part_size = total.unwrap_or(0);
+                    it.part_host = Some(host.to_string());
+                }
+                it.done = have;
+                it.attempt_from = have;
+            }
+        }
         let mut file = BufWriter::with_capacity(1 << 20, file);
         // The host's checksum, worked out as the bytes come when the file is
         // read from its start; a resumed one is read once more at its end.
@@ -978,28 +990,42 @@ impl Engine {
                 "connection closed at {done} of {want} bytes"
             )));
         }
-        if let Some(checksum) = checksum {
-            let same = match hashing {
-                Some(h) => Some(h.finish() == checksum.hex),
-                None => {
-                    or_cancel(
-                        cancel,
-                        self.matches_checksum(id, part.to_path_buf(), checksum.clone()),
-                    )
-                    .await?
-                }
-            };
-            if same == Some(false) {
-                // Bytes that are not the file the host described: none of them
-                // is kept, and this host's link is not tried again for it.
-                let _ = tokio::fs::remove_file(part).await;
-                return Err(Fail::Error(format!(
-                    "the file differs from its {:?} checksum; its bytes were deleted",
-                    checksum.algo
-                )));
+        Ok(StreamEnd::Done(hashing))
+    }
+
+    /// Checks `part` against the host's reported checksum (when known), using
+    /// the streaming hash `hashing` if the file was read from byte 0 or
+    /// hashing the completed `.part` file otherwise (including HTTP 416).
+    async fn verify_checksum(
+        &self,
+        id: &str,
+        part: &Path,
+        hashing: Option<hosts::Hashing>,
+        cancel: &CancellationToken,
+    ) -> Result<(), Fail> {
+        let Some(checksum) = self.lock().items.get(id).and_then(|i| i.checksum.clone()) else {
+            return Ok(());
+        };
+        let same = match hashing {
+            Some(h) => Some(h.finish() == checksum.hex),
+            None => {
+                or_cancel(
+                    cancel,
+                    self.matches_checksum(id, part.to_path_buf(), checksum.clone()),
+                )
+                .await?
             }
+        };
+        if same == Some(false) {
+            // Bytes that are not the file the host described: none of them
+            // is kept, and this host's link is not tried again for it.
+            let _ = tokio::fs::remove_file(part).await;
+            return Err(Fail::Error(format!(
+                "the file differs from its {:?} checksum; its bytes were deleted",
+                checksum.algo
+            )));
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Tells the state how far row `id`'s transfer from `host` is: `done`
@@ -1089,6 +1115,12 @@ enum Answer {
     Body(Box<Body>),
 }
 
+/// Outcome of streaming a response body.
+enum StreamEnd {
+    Known(Outcome),
+    Done(Option<hosts::Hashing>),
+}
+
 /// An answer with a body to read.
 struct Body {
     resp: reqwest::Response,
@@ -1100,6 +1132,8 @@ struct Body {
     total: Option<u64>,
     /// The file got its name from this answer.
     named_now: bool,
+    /// Waiting for the overlap bytes to agree before claiming `.part`.
+    checking: bool,
     overlap: Overlap,
 }
 
@@ -1214,7 +1248,7 @@ pub(super) fn running_size(st: &State, except: Option<&str>) -> u64 {
         .values()
         .filter(|i| i.running() && Some(i.id.as_str()) != except)
         .map(|i| i.size)
-        .sum()
+        .fold(0u64, u64::saturating_add)
 }
 
 #[cfg(test)]

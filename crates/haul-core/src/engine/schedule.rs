@@ -199,7 +199,7 @@ impl Engine {
                 }
                 // In queue order, as with max_total: the next file waits for
                 // room rather than let smaller ones behind it go first.
-                if size_cap > 0 && busy > 0 && busy + it.size > size_cap {
+                if size_cap > 0 && busy > 0 && busy.saturating_add(it.size) > size_cap {
                     break;
                 }
                 let size = it.size;

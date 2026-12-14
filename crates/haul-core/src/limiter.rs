@@ -54,7 +54,16 @@ impl Limiter {
                 return;
             }
             let now = Instant::now();
-            b.free_at = b.free_at.max(now) + Duration::from_secs_f64(n as f64 / b.rate);
+            let raw = n as f64 / b.rate;
+            let wait = if raw.is_finite() {
+                raw.clamp(0.0, 60.0)
+            } else {
+                60.0
+            };
+            let base = b.free_at.max(now);
+            b.free_at = base
+                .checked_add(Duration::from_secs_f64(wait))
+                .unwrap_or(base);
             (b.free_at, b.changes)
         };
         loop {
@@ -88,5 +97,14 @@ mod tests {
         limiter.set_rate(0.0);
         tokio::time::sleep(LOOK_AGAIN + Duration::from_millis(50)).await;
         assert!(waiting.is_finished(), "let go within a look");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tiny_positive_rate_does_not_panic() {
+        let limiter = Limiter::new(1e-310);
+        // Must clamp instead of panicking in Duration::from_secs_f64.
+        tokio::time::timeout(Duration::from_millis(10), limiter.throttle(16_384))
+            .await
+            .ok();
     }
 }

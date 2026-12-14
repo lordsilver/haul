@@ -309,11 +309,17 @@ impl Batch {
 /// any more: they stood for those files, and starting or removing them
 /// would do nothing.
 fn drop_spent_wrappers(items: &mut IndexMap<String, Item>) {
-    let sources: HashSet<String> = items
-        .values()
-        .flat_map(|i| i.source.iter().chain(&i.also_from).cloned())
-        .collect();
-    items.retain(|id, i| !(i.wrapper && i.status == Status::Done && !sources.contains(id)));
+    loop {
+        let before = items.len();
+        let sources: HashSet<String> = items
+            .values()
+            .flat_map(|i| i.source.iter().chain(&i.also_from).cloned())
+            .collect();
+        items.retain(|id, i| !(i.wrapper && i.status == Status::Done && !sources.contains(id)));
+        if items.len() == before {
+            break;
+        }
+    }
 }
 
 /// Things worth telling the user about outside the queue view.
@@ -1365,6 +1371,8 @@ struct Inner {
     settings_lock: Mutex<()>,
     /// Held while the download folder moves: one move at a time.
     move_lock: tokio::sync::Mutex<()>,
+    /// Held while VPN service servers are refreshed: one refresh at a time.
+    services_lock: tokio::sync::Mutex<()>,
     shutdown: CancellationToken,
     /// A newer Haul, when GitHub has one.
     update: Mutex<Option<crate::update::Update>>,
@@ -1500,6 +1508,7 @@ impl Engine {
             rename_lock: Mutex::new(()),
             settings_lock: Mutex::new(()),
             move_lock: tokio::sync::Mutex::new(()),
+            services_lock: tokio::sync::Mutex::new(()),
             shutdown: CancellationToken::new(),
             update: Mutex::new(None),
             folder: Mutex::new(Some(lock)),
@@ -1917,10 +1926,15 @@ impl Engine {
                 st.budgets.of(&h, now).take(now)
             })
         };
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
+        if !wait.is_zero() && !self.idle(wait).await {
+            return;
         }
-        let Ok(permit) = self.0.probes.acquire().await else {
+        let permit = tokio::select! {
+            biased;
+            _ = self.0.shutdown.cancelled() => return,
+            p = self.0.probes.acquire() => p,
+        };
+        let Ok(permit) = permit else {
             return;
         };
         let (url, http, key_service) = {
@@ -2222,10 +2236,15 @@ impl Engine {
     async fn probe_group(self, host: &'static str, ids: Vec<String>) {
         let started = Instant::now();
         let wait = self.lock().budgets.of(host, started).take(started);
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
+        if !wait.is_zero() && !self.idle(wait).await {
+            return;
         }
-        let Ok(permit) = self.0.probes.acquire().await else {
+        let permit = tokio::select! {
+            biased;
+            _ = self.0.shutdown.cancelled() => return,
+            p = self.0.probes.acquire() => p,
+        };
+        let Ok(permit) = permit else {
             return;
         };
         let (rows, http, keys) = {
@@ -2589,6 +2608,8 @@ impl Engine {
             }
         }
         self.touch(&mut st);
+        drop(st);
+        self.settle_parts();
     }
 
     /// Adds a wrapper's files to the queue after its row, not started, and
@@ -3446,10 +3467,11 @@ impl Engine {
     /// from `host` goes on from another of its hosts. Returns how many files
     /// lost a link.
     pub fn drop_wrapper_host(&self, ids: &[String], host: &str) -> usize {
-        let (touched, gone) = {
+        let (touched, discard) = {
             let mut st = self.lock();
             let mut touched = 0;
             let mut gone = Vec::new();
+            let mut discard = Vec::new();
             for it in st.items.values_mut() {
                 if !ids.iter().any(|id| it.listed_by(id) && !it.wrapper) {
                     continue;
@@ -3468,8 +3490,14 @@ impl Engine {
                 }
                 touched += 1;
                 if on_host.len() == it.mirrors.len() {
+                    let was_running = it.running();
                     it.cancel();
                     gone.push(it.id.clone());
+                    // Running transfers delete their own `.part` in `finish()`
+                    // once closed, avoiding Windows sharing violations.
+                    if !was_running {
+                        discard.push(it.id.clone());
+                    }
                     continue;
                 }
                 if it.host == host {
@@ -3481,11 +3509,16 @@ impl Engine {
                     it.failed.remove(m);
                     it.gone.remove(m);
                     it.manual_urls.remove(m);
+                    it.page_tried.remove(m);
+                    it.looked.remove(m);
+                    it.fates.remove(m);
                     if it.pre_for.as_deref() == Some(m.as_str()) {
                         it.pre = None;
                         it.pre_for = None;
+                        it.manual = false;
                     }
                 }
+                it.slow_on.remove(host);
                 if it.prefer.as_deref() == Some(host) {
                     it.prefer = None;
                 }
@@ -3498,10 +3531,10 @@ impl Engine {
                 }
             }
             self.touch(&mut st);
-            (touched, gone)
+            (touched, discard)
         };
         tracing::info!("dropped {host} from {touched} file(s) of a wrapper");
-        self.discard_parts(gone);
+        self.discard_parts(discard);
         self.0.wake.notify_one();
         touched
     }

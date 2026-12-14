@@ -142,8 +142,30 @@ impl Stay {
         }
         match self.keep {
             Keep::Free => Go::Let,
-            Keep::Host if ads().contains(&site_of(url)) => Go::Ad,
-            Keep::Host => Go::Let,
+            Keep::Host => {
+                let site = site_of(url);
+                if !ads().contains(&site) {
+                    return Go::Let;
+                }
+                // A site this very window keeps trying to reach within
+                // `WITHIN` (3 refusals) is part of the host's flow, not an ad.
+                let now = Instant::now();
+                if let Some((at, times)) = self.sent_from.get_mut(&site) {
+                    if now.duration_since(*at) > WITHIN {
+                        (*at, *times) = (now, 1);
+                    } else if *times >= TIMES {
+                        tracing::info!(
+                            "{site} keeps coming back: taken as part of the host's pages"
+                        );
+                        ads().remove(&site);
+                        self.sites.insert(site);
+                        return Go::Let;
+                    } else {
+                        *times += 1;
+                    }
+                }
+                Go::Ad
+            }
             Keep::Wrapper if !self.landed || leads_on(url) => Go::Let,
             Keep::Wrapper => Go::OffSite,
         }
@@ -313,6 +335,23 @@ mod tests {
             assert!(stay.landed("https://ads.example/", now).is_some());
             stay.landed(PAGE, now);
         }
+    }
+
+    #[test]
+    fn a_repeated_host_flow_promotes_even_when_navigating_blocks_ads() {
+        let now = Instant::now();
+        let mut stay = Stay::new(PAGE, Keep::Host);
+        stay.landed(PAGE, now);
+        let flow = "https://flow-promote.test/step";
+        assert_eq!(stay.navigating(flow), Go::Let);
+        assert!(stay.landed(flow, now).is_some());
+        stay.landed(PAGE, now);
+        // Next two attempts are refused as known ads while counting toward TIMES.
+        assert_eq!(stay.navigating(flow), Go::Ad);
+        assert_eq!(stay.navigating(flow), Go::Ad);
+        // Once TIMES refusals are reached within WITHIN, the site promotes.
+        assert_eq!(stay.navigating(flow), Go::Let);
+        assert!(stay.is_home(flow));
     }
 
     #[test]

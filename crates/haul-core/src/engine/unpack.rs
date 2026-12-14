@@ -271,7 +271,12 @@ impl Engine {
     }
 
     async fn unpack(self, archive: String, ids: Vec<String>) {
-        let Ok(_turn) = self.0.extractor.acquire().await else {
+        let turn = tokio::select! {
+            biased;
+            _ = self.0.shutdown.cancelled() => return,
+            permit = self.0.extractor.acquire() => permit,
+        };
+        let Ok(_turn) = turn else {
             return;
         };
         let mut own = None;
@@ -280,11 +285,10 @@ impl Engine {
             let mut parts = Vec::new();
             let mut missing = None;
             for id in &ids {
-                let Some(it) = st.items.get_mut(id) else {
+                let Some(it) = st.items.get(id) else {
                     missing.get_or_insert_with(|| "a part was removed from the list".to_string());
                     continue;
                 };
-                it.extract = Extract::Extracting;
                 own = own.or_else(|| it.extract_password.clone());
                 match (&it.path, it.key_name()) {
                     (Some(path), Some(name)) if it.status == Status::Done => parts.push(Part {
@@ -298,10 +302,17 @@ impl Engine {
                     }
                 }
             }
-            self.touch(&mut st);
             match missing {
                 Some(why) => Err(Failure::Other(why)),
-                None => Ok(parts),
+                None => {
+                    for id in &ids {
+                        if let Some(it) = st.items.get_mut(id) {
+                            it.extract = Extract::Extracting;
+                        }
+                    }
+                    self.touch(&mut st);
+                    Ok(parts)
+                }
             }
         };
         // The archive's own password first, then the list of the settings.
@@ -312,8 +323,15 @@ impl Engine {
             }
         }
         tracing::info!("unpacking {archive}");
+        struct UnpackingGuard<'a>(&'a Engine);
+        impl Drop for UnpackingGuard<'_> {
+            fn drop(&mut self) {
+                *crate::lock::held(&self.0.0.unpacking) = None;
+            }
+        }
         let progress = Arc::new(Progress::default());
         *crate::lock::held(&self.0.unpacking) = Some(progress.clone());
+        let _unpacking = UnpackingGuard(&self);
         let result = match parts {
             Ok(parts) => {
                 let progress = progress.clone();
@@ -325,7 +343,7 @@ impl Engine {
             }
             Err(why) => Err(why),
         };
-        *crate::lock::held(&self.0.unpacking) = None;
+        drop(_unpacking);
 
         let notice = match &result {
             Ok((done, _)) => {
