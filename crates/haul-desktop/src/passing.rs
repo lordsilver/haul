@@ -35,15 +35,20 @@ pub fn spawn(engine: Engine, browser: Arc<Browser>) {
                 continue;
             }
             // A closed window or a lookup budget becoming ready changes
-            // nothing in the engine. Recheck while work is waiting.
-            let check_after = if plan.waiting_on_budget {
-                Duration::from_millis(250)
-            } else {
-                Duration::from_secs(5)
-            };
-            tokio::select! {
-                changed = changes.changed() => if changed.is_err() { return },
-                () = tokio::time::sleep(check_after) => {}
+            // nothing in the engine. Recheck only while work is active or
+            // waiting; when idle, park until the engine changes.
+            if plan.waiting_on_budget {
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return },
+                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            } else if !out_of_sight.is_empty() || plan.has_waiting {
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return },
+                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+            } else if changes.changed().await.is_err() {
+                return;
             }
             tokio::time::sleep(Duration::from_millis(75)).await;
         }

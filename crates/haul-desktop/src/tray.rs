@@ -49,10 +49,10 @@ pub fn create(app: &AppHandle, engine: &Engine) -> tauri::Result<()> {
     let tray = builder.build(app)?;
 
     let engine = engine.clone();
+    let mut changes = engine.watch();
     tauri::async_runtime::spawn(async move {
         let mut shown = (String::new(), paused);
         loop {
-            tokio::time::sleep(Duration::from_secs(2)).await;
             let s = engine.activity();
             let tip = if s.downloading == 0 {
                 "Haul".to_string()
@@ -70,6 +70,16 @@ pub fn create(app: &AppHandle, engine: &Engine) -> tauri::Result<()> {
                 let _ = pause.set_text(pause_label(s.paused));
             }
             shown = (tip, s.paused);
+            if s.downloading == 0 {
+                if changes.changed().await.is_err() {
+                    return;
+                }
+            } else {
+                tokio::select! {
+                    changed = changes.changed() => if changed.is_err() { return },
+                    () = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
         }
     });
     Ok(())

@@ -31,6 +31,8 @@ pub struct PassPlan {
     pub start: Option<(String, String)>,
     /// A slot is free but a lookup is waiting for its host's budget.
     pub waiting_on_budget: bool,
+    /// At least one row is waiting on a page pass or lookup.
+    pub has_waiting: bool,
 }
 
 /// A page passed during its row's current wait, and whether the pass was to
@@ -147,10 +149,12 @@ impl Engine {
         if changed {
             self.touch(&mut st);
         }
+        let has_waiting = !waiting.is_empty();
         PassPlan {
             abandon,
             start,
             waiting_on_budget,
+            has_waiting,
         }
     }
 

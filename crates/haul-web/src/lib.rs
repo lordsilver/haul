@@ -78,6 +78,8 @@ struct App {
     port: u16,
     /// The state as the stream sends it ([`App::states`]).
     states: Arc<OnceLock<watch::Receiver<Arc<str>>>>,
+    /// Wakes the state broadcaster when an SSE client connects after 0 clients.
+    clients_awake: Arc<tokio::sync::Notify>,
     /// What the engine has to tell, as the stream sends it ([`App::notices`]).
     notices: Arc<OnceLock<broadcast::Sender<Arc<str>>>>,
 }
@@ -101,31 +103,45 @@ impl App {
     }
 
     /// The state as JSON, made once for every open view: on every change
-    /// (bursts merged), and at least once a second for progress. Started by
-    /// the first view that asks; idle while no view is connected, and
-    /// nothing is sent that was sent already.
+    /// (leading-edge immediate, bursts merged over 150ms), and once a second
+    /// only while active transfers or countdowns are ticking. Started by the
+    /// first view that asks; sleeps with 0 wakeups when no view is connected
+    /// or when the engine is idle.
     fn states(&self) -> watch::Receiver<Arc<str>> {
-        self.states
+        let rx = self
+            .states
             .get_or_init(|| {
                 let (tx, rx) = watch::channel(self.view_json());
                 let app = self.clone();
                 tokio::spawn(async move {
+                    const THROTTLE: Duration = Duration::from_millis(150);
                     let mut changes = app.engine.watch();
+                    let mut last_sent = tokio::time::Instant::now() - THROTTLE;
                     loop {
                         // The receiver kept in `states` counts as one: no
-                        // view is connected. One that connects takes a fresh
-                        // state itself ([`events`]).
+                        // view is connected. Park until a client subscribes.
                         if tx.receiver_count() <= 1 {
-                            tokio::time::sleep(Duration::from_secs(1)).await;
+                            app.clients_awake.notified().await;
                             continue;
                         }
-                        tokio::select! {
-                            changed = changes.changed() => if changed.is_err() { return },
-                            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        if app.engine.needs_live_tick() {
+                            tokio::select! {
+                                changed = changes.changed() => if changed.is_err() { return },
+                                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            }
+                        } else if changes.changed().await.is_err() {
+                            return;
                         }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        // Leading-edge immediate when quiet; coalesce rapid
+                        // bursts over `THROTTLE` without delaying the first
+                        // click or status change.
+                        let elapsed = last_sent.elapsed();
+                        if elapsed < THROTTLE {
+                            tokio::time::sleep(THROTTLE - elapsed).await;
+                        }
                         changes.borrow_and_update();
                         let next = app.view_json();
+                        last_sent = tokio::time::Instant::now();
                         tx.send_if_modified(|shown| {
                             let changed = **shown != *next;
                             if changed {
@@ -137,7 +153,9 @@ impl App {
                 });
                 rx
             })
-            .clone()
+            .clone();
+        self.clients_awake.notify_one();
+        rx
     }
 
     /// What the engine has to tell the person, as JSON for `notice` events:
@@ -207,6 +225,7 @@ pub fn router(engine: Engine, desktop: Option<Arc<dyn Desktop>>, port: u16) -> R
         desktop,
         port,
         states: Arc::default(),
+        clients_awake: Arc::default(),
         notices: Arc::default(),
     };
     let mut router = Router::new();

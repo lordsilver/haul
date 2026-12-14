@@ -21,7 +21,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, LazyLock, Mutex,
+        Arc, Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
@@ -318,14 +318,33 @@ fn reserve_devtools_port() -> Result<u16, String> {
     Err("a port for DevTools: could not reserve an unused port".into())
 }
 
+struct HideState {
+    running: bool,
+    active: bool,
+}
+
 struct WarmGuard {
     port: u16,
-    hiding: Arc<AtomicBool>,
+    hide: Arc<(Mutex<HideState>, Condvar)>,
+}
+
+impl WarmGuard {
+    fn set_active(&self, active: bool) {
+        let mut st = haul_core::lock::held(&self.hide.0);
+        st.active = active;
+        self.hide.1.notify_all();
+    }
+
+    fn stop_hiding(&self) {
+        let mut st = haul_core::lock::held(&self.hide.0);
+        st.running = false;
+        self.hide.1.notify_all();
+    }
 }
 
 impl Drop for WarmGuard {
     fn drop(&mut self) {
-        self.hiding.store(false, Ordering::Relaxed);
+        self.stop_hiding();
         haul_core::lock::held(&USED_PORTS).remove(&self.port);
     }
 }
@@ -354,7 +373,7 @@ impl WarmBrowser {
         // off to a stray instance) before we ask it to close.
         let handed_over = self.browser.child.try_wait().ok().flatten().is_some();
         close_gently(&mut self.browser, self.port);
-        self.guard.hiding.store(false, Ordering::Relaxed);
+        self.guard.stop_hiding();
         let profile = self.key.profile.clone();
         drop(self.browser);
         #[cfg(windows)]
@@ -531,10 +550,16 @@ fn launch_warm(p: &Pass<'_>, key: PoolKey) -> Result<WarmBrowser, String> {
     // browser picks one) Turnstile asked for its box every time, with a
     // port named it passed (docs/decisions.md).
     let port = reserve_devtools_port()?;
-    let hiding = Arc::new(AtomicBool::new(!key.headless));
+    let hide = Arc::new((
+        Mutex::new(HideState {
+            running: !key.headless,
+            active: !key.headless,
+        }),
+        Condvar::new(),
+    ));
     let guard = WarmGuard {
         port,
-        hiding: hiding.clone(),
+        hide: hide.clone(),
     };
     let mut args = vec![
         format!("--remote-debugging-port={port}"),
@@ -588,10 +613,18 @@ fn launch_warm(p: &Pass<'_>, key: PoolKey) -> Result<WarmBrowser, String> {
         child,
     };
     if !key.headless {
-        let (hiding, pid) = (hiding.clone(), browser.hide.clone());
+        let (hide, pid) = (hide.clone(), browser.hide.clone());
         std::thread::spawn(move || {
             let mut fast = 60u32;
-            while hiding.load(Ordering::Relaxed) {
+            loop {
+                let mut st = haul_core::lock::held(&hide.0);
+                while st.running && !st.active {
+                    st = hide.1.wait(st).unwrap_or_else(|e| e.into_inner());
+                }
+                if !st.running {
+                    return;
+                }
+                drop(st);
                 taskbar::hide(pid.load(Ordering::Relaxed));
                 let pause = if fast > 0 {
                     fast -= 1;
@@ -599,7 +632,11 @@ fn launch_warm(p: &Pass<'_>, key: PoolKey) -> Result<WarmBrowser, String> {
                 } else {
                     Duration::from_millis(500)
                 };
-                std::thread::sleep(pause);
+                let st = haul_core::lock::held(&hide.0);
+                if !st.running {
+                    return;
+                }
+                let _ = hide.1.wait_timeout(st, pause);
             }
         });
     }
@@ -692,6 +729,7 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
     let mut warm = match guard.take() {
         Some(existing) if existing.key == key && existing.is_alive() => {
             warm_hit = true;
+            existing.guard.set_active(true);
             existing
         }
         Some(stale) => {
@@ -733,6 +771,7 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
             &mut warm.anchor,
         );
         if closed_tab {
+            warm.guard.set_active(false);
             warm.last_used = Instant::now();
             *guard = Some(warm);
             drop(guard);

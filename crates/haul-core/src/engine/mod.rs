@@ -1677,6 +1677,25 @@ impl Engine {
         }
     }
 
+    /// Whether the live view has any time-varying fields (active transfers,
+    /// extraction, retry/wait countdowns, host cooldowns) that need periodic
+    /// refreshes even when no queue mutation happens.
+    pub fn needs_live_tick(&self) -> bool {
+        let st = self.lock();
+        let now = Instant::now();
+        if st.items.values().any(|it| {
+            it.status == Status::Downloading
+                || it.extract == crate::item::Extract::Extracting
+                || it.not_before.is_some_and(|t| t > now)
+                || it.retry_at.is_some()
+        }) {
+            return true;
+        }
+        st.lanes
+            .iter()
+            .any(|(_, _, l)| l.cooldown.is_some_and(|c| c > now))
+    }
+
     /// A counter that moves whenever the queue changes.
     pub fn watch(&self) -> watch::Receiver<u64> {
         self.0.version.subscribe()
