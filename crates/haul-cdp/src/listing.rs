@@ -261,7 +261,7 @@ pub async fn pass_listing(
     Ok(ListingOutcome::TimedOut)
 }
 
-fn resolve_http_url(base: Option<&Url>, raw: &str) -> Option<String> {
+pub(crate) fn resolve_http_url(base: Option<&Url>, raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("javascript:") {
         return None;
@@ -273,7 +273,7 @@ fn resolve_http_url(base: Option<&Url>, raw: &str) -> Option<String> {
     matches!(parsed.scheme(), "http" | "https").then(|| parsed.into())
 }
 
-fn strip_tags(html: &str) -> String {
+pub(crate) fn strip_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
     for ch in html.chars() {

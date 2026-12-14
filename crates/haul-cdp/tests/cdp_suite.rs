@@ -240,12 +240,45 @@ setTimeout(() => { location.href = "/step1"; }, 500);
 <script>setTimeout(() => { document.getElementById("mirror").setAttribute("data-url", "https://files.example/late1"); }, 350);</script>"#
                             .to_string(),
                     ),
+                    "/walk-start" => (
+                        "200 OK",
+                        "",
+                        r#"<!doctype html><body style="margin:0">
+<a href="https://ads.example/premium" style="display:block;width:200px;height:40px">Download faster with Premium</a>
+<button id="cont" disabled style="position:absolute;left:30px;top:80px;width:140px;height:40px" onclick="location.href='/walk-step2'">Please wait</button>
+<script>setTimeout(() => { const b = document.getElementById("cont"); b.disabled = false; b.textContent = "Continue"; }, 300);</script>
+</body>"#.to_string(),
+                    ),
+                    "/walk-step2" => (
+                        "200 OK",
+                        "",
+                        r#"<!doctype html><body style="margin:0">
+<a id="target" href="https://files.example/walked.rar" style="position:absolute;left:20px;top:20px;width:120px;height:40px">Get Link</a>
+</body>"#.to_string(),
+                    ),
+                    "/walk-dl" => (
+                        "200 OK",
+                        "",
+                        r#"<!doctype html><body style="margin:0">
+<button id="dlbtn" style="position:absolute;left:30px;top:30px;width:140px;height:40px" onclick="location.href='/get/archive.part1.rar'">Download</button>
+</body>"#.to_string(),
+                    ),
+                    "/get/archive.part1.rar" => (
+                        "200 OK",
+                        "Content-Disposition: attachment; filename=\"archive.part1.rar\"\r\nContent-Type: application/octet-stream\r\n",
+                        "0123456789abcdef".to_string(),
+                    ),
                     "/echo-cookie" => ("200 OK", "", format!("<!doctype html><p id=\"c\">{cookie_hdr}</p>")),
                     _ => ("404 Not Found", "", "not found".to_string()),
                 };
 
+                let content_type = if extra_hdr.contains("Content-Type:") {
+                    ""
+                } else {
+                    "Content-Type: text/html; charset=utf-8\r\n"
+                };
                 let resp = format!(
-                    "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\n{content_type}{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
@@ -432,6 +465,56 @@ async fn obscura_daemon_clears_trap_clicks_and_persists_cookies() {
             .all(|u| !u.contains("ads.example")),
         "sponsored link must be skipped"
     );
+
+    // Pass 5: multi-hop pure-CDP walk skips premium decoy, waits out disabled
+    // button countdown, clicks "Continue", and extracts target link on hop 2.
+    let walked = haul_cdp::pass_walk(
+        &daemon,
+        "walk.example",
+        &format!("{base}/walk-start"),
+        None,
+        haul_cdp::WalkConfig {
+            timeout: Duration::from_secs(8),
+            press_interval: Duration::from_millis(400),
+            settle_after_nav: Duration::from_millis(150),
+            ..haul_cdp::WalkConfig::default()
+        },
+        &stop,
+        |u: &str| !u.contains("ads.example"),
+        &|u: &str| u.starts_with("https://files.example/"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        walked,
+        haul_cdp::WalkOutcome::LedTo(vec!["https://files.example/walked.rar".into()])
+    );
+
+    // Pass 6: pure-CDP walk clicks Download and catches main-frame attachment.
+    let file_walk = haul_cdp::pass_walk(
+        &daemon,
+        "dl.example",
+        &format!("{base}/walk-dl"),
+        None,
+        haul_cdp::WalkConfig {
+            timeout: Duration::from_secs(8),
+            press_interval: Duration::from_millis(400),
+            settle_after_nav: Duration::from_millis(150),
+            ..haul_cdp::WalkConfig::default()
+        },
+        &stop,
+        |_u: &str| true,
+        &|_u: &str| false,
+    )
+    .await
+    .unwrap();
+    match file_walk {
+        haul_cdp::WalkOutcome::File { url, name, .. } => {
+            assert!(url.ends_with("/get/archive.part1.rar"), "{url}");
+            assert_eq!(name.as_deref(), Some("archive.part1.rar"));
+        }
+        other => panic!("expected WalkOutcome::File, got {other:?}"),
+    }
 
     daemon.shutdown().await;
 }

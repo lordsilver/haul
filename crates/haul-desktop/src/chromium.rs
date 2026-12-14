@@ -783,6 +783,71 @@ pub fn pass(p: Pass<'_>) -> Result<Outcome, String> {
                 }
                 _ => {}
             }
+        } else if p.walk {
+            let mut cfg = haul_cdp::DaemonConfig::obscura(obscura_exe, cookies_dir);
+            cfg.proxy = p.proxy;
+            let seen_sites = Mutex::new(vec![site.clone()]);
+            let allow_nav = move |nav_url: &str| {
+                if nav_url == "about:blank"
+                    || hosts::walk_ends_at(&hosts::real(nav_url))
+                    || hosts::names_a_file(nav_url)
+                {
+                    return true;
+                }
+                let s = hosts::site_of(nav_url);
+                if s.is_empty() {
+                    return true;
+                }
+                let mut sites = haul_core::lock::held(&seen_sites);
+                if sites.iter().any(|existing| existing == &s) {
+                    true
+                } else if sites.len() < Walker::MAX_SITES {
+                    sites.push(s);
+                    true
+                } else {
+                    false
+                }
+            };
+            let is_target = |u: &str| hosts::walk_ends_at(&hosts::real(u));
+            let walked = haul_cdp::block_on(async {
+                let daemon = haul_cdp::shared_pool().get_or_create(cfg).await;
+                haul_cdp::pass_walk(
+                    &daemon,
+                    &site,
+                    p.url,
+                    None,
+                    haul_cdp::WalkConfig::default(),
+                    &p.handle.stop,
+                    allow_nav,
+                    &is_target,
+                )
+                .await
+            });
+            match walked {
+                Ok(haul_cdp::WalkOutcome::LedTo(urls)) => return Ok(Outcome::LedTo(urls)),
+                Ok(haul_cdp::WalkOutcome::File {
+                    url,
+                    name,
+                    cookies,
+                    agent,
+                }) => {
+                    let cookie = haul_cdp::cookies::cookie_header_for(&cookies, &url);
+                    return Ok(Outcome::Files {
+                        files: vec![File {
+                            url,
+                            name,
+                            size: None,
+                            cookie,
+                        }],
+                        agent,
+                        page: None,
+                    });
+                }
+                Ok(haul_cdp::WalkOutcome::Stopped) => {
+                    return Ok(Outcome::Closed(Closed::Stopped));
+                }
+                _ => {}
+            }
         }
     }
     let started = Instant::now();

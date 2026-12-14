@@ -22,6 +22,7 @@ pub mod cookies;
 pub mod daemon;
 pub mod listing;
 pub mod probe;
+pub mod walk;
 
 pub use client::{CdpClient, CdpEvent, CdpSession};
 pub use cookies::{CookieJar, StoredCookie};
@@ -31,3 +32,4 @@ pub use daemon::{
 };
 pub use listing::{ListingOutcome, PageLinks, pass_listing};
 pub use probe::{CheckOutcome, Rect};
+pub use walk::{StepCandidate, WalkConfig, WalkOutcome, pass_walk};
