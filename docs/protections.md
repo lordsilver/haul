@@ -82,7 +82,13 @@ walks other sites through the generic route. Probed 2026-12-14:
   appear at runtime; the solver seam keys solely on `cf-mitigated`.
 - "Unverified" gates above mean the download flow was not exercised, not that
   nothing stands there.
-- Two registry entries are stale as of this probe: `vik1ngfile.site` (listed in
-  `known.rs`, no longer resolves) and `paste.ee` (listed in `PASTES`, now
-  301s to `pastee.dev`, which the list does not know). Both are candidates for
-  cleanup; neither breaks anything today.
+- When live file links arrive, the unverified gates have a vocabulary to check
+  against: a server-enforced wait shows up as `wait_required`-style JSON or
+  `Retry-After`, or as a re-render with a rotated nonce that resets the
+  countdown; XFileSharing-style forms advance `op=download1` → `download2`;
+  ticketed downloads answer a `POST` with `202` + `job_id` and a poll/SSE
+  endpoint. Minted links can expire per HTTP request (an open stream survives
+  past `exp`; a resumed `Range` after `exp` does not, and a `302` back to the
+  file page means "re-mint", not a loop), can be single-use (a `HEAD`
+  preflight burns the nonce unless exempted), and can bind to IP or user
+  agent.
