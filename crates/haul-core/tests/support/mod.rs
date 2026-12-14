@@ -564,6 +564,8 @@ pub(super) async fn start_server() -> (Server, u16) {
                     "recaptcha" => r#"<script src="https://www.google.com/recaptcha/api.js"></script><div class="g-recaptcha" data-sitekey="x"></div>"#,
                     "hcaptcha" => r#"<script src="https://js.hcaptcha.com/1/api.js"></script><div class="h-captcha" data-sitekey="x"></div>"#,
                     "turnstile" => r#"<div class="cf-turnstile" data-sitekey="x"></div>"#,
+                    // A puzzle no browser walk answers: the page asks a person at once.
+                    "geetest" => r#"<script src="https://static.geetest.com/v4/gt4.js"></script><div id="geetest"></div>"#,
                     _ => "<p>Press the button</p>",
                 };
                 axum::response::Html(format!("<html><head><title>Download</title></head><body><form>{widget}<button>Download</button></form></body></html>"))

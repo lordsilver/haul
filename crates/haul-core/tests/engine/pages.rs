@@ -1510,7 +1510,10 @@ async fn a_person_asked_counts_in_the_friction_count() {
     let t = Setup::new().await;
     let engine = t.engine().await;
     let mut events = engine.subscribe();
-    engine.add_text(&format!("{}/gate/recaptcha", t.ip), "");
+    // A gate Haul's browser does not get past with nobody asked (reCAPTCHA
+    // and hCaptcha checkboxes now go to the walk first), so the ask is the
+    // person's at once — what this test counts.
+    engine.add_text(&format!("{}/gate/geetest", t.ip), "");
     let s = wait_for(&engine, "under Needs you", |s| {
         s.items
             .first()
@@ -1527,7 +1530,7 @@ async fn a_person_asked_counts_in_the_friction_count() {
         (ask.row.as_str(), ask.site.as_str()),
         (id.as_str(), "127.0.0.1")
     );
-    assert_eq!(ask.gate, Some("reCAPTCHA"), "{ask:?}");
+    assert_eq!(ask.gate, Some("a GeeTest puzzle"), "{ask:?}");
     assert!(ask.needed, "its only link");
     // What the desktop app tells of it, and shows.
     let event = events.recv().await.unwrap();
@@ -1539,7 +1542,7 @@ async fn a_person_asked_counts_in_the_friction_count() {
     let friction = engine.friction();
     assert_eq!((friction[0].notifications, friction[0].clicks), (1, 1));
     let report = engine.diagnostics(serde_json::Value::Null);
-    assert_eq!(report["friction"][0]["asks"][0]["gate"], "reCAPTCHA");
+    assert_eq!(report["friction"][0]["asks"][0]["gate"], "a GeeTest puzzle");
 }
 
 /// When a row has several mirrors whose pages Haul's browser can pass,
