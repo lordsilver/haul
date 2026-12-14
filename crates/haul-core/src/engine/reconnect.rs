@@ -183,7 +183,8 @@ impl Engine {
         let mut st = self.lock();
         st.reconnects.looked = true;
         st.reconnects.router = found.clone();
-        self.touch(&mut st);
+        drop(st);
+        self.notify_views();
         found
     }
 
@@ -208,7 +209,8 @@ impl Engine {
             // One that cannot work stops no download.
             if let Some(why_not) = blocker(&self.cfg(), &st.reconnects) {
                 st.reconnects.note(format!("No new IP: {why_not}"), true);
-                self.touch(&mut st);
+                drop(st);
+                self.notify_views();
                 return Err(why_not);
             }
             st.reconnects.busy = true;
@@ -252,8 +254,8 @@ impl Engine {
                     router.upnp_refused = true;
                 }
                 held.release(&mut st);
-                self.touch(&mut st);
                 drop(st);
+                self.notify_views();
                 self.emit([super::Event::Notice {
                     title: "Could not get a new IP".into(),
                     body: e.to_string(),
@@ -276,7 +278,8 @@ impl Engine {
                 task.cancel();
             }
         }
-        self.touch(&mut st);
+        drop(st);
+        self.notify_views();
     }
 
     /// The address the internet sees for this machine's own line, asked

@@ -8,10 +8,21 @@
 //! without launching a browser. Local HTTP stand-in/test servers are never
 //! retried here.
 
-use std::time::Duration;
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+    time::Duration,
+};
 
 use primp::Impersonate;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
+type ClientKey = (Option<String>, bool);
+
+/// Cached impersonated clients keyed by `(proxy, follow_redirects)` so TLS
+/// configs, root certs and HTTP/2 pools are reused across requests.
+static CLIENTS: LazyLock<Mutex<HashMap<ClientKey, primp::Client>>> = LazyLock::new(Mutex::default);
+const MAX_CACHED_CLIENTS: usize = 16;
 
 /// A response retrieved via Chrome 158 TLS/HTTP2 impersonation.
 pub(super) struct Impersonated {
@@ -55,6 +66,20 @@ fn copy_headers(src: &primp::header::HeaderMap) -> HeaderMap {
     out
 }
 
+fn cached_client(proxy: Option<&str>, follow_redirects: bool) -> Result<primp::Client, String> {
+    let key = (proxy.map(str::to_string), follow_redirects);
+    if let Some(client) = crate::lock::held(&CLIENTS).get(&key).cloned() {
+        return Ok(client);
+    }
+    let client = build_client(proxy, follow_redirects)?;
+    let mut cache = crate::lock::held(&CLIENTS);
+    if cache.len() >= MAX_CACHED_CLIENTS {
+        cache.clear();
+    }
+    cache.insert(key, client.clone());
+    Ok(client)
+}
+
 /// Fetches `url` with Chrome 158 TLS/HTTP2 impersonation without following
 /// redirects (for htmx/Location endpoints such as `buzzheavier`).
 pub(super) async fn get_no_redirect(
@@ -65,7 +90,7 @@ pub(super) async fn get_no_redirect(
     if !should_try(url) {
         return None;
     }
-    let client = build_client(proxy, false).ok()?;
+    let client = cached_client(proxy, false).ok()?;
     let mut req = client.get(url);
     for &(k, v) in extra_headers {
         req = req.header(k, v);
@@ -93,7 +118,7 @@ pub(super) async fn get_follow(
     if !should_try(url) {
         return None;
     }
-    let client = build_client(proxy, true).ok()?;
+    let client = cached_client(proxy, true).ok()?;
     let mut resp = client.get(url).send().await.ok()?;
     let status = resp.status().as_u16();
     let final_url = resp.url().to_string();

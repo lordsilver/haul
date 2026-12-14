@@ -1,16 +1,23 @@
 //! One token bucket shared by every transfer, so a single speed cap covers all
 //! parallel streams.
 
-use std::{sync::Mutex, time::Duration};
+use std::{
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
-use tokio::time::Instant;
-
-/// How often a wait looks at the cap again, so a cap that was lifted or
-/// changed lets go of the transfers waiting under the old one.
-const LOOK_AGAIN: Duration = Duration::from_millis(250);
+use tokio::{sync::Notify, time::Instant};
 
 pub(crate) struct Limiter {
+    /// Cached `rate.to_bits()` for an uncontended atomic fast-path when no
+    /// speed cap is active (`rate <= 0.0`).
+    rate_bits: AtomicU64,
     state: Mutex<Bucket>,
+    /// Wakes every throttled transfer immediately when the cap changes.
+    changed: Notify,
 }
 
 struct Bucket {
@@ -24,30 +31,40 @@ struct Bucket {
 
 impl Limiter {
     pub fn new(rate: f64) -> Self {
+        let rate = rate.max(0.0);
         Self {
+            rate_bits: AtomicU64::new(rate.to_bits()),
             state: Mutex::new(Bucket {
-                rate: rate.max(0.0),
+                rate,
                 free_at: Instant::now(),
                 changes: 0,
             }),
+            changed: Notify::new(),
         }
     }
 
     pub fn rate(&self) -> f64 {
-        crate::lock::held(&self.state).rate
+        f64::from_bits(self.rate_bits.load(Ordering::Acquire))
     }
 
     pub fn set_rate(&self, rate: f64) {
-        let mut b = crate::lock::held(&self.state);
-        b.rate = rate.max(0.0);
-        b.free_at = Instant::now();
-        b.changes += 1;
+        let rate = rate.max(0.0);
+        {
+            let mut b = crate::lock::held(&self.state);
+            b.rate = rate;
+            b.free_at = Instant::now();
+            b.changes += 1;
+            self.rate_bits.store(rate.to_bits(), Ordering::Release);
+        }
+        self.changed.notify_waiters();
     }
 
     /// Waits until `n` more bytes fit under the cap. A wait the cap changes
-    /// during ends at its next look: the next bytes are counted under the new
-    /// cap.
+    /// during ends immediately: the next bytes are counted under the new cap.
     pub async fn throttle(&self, n: usize) {
+        if f64::from_bits(self.rate_bits.load(Ordering::Relaxed)) <= 0.0 {
+            return;
+        }
         let (until, changes) = {
             let mut b = crate::lock::held(&self.state);
             if b.rate <= 0.0 {
@@ -66,15 +83,21 @@ impl Limiter {
                 .unwrap_or(base);
             (b.free_at, b.changes)
         };
-        loop {
-            let left = until.saturating_duration_since(Instant::now());
-            if left <= Duration::from_millis(50) {
-                return;
-            }
-            tokio::time::sleep(left.min(LOOK_AGAIN)).await;
-            if crate::lock::held(&self.state).changes != changes {
-                return;
-            }
+        if until.saturating_duration_since(Instant::now()) <= Duration::from_millis(50) {
+            return;
+        }
+        let notified = self.changed.notified();
+        tokio::pin!(notified);
+        // Enable the waiter before checking `changes` so a concurrent
+        // `set_rate` cannot slip between reading `changes` and awaiting.
+        notified.as_mut().enable();
+        if crate::lock::held(&self.state).changes != changes {
+            return;
+        }
+        tokio::select! {
+            biased;
+            _ = notified => {}
+            _ = tokio::time::sleep_until(until) => {}
         }
     }
 }
@@ -83,8 +106,8 @@ impl Limiter {
 mod tests {
     use super::*;
 
-    /// A cap lifted while a transfer waits under it lets the transfer go
-    /// within a look, not when the old cap would have.
+    /// A cap lifted while a transfer waits under it lets the transfer go at
+    /// once, not when the old cap would have.
     #[tokio::test(start_paused = true)]
     async fn a_lifted_cap_lets_go_at_once() {
         let limiter = std::sync::Arc::new(Limiter::new(100.0));
@@ -95,8 +118,8 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!waiting.is_finished(), "held under the cap");
         limiter.set_rate(0.0);
-        tokio::time::sleep(LOOK_AGAIN + Duration::from_millis(50)).await;
-        assert!(waiting.is_finished(), "let go within a look");
+        tokio::task::yield_now().await;
+        assert!(waiting.is_finished(), "let go at once");
     }
 
     #[tokio::test(start_paused = true)]

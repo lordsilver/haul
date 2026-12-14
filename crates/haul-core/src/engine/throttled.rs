@@ -177,7 +177,7 @@ impl Engine {
             }
         }
         if changed {
-            self.touch(st);
+            self.notify_views();
         }
     }
 

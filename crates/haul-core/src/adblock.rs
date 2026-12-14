@@ -95,29 +95,35 @@ fn cache_path(data_dir: &Path) -> PathBuf {
 /// background without blocking startup.
 pub fn spawn_init(data_dir: PathBuf) {
     let path = cache_path(&data_dir);
-    let mut fresh = false;
-    if let Ok(bytes) = std::fs::read(&path) {
-        let mut engine = AdblockEngine::default();
-        if engine.deserialize(&bytes).is_ok() {
+    tokio::spawn(async move {
+        let load_path = path.clone();
+        let fresh = tokio::task::spawn_blocking(move || {
+            let Ok(bytes) = std::fs::read(&load_path) else {
+                return false;
+            };
+            let mut engine = AdblockEngine::default();
+            if engine.deserialize(&bytes).is_err() {
+                return false;
+            }
             *crate::lock::write(&ENGINE) = Some(Arc::new(engine));
             tracing::debug!(bytes = bytes.len(), "loaded cached adblock filter engine");
-            fresh = std::fs::metadata(&path)
+            std::fs::metadata(&load_path)
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|m| SystemTime::now().duration_since(m).ok())
-                .is_some_and(|age| age < REFRESH_AFTER);
+                .is_some_and(|age| age < REFRESH_AFTER)
+        })
+        .await
+        .unwrap_or(false);
+        if fresh {
+            return;
         }
-    }
-    if fresh {
-        return;
-    }
-    if REFRESHING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    tokio::spawn(async move {
+        if REFRESHING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
@@ -154,7 +160,17 @@ async fn refresh_lists(cache: &Path) -> Result<(), String> {
     }
     let cache_path = cache.to_path_buf();
     let (engine, bytes) = tokio::task::spawn_blocking(move || {
-        let engine = AdblockEngine::new_with_list_text(combined);
+        // Haul only runs `check_network_request`, so skip cosmetic CSS rules
+        // to cut `engine.dat` size and RAM usage significantly.
+        let mut filter_set = adblock::lists::FilterSet::new(false);
+        filter_set.add_filter_list(
+            combined,
+            adblock::lists::ParseOptions {
+                rule_types: adblock::lists::RuleTypes::NetworkOnly,
+                ..Default::default()
+            },
+        );
+        let engine = AdblockEngine::new_with_filter_set(filter_set);
         let bytes = engine.serialize();
         (engine, bytes)
     })
@@ -198,29 +214,12 @@ fn cdp_resource_type(cdp_type: &str) -> &'static str {
     }
 }
 
-fn is_local(url: &str) -> bool {
-    url::Url::parse(url).is_ok_and(|u| {
-        u.host_str().is_some_and(|h| {
-            h.eq_ignore_ascii_case("localhost")
-                || h.ends_with(".localhost")
-                || h == "127.0.0.1"
-                || h == "::1"
-                || h == "[::1]"
-        })
-    })
-}
-
-fn is_preserved_third_party(url: &str) -> bool {
-    let site = hosts::site_of(url);
-    if PRESERVED_SITES.contains(&site.as_str()) {
-        return true;
-    }
-    // Preserve Google's reCAPTCHA endpoints without allowing Google ads.
-    url::Url::parse(url).is_ok_and(|u| {
-        u.host_str().is_some_and(|h| {
-            h.eq_ignore_ascii_case("www.google.com") || h.eq_ignore_ascii_case("google.com")
-        }) && u.path().starts_with("/recaptcha")
-    })
+fn is_local_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host.ends_with(".localhost")
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
 }
 
 /// Decides whether a non-Document subresource request from `page_url` should
@@ -243,15 +242,29 @@ fn should_block_with(
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return false;
     }
-    if is_local(url) || is_local(page_url) {
+    let (Ok(parsed), Ok(page_parsed)) = (url::Url::parse(url), url::Url::parse(page_url)) else {
+        return false;
+    };
+    let (Some(req_host), Some(page_host)) = (parsed.host_str(), page_parsed.host_str()) else {
+        return false;
+    };
+    if is_local_host(req_host) || is_local_host(page_host) {
         return false;
     }
     // First-party and same-known-host alias preservation (e.g.,
     // vik1ngf1le.online <-> vikingfile.com) so host functionality never breaks.
-    if hosts::site_of(url) == hosts::site_of(page_url) || hosts::same_known_host(page_url, url) {
+    let req_site = hosts::site_of(url);
+    if req_site == hosts::site_of(page_url) || hosts::same_known_host(page_url, url) {
         return false;
     }
-    if is_preserved_third_party(url) {
+    if PRESERVED_SITES.contains(&req_site.as_str()) {
+        return false;
+    }
+    // Preserve Google's reCAPTCHA endpoints without allowing Google ads.
+    if (req_host.eq_ignore_ascii_case("www.google.com")
+        || req_host.eq_ignore_ascii_case("google.com"))
+        && parsed.path().starts_with("/recaptcha")
+    {
         return false;
     }
     let Ok(req) = Request::new(url, page_url, cdp_resource_type(cdp_type), method) else {

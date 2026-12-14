@@ -1365,7 +1365,7 @@ struct Inner {
     /// The runtime the engine started in, for tasks started from outside
     /// it (the desktop app's browser threads).
     runtime: tokio::runtime::Handle,
-    save_lock: Mutex<()>,
+    save_lock: tokio::sync::Mutex<()>,
     rename_lock: Mutex<()>,
     /// Held while settings change ([`Engine::settings_held`]).
     settings_lock: Mutex<()>,
@@ -1504,7 +1504,7 @@ impl Engine {
             paused_now: Arc::new(AtomicBool::new(paused)),
             pages_pass: AtomicBool::new(false),
             runtime: tokio::runtime::Handle::current(),
-            save_lock: Mutex::new(()),
+            save_lock: tokio::sync::Mutex::new(()),
             rename_lock: Mutex::new(()),
             settings_lock: Mutex::new(()),
             move_lock: tokio::sync::Mutex::new(()),
@@ -1542,10 +1542,16 @@ impl Engine {
         crate::lock::held(&self.0.state)
     }
 
+    /// Tells view watchers the state changed without scheduling a `queue.json`
+    /// write (for transient fields not persisted on disk).
+    fn notify_views(&self) {
+        self.0.version.send_modify(|v| *v += 1);
+    }
+
     /// Marks the queue for saving and tells watchers it changed.
     fn touch(&self, st: &mut State) {
         st.dirty = true;
-        self.0.version.send_modify(|v| *v += 1);
+        self.notify_views();
     }
 
     /// Does what [`Engine::touch`] does, then lets go of the lock and wakes
@@ -3614,8 +3620,7 @@ impl Engine {
             tracing::info!("Haul {version} is out");
         }
         *crate::lock::held(&self.0.update) = found;
-        let mut st = self.lock();
-        self.touch(&mut st);
+        self.notify_views();
         Ok(version)
     }
 
@@ -3645,7 +3650,7 @@ impl Engine {
             if !self.idle(wait).await {
                 return;
             }
-            self.save_with(&mut saver, false);
+            self.save_with(&mut saver, false).await;
         }
     }
 
@@ -3655,12 +3660,12 @@ impl Engine {
         crate::lock::held(&self.0.folder).is_some()
     }
 
-    fn save(&self, force: bool) {
-        self.save_with(&mut Saver::default(), force);
+    async fn save(&self, force: bool) {
+        self.save_with(&mut Saver::default(), force).await;
     }
 
-    fn save_with(&self, saver: &mut Saver, force: bool) {
-        let _guard = crate::lock::held(&self.0.save_lock);
+    async fn save_with(&self, saver: &mut Saver, force: bool) {
+        let _guard = self.0.save_lock.lock().await;
         if !self.holds_folder() {
             return;
         }
@@ -3686,9 +3691,16 @@ impl Engine {
             (queue, hosts)
         };
         if let Some(queue) = queue {
-            let written = queue
-                .map_err(std::io::Error::other)
-                .and_then(|bytes| store::write_atomic(&self.0.data_dir.join(store::QUEUE), &bytes));
+            let path = self.0.data_dir.join(store::QUEUE);
+            let written = match queue {
+                Ok(bytes) => {
+                    tokio::task::spawn_blocking(move || store::write_atomic(&path, &bytes))
+                        .await
+                        .map_err(std::io::Error::other)
+                        .and_then(|r| r)
+                }
+                Err(e) => Err(std::io::Error::other(e)),
+            };
             match written {
                 Ok(()) => saver.failures = 0,
                 Err(e) => {
@@ -3708,7 +3720,14 @@ impl Engine {
             saver.hosts_at = Some(Instant::now());
             let bytes = serde_json::to_vec(&hosts).unwrap_or_default();
             if saver.hosts_written.as_ref() != Some(&bytes) || force {
-                match store::write_atomic(&self.0.data_dir.join(store::HOSTS), &bytes) {
+                let path = self.0.data_dir.join(store::HOSTS);
+                let to_write = bytes.clone();
+                let res =
+                    tokio::task::spawn_blocking(move || store::write_atomic(&path, &to_write))
+                        .await
+                        .map_err(std::io::Error::other)
+                        .and_then(|r| r);
+                match res {
                     Ok(()) => saver.hosts_written = Some(bytes),
                     Err(e) => tracing::error!("saving the host speeds: {e}"),
                 }
@@ -3722,7 +3741,7 @@ impl Engine {
         self.0.shutdown.cancel();
         self.lock().paused = true;
         self.stop_all(Duration::from_secs(3)).await;
-        self.save(true);
+        self.save(true).await;
         // Saved for the last time: the folder is free for the next Haul,
         // even while a task of this one is still ending.
         crate::lock::held(&self.0.folder).take();

@@ -148,17 +148,17 @@ impl Engine {
             changed
         };
         if !changed {
-            self.touch(&mut self.lock());
+            self.notify_views();
             return;
         }
         match self.set_clients(&cfg, &proxies) {
             Ok(()) => {
                 tracing::info!("{} NordVPN servers among the proxies", proxies.len());
-                self.touch(&mut self.lock());
+                self.notify_views();
             }
             Err(e) => {
                 self.lock().services.error = Some(e);
-                self.touch(&mut self.lock());
+                self.notify_views();
             }
         }
         self.0.wake.notify_one();

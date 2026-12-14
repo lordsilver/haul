@@ -271,6 +271,15 @@ async fn api(cx: &Cx<'_>, query: &str, command: Value) -> Result<Value, ResolveE
     }
 }
 
+/// A file's size and encrypted attributes without minting a download URL (`g: 0`).
+async fn file_meta(cx: &Cx<'_>, id: &str) -> Result<(u64, String), ResolveError> {
+    let one = api(cx, "", json!({ "a": "g", "g": 0, "p": id })).await?;
+    match (one["s"].as_u64(), one["at"].as_str()) {
+        (Some(size), Some(at)) => Ok((size, at.to_string())),
+        _ => Err(ResolveError::failed("mega: missing file metadata")),
+    }
+}
+
 /// A file's size, encrypted attributes and download address: a public file
 /// (`p`), or one in a folder or transfer (`n`).
 async fn file(
@@ -455,7 +464,7 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
     let found = async {
         let (name, size) = match link(url).ok_or(ResolveError::failed(""))? {
             Link::File { id, key } => {
-                let (size, at, _) = file(cx, &id, None).await?;
+                let (size, at) = file_meta(cx, &id).await?;
                 (
                     name_from(&at, &key.key).ok_or(ResolveError::failed(""))?,
                     size,

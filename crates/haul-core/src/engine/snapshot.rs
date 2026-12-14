@@ -417,11 +417,11 @@ impl Engine {
 
     pub fn snapshot(&self) -> Snapshot {
         let st = self.lock();
+        let cfg = self.cfg();
         let reconnect = self.reconnect_view_in(&st);
         let services = self.services_view_in(&st);
         let pages = self.pages_pass();
         let pool = {
-            let cfg = self.cfg();
             let proxies = cfg.proxy_pool().len();
             let vpn = if cfg.use_proxy {
                 st.services.proxies.len()
@@ -436,7 +436,7 @@ impl Engine {
             }
         };
         let pool_summary = views::pool(
-            &self.cfg(),
+            &cfg,
             pool,
             views::VpnFound {
                 servers: services.nordvpn.len(),
@@ -445,7 +445,6 @@ impl Engine {
         );
         let now = Instant::now();
         let has_proxy = self.clients().proxies().next().is_some();
-        let cfg = self.cfg();
         let wait = |it: &Item| {
             it.not_before
                 .map_or(0, |t| t.saturating_duration_since(now).as_secs())

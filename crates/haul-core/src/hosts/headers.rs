@@ -181,11 +181,8 @@ pub(crate) fn wait_from(
 /// can fix in a browser.
 pub(super) fn gone_or_broken(r: &reqwest::Response) -> Result<(), ResolveError> {
     let status = r.status().as_u16();
-    if matches!(status, 404 | 410) {
+    if matches!(status, 404 | 410) || status >= 500 {
         return Err(ResolveError::Failed(format!("HTTP {status}")));
-    }
-    if status >= 500 {
-        return Err(ResolveError::Network(format!("HTTP {status}")));
     }
     Ok(())
 }

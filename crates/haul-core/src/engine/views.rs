@@ -242,24 +242,21 @@ pub(super) fn items(
         it.shown_host = if let Some(page) = passing {
             page
         } else if it.host.is_empty() {
-            let mut on: Vec<&String> = it
-                .mirrors
-                .iter()
-                .filter(|m| !off(m) && !failed(m))
-                .collect();
             // The host the user picked comes first, then their preferred ones;
             // one cooling down would be passed over.
-            on.sort_by_key(|m| {
-                (
-                    it.download_from.as_deref() != Some(m.as_str()),
-                    last(m),
-                    cooling(m),
-                    rank(m),
-                )
-            });
-            on.first()
-                .or(it.mirrors.first().as_ref())
-                .map(|m| m.to_string())
+            it.mirrors
+                .iter()
+                .filter(|m| !off(m) && !failed(m))
+                .min_by_key(|m| {
+                    (
+                        it.download_from.as_deref() != Some(m.as_str()),
+                        last(m),
+                        cooling(m),
+                        rank(m),
+                    )
+                })
+                .or(it.mirrors.first())
+                .cloned()
                 .unwrap_or_default()
         } else {
             it.host.clone()
@@ -874,80 +871,128 @@ pub(super) fn counts(
     cards: &[WrapperCard],
     paused: bool,
 ) -> Counts {
-    let t = tally(items.iter().filter(|i| !i.tentative));
-    let in_list = |l: List| items.iter().filter(|i| i.list == Some(l)).count();
-    Counts {
-        all: items.iter().filter(|i| !i.tentative).count(),
-        active: in_list(List::Active),
-        attention: in_list(List::Attention),
-        failed: in_list(List::Failed),
-        paused: in_list(List::Paused),
-        done: in_list(List::Done),
-        downloading: t.downloading,
-        waiting: t.waiting,
-        slowed: items.iter().filter(|i| i.slowed.is_some()).count(),
-        held: paused && items.iter().any(|i| i.list == Some(List::Active)),
-        left: items
-            .iter()
-            .filter(|i| i.list == Some(List::Active))
-            .map(|i| i.size.saturating_sub(i.done))
-            .sum(),
-        wrappers: cards.len(),
-        reading: wrappers
-            .iter()
-            .filter(|w| w.status == WrapperState::Unwrapping)
-            .count()
-            // A copied page being read, while it is looked at.
-            + items
-                .iter()
-                .filter(|i| {
-                    i.tentative
-                        && !i.looking_up
-                        && matches!(
-                            i.status,
-                            RowState::Queued | RowState::Resolving | RowState::Checking
-                        )
-                })
-                .count(),
-        passing: {
-            let queues = wrappers
-                .iter()
-                .filter(|w| w.status == WrapperState::Passing)
-                .map(|w| w.queue)
-                .chain(
-                    items
-                        .iter()
-                        .filter(|i| i.status == RowState::Passing && !i.looking_up)
-                        .map(|i| i.queue),
-                );
-            let (queued, now): (Vec<_>, Vec<_>) = queues.partition(Option::is_some);
-            Passing {
-                now: now.len(),
-                queued: queued.len(),
+    let mut all = 0usize;
+    let mut active = 0usize;
+    let mut attention = 0usize;
+    let mut failed = 0usize;
+    let mut paused_n = 0usize;
+    let mut done = 0usize;
+    let mut downloading = 0usize;
+    let mut waiting = 0usize;
+    let mut slowed = 0usize;
+    let mut left = 0u64;
+    let mut reading = 0usize;
+    let mut passing_now = 0usize;
+    let mut passing_queued = 0usize;
+    let mut checking = 0usize;
+    let mut ready = 0usize;
+
+    for i in items {
+        if !i.tentative {
+            all += 1;
+            match i.status {
+                RowState::Downloading | RowState::Resolving => downloading += 1,
+                RowState::Queued | RowState::Waiting | RowState::Checking => waiting += 1,
+                _ => {}
             }
+            if i.status == RowState::Checking {
+                checking += 1;
+            }
+            if i.not_started && i.source.is_some() {
+                ready += 1;
+            }
+        } else {
+            if !i.looking_up
+                && matches!(
+                    i.status,
+                    RowState::Queued | RowState::Resolving | RowState::Checking
+                )
+            {
+                reading += 1;
+            }
+            if i.looking_now {
+                checking += 1;
+            }
+        }
+        if !i.tentative && i.status != RowState::Checking && i.looking_now {
+            checking += 1;
+        }
+        match i.list {
+            Some(List::Active) => {
+                active += 1;
+                left += i.size.saturating_sub(i.done);
+            }
+            Some(List::Attention) => attention += 1,
+            Some(List::Failed) => failed += 1,
+            Some(List::Paused) => paused_n += 1,
+            Some(List::Done) => done += 1,
+            None => {}
+        }
+        if i.slowed.is_some() {
+            slowed += 1;
+        }
+        if i.status == RowState::Passing && !i.looking_up {
+            if i.queue.is_some() {
+                passing_queued += 1;
+            } else {
+                passing_now += 1;
+            }
+        }
+    }
+
+    let mut need_you = attention;
+    for w in wrappers {
+        match w.status {
+            WrapperState::Unwrapping => reading += 1,
+            WrapperState::Passing => {
+                if w.queue.is_some() {
+                    passing_queued += 1;
+                } else {
+                    passing_now += 1;
+                }
+            }
+            WrapperState::Captcha if !w.unread => need_you += 1,
+            _ => {}
+        }
+    }
+
+    let mut wrapper_files_to_start = 0usize;
+    let mut has_error = false;
+    let mut has_captcha = false;
+    for c in cards {
+        wrapper_files_to_start += c.to_start;
+        if c.status == WrapperState::Error {
+            has_error = true;
+        } else if c.status == WrapperState::Captcha {
+            has_captcha = true;
+        }
+    }
+
+    Counts {
+        all,
+        active,
+        attention,
+        failed,
+        paused: paused_n,
+        done,
+        downloading,
+        waiting,
+        slowed,
+        held: paused && active > 0,
+        left,
+        wrappers: cards.len(),
+        reading,
+        passing: Passing {
+            now: passing_now,
+            queued: passing_queued,
         },
-        checking: items
-            .iter()
-            .filter(|i| {
-                // A file nobody named yet whose page is opened to learn it
-                // counts here, waiting for the browser or not.
-                !i.tentative && i.status == RowState::Checking || i.looking_now
-            })
-            .count(),
-        need_you: in_list(List::Attention)
-            + wrappers
-                .iter()
-                .filter(|w| w.status == WrapperState::Captcha && !w.unread)
-                .count(),
-        ready: items
-            .iter()
-            .filter(|i| i.not_started && i.source.is_some() && !i.tentative)
-            .count(),
-        wrapper_files_to_start: cards.iter().map(|c| c.to_start).sum(),
-        // From the cards, which set aside a paste that lists nothing.
-        wrappers_alert: if cards.iter().any(|c| c.status == WrapperState::Error) {
+        checking,
+        need_you,
+        ready,
+        wrapper_files_to_start,
+        wrappers_alert: if has_error {
             Some(Alert::Critical)
-        } else if cards.iter().any(|c| c.status == WrapperState::Captcha) {
+        } else if has_captcha {
             Some(Alert::Attention)
         } else {
             None

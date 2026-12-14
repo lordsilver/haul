@@ -897,15 +897,19 @@ impl Engine {
         // Never coarser than the speeds are judged at.
         let tell_every = TELL_EVERY.min(cfg.throttling.tick);
         let streamed: Result<(), Fail> = async {
+            // Pin one timer across chunks so we don't register/cancel a Tokio
+            // timer-wheel entry on every 16 KiB chunk when `min_speed_kbps > 0`.
+            let stall_sleep =
+                tokio::time::sleep_until(tokio::time::Instant::from_std(window_at + window));
+            tokio::pin!(stall_sleep);
             loop {
                 // Woken at the window's end too, so a stalled connection
                 // is judged as well.
-                let judge_at = tokio::time::Instant::from_std(window_at + window);
                 let chunk = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err(Fail::Cancelled),
                     c = resp.chunk() => Some(c.map_err(|e| Fail::Transient(hosts::error_text(e)))?),
-                    _ = tokio::time::sleep_until(judge_at), if floor > 0.0 => None,
+                    _ = &mut stall_sleep, if floor > 0.0 => None,
                 };
                 if floor > 0.0 && window_at.elapsed() >= window {
                     let speed = (done - window_bytes) as f64 / window_at.elapsed().as_secs_f64();
@@ -919,6 +923,9 @@ impl Engine {
                         )));
                     }
                     (window_at, window_bytes) = (Instant::now(), done);
+                    stall_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::from_std(window_at + window));
                 }
                 let Some(chunk) = chunk else { continue };
                 let Some(chunk) = chunk else { return Ok(()) };

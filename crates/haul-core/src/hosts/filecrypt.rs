@@ -374,11 +374,45 @@ async fn refusal(r: reqwest::Response, what: &str) -> Result<reqwest::Response, 
     Ok(r)
 }
 
+/// Finds `needle` (ASCII) inside `haystack` case-insensitively without allocating.
+fn find_ascii_ci(haystack: &str, needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// The `.dlc` id a solved page's button holds.
 fn dlc_on(html: &str) -> Option<String> {
     let attribute = &DLC_BUTTON.captures(html)?[1];
-    let value = Regex::new(&format!(r#"(?i)\b{}="([\w-]+)""#, regex::escape(attribute))).ok()?;
-    Some(value.captures(html)?[1].to_string())
+    let attr_bytes = attribute.as_bytes();
+    let bytes = html.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = find_ascii_ci(&html[pos..], attr_bytes) {
+        let start = pos + rel;
+        let end = start + attr_bytes.len();
+        let word_before =
+            start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        if !word_before && bytes.get(end..end + 2) == Some(b"=\"") {
+            let val_start = end + 2;
+            let mut val_end = val_start;
+            while val_end < bytes.len()
+                && (bytes[val_end].is_ascii_alphanumeric()
+                    || bytes[val_end] == b'_'
+                    || bytes[val_end] == b'-')
+            {
+                val_end += 1;
+            }
+            if val_end > val_start && bytes.get(val_end) == Some(&b'"') {
+                return Some(html[val_start..val_end].to_string());
+            }
+        }
+        pos = start + 1;
+    }
+    None
 }
 
 /// The links of a solved page: its Click'n'Load data, decrypted here, or
@@ -487,10 +521,7 @@ fn table_rows(html: &str) -> Vec<Row> {
         .map(|c| {
             let whole = c.get(0).expect("the match");
             let tail = &html[whole.end()..];
-            let cells = tail
-                .to_ascii_lowercase()
-                .find("</tr>")
-                .map_or(tail, |end| &tail[..end]);
+            let cells = find_ascii_ci(tail, b"</tr>").map_or(tail, |end| &tail[..end]);
             let status = whole.as_str();
             let alive = if status.contains("offline") {
                 Some(false)

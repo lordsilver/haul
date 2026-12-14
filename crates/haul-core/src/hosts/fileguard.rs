@@ -66,11 +66,23 @@ fn solve<D: Digest + Clone>(
 ) -> Option<u64> {
     let mut salted = D::new();
     salted.update(salt.as_bytes());
+    let mut buf = [0u8; 20];
     (0..=max_number)
         .take_while(|number| !number.is_multiple_of(4096) || !stop.load(Ordering::Relaxed))
-        .find(|number| {
+        .find(|&number| {
+            // Format `u64` in decimal onto the stack to avoid a heap allocation per hash.
+            let mut n = number;
+            let mut i = buf.len();
+            loop {
+                i -= 1;
+                buf[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
             let mut hash = salted.clone();
-            hash.update(number.to_string().as_bytes());
+            hash.update(&buf[i..]);
             hash.finalize()[..] == *challenge
         })
 }

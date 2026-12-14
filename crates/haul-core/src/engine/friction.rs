@@ -319,10 +319,17 @@ impl Engine {
                 None => singles.push(ok),
             }
         }
-        // A single `.rar` or `.zip` is a standalone file, not a multi-part archive.
+        // Only a standalone `name.rar` (RarOld #0) or `name.zip` (ZipSplit last)
+        // is a single file; an explicit numbered part like `.part2.rar` is still
+        // a multi-part archive missing part 1.
         let mut archives = Vec::new();
         for (_, parts) in sets {
-            if parts.len() == 1 {
+            let standalone = parts.len() == 1
+                && matches!(
+                    (parts[0].0.form, parts[0].0.number),
+                    (crate::parts::Form::RarOld, 0) | (crate::parts::Form::ZipSplit, u32::MAX)
+                );
+            if standalone {
                 singles.push(parts[0].1);
             } else {
                 archives.push(parts);

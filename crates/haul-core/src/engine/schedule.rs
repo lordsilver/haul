@@ -82,7 +82,7 @@ impl Engine {
                             tracing::debug!(exit = %self.exit_name(exit), used = q.used, limit = q.limit, "{host} allowance");
                         }
                         lane.quota = quota;
-                        self.touch(&mut st);
+                        self.notify_views();
                     }
                 }
             }
@@ -116,31 +116,29 @@ impl Engine {
 
     fn schedule(&self) {
         let mut events = Vec::new();
-        // Copies looked for whatever the queue is doing: a wrapper's files
-        // wait for the user, paused.
+        let mut folded = Vec::new();
+        let read;
         {
             let mut st = self.lock();
+            // Copies looked for whatever the queue is doing: a wrapper's files
+            // wait for the user, paused.
             if std::mem::take(&mut st.merge_due) {
-                let folded = self.merge_copies(&mut st);
+                folded = self.merge_copies(&mut st);
                 if !folded.is_empty() {
                     self.touch(&mut st);
-                    drop(st);
-                    self.discard_parts(folded);
                 }
             }
-        }
-        // Releases read since: told once each, paused or not.
-        let read = {
-            let mut st = self.lock();
-            self.releases_read(&mut st, Instant::now())
-        };
-        self.emit(read);
-        {
-            let mut st = self.lock();
+            // Releases read since: told once each, paused or not.
+            let now = Instant::now();
+            read = self.releases_read(&mut st, now);
             if st.paused || st.moving || st.reconnecting || st.draining.is_some() {
+                drop(st);
+                if !folded.is_empty() {
+                    self.discard_parts(folded);
+                }
+                self.emit(read);
                 return;
             }
-            let now = Instant::now();
             let mut changed = self.auto_retry(&mut st, now);
             let mut running = st.items.values().filter(|i| i.running()).count();
             // No free slot: nothing to sort.
@@ -148,6 +146,11 @@ impl Engine {
                 if changed {
                     self.touch(&mut st);
                 }
+                drop(st);
+                if !folded.is_empty() {
+                    self.discard_parts(folded);
+                }
+                self.emit(read);
                 return;
             }
             // What downloads now against max_active_gb, by full size.
@@ -251,6 +254,10 @@ impl Engine {
                 self.touch(&mut st);
             }
         }
+        if !folded.is_empty() {
+            self.discard_parts(folded);
+        }
+        self.emit(read);
         self.emit(events);
     }
 

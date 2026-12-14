@@ -14,19 +14,10 @@ pub struct Http {
     /// The cookie jar both clients share.
     pub jar: Arc<reqwest::cookie::Jar>,
     pub(super) proxy: Option<String>,
-    pub(super) fresh: bool,
-    /// Clients that send a browser's user agent to the site (by
-    /// [`site_of`]) whose check that browser passed: Cloudflare's clearance
-    /// holds only with the user agent it was given to.
-    pub(super) as_browser: Arc<Mutex<HashMap<String, AsBrowser>>>,
-}
-
-/// [`Http`]'s clients with a browser's user agent, on the same cookie jar.
-#[derive(Clone)]
-pub(super) struct AsBrowser {
-    client: Client,
-    no_redirect: Client,
-    user_agent: String,
+    /// Browser `User-Agent` overrides by site ([`site_of`]) for sites whose
+    /// check a browser passed: Cloudflare's clearance holds only with the user
+    /// agent it was given to. Applied per request on the shared client pools.
+    pub(super) as_browser: Arc<Mutex<HashMap<String, (String, reqwest::header::HeaderValue)>>>,
 }
 
 impl Http {
@@ -46,7 +37,6 @@ impl Http {
             user_agent: user_agent.to_string(),
             jar,
             proxy: proxy.map(str::to_string),
-            fresh,
             as_browser: Arc::default(),
         })
     }
@@ -62,24 +52,19 @@ impl Http {
         let Ok(url) = url::Url::parse(&reach(page)) else {
             return;
         };
-        // The clients first: cookies sent without the user agent they hold
-        // with would only be turned away.
-        let as_browser = match user_agent.filter(|a| !a.is_empty() && *a != self.user_agent) {
-            Some(agent) => match clients(self.proxy.as_deref(), agent, self.fresh, &self.jar) {
-                Ok((client, no_redirect)) => Some(AsBrowser {
-                    client,
-                    no_redirect,
-                    user_agent: agent.to_string(),
-                }),
+        // Record the browser's User-Agent first: cookies sent without the user
+        // agent they hold with would only be turned away.
+        if let Some(agent) = user_agent.filter(|a| !a.is_empty() && *a != self.user_agent) {
+            match reqwest::header::HeaderValue::from_str(agent) {
+                Ok(header) => {
+                    crate::lock::held(&self.as_browser)
+                        .insert(site_of(page), (agent.to_string(), header));
+                }
                 Err(e) => {
-                    tracing::warn!("clients with the browser's user agent: {e}");
+                    tracing::warn!("invalid browser user agent: {e}");
                     return;
                 }
-            },
-            None => None,
-        };
-        if let Some(b) = as_browser {
-            crate::lock::held(&self.as_browser).insert(site_of(page), b);
+            }
         }
         for cookie in cookies {
             self.jar.add_cookie_str(cookie, &url);
@@ -91,16 +76,18 @@ impl Http {
     /// else as they are.
     pub fn for_page(&self, url: &str) -> Http {
         let as_browser = crate::lock::held(&self.as_browser);
-        let Some(b) = (!as_browser.is_empty())
+        let Some((ua, header)) = (!as_browser.is_empty())
             .then(|| as_browser.get(&site_of(url)))
             .flatten()
+            .cloned()
         else {
             return self.clone();
         };
+        drop(as_browser);
         Http {
-            client: b.client.clone(),
-            no_redirect: b.no_redirect.clone(),
-            user_agent: b.user_agent.clone(),
+            client: self.client.with_user_agent(header.clone()),
+            no_redirect: self.no_redirect.with_user_agent(header),
+            user_agent: ua,
             ..self.clone()
         }
     }
@@ -109,9 +96,19 @@ impl Http {
 /// A reqwest client whose every request goes where [`reach`] sends it: to
 /// its stand-in in stand-in mode, else where it says.
 #[derive(Clone, Debug, Default)]
-pub struct Client(reqwest::Client);
+pub struct Client {
+    inner: reqwest::Client,
+    user_agent: Option<reqwest::header::HeaderValue>,
+}
 
 impl Client {
+    fn with_user_agent(&self, user_agent: reqwest::header::HeaderValue) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            user_agent: Some(user_agent),
+        }
+    }
+
     pub fn get(&self, url: impl AsRef<str>) -> reqwest::RequestBuilder {
         self.request(reqwest::Method::GET, url)
     }
@@ -129,13 +126,20 @@ impl Client {
         method: reqwest::Method,
         url: impl AsRef<str>,
     ) -> reqwest::RequestBuilder {
-        self.0.request(method, reach(url.as_ref()).as_ref())
+        let req = self.inner.request(method, reach(url.as_ref()).as_ref());
+        match &self.user_agent {
+            Some(ua) => req.header(reqwest::header::USER_AGENT, ua.clone()),
+            None => req,
+        }
     }
 }
 
 impl From<reqwest::Client> for Client {
-    fn from(client: reqwest::Client) -> Self {
-        Self(client)
+    fn from(inner: reqwest::Client) -> Self {
+        Self {
+            inner,
+            user_agent: None,
+        }
     }
 }
 
@@ -209,7 +213,7 @@ pub(super) fn clients(
             }
             b = b.proxy(p);
         }
-        b.build().map(Client).map_err(|e| e.to_string())
+        b.build().map(Client::from).map_err(|e| e.to_string())
     };
     Ok((build(true)?, build(false)?))
 }
