@@ -15,7 +15,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, RwLock},
+    sync::{
+        Arc, LazyLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -80,6 +83,8 @@ const PRESERVED_SITES: &[&str] = &[
 ];
 
 static ENGINE: LazyLock<RwLock<Option<Arc<AdblockEngine>>>> = LazyLock::new(|| RwLock::new(None));
+static REFRESHING: AtomicBool = AtomicBool::new(false);
+const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
 
 fn cache_path(data_dir: &Path) -> PathBuf {
     data_dir.join("adblock").join("engine.dat")
@@ -106,7 +111,20 @@ pub fn spawn_init(data_dir: PathBuf) {
     if fresh {
         return;
     }
+    if REFRESHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
     tokio::spawn(async move {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REFRESHING.store(false, Ordering::Release);
+            }
+        }
+        let _reset = Reset;
         if let Err(e) = refresh_lists(&path).await {
             tracing::debug!("adblock filter list refresh skipped: {e}");
         }
@@ -125,7 +143,9 @@ async fn refresh_lists(cache: &Path) -> Result<(), String> {
         if !resp.status().is_success() {
             return Err(format!("{url}: HTTP {}", resp.status()));
         }
-        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let text = hosts::read_text_bounded(resp, MAX_LIST_BYTES)
+            .await
+            .map_err(|e| e.to_string())?;
         combined.push_str(&text);
         combined.push('\n');
     }
@@ -196,7 +216,11 @@ fn is_preserved_third_party(url: &str) -> bool {
         return true;
     }
     // Preserve Google's reCAPTCHA endpoints without allowing Google ads.
-    site == "google.com" && url.contains("/recaptcha")
+    url::Url::parse(url).is_ok_and(|u| {
+        u.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("www.google.com") || h.eq_ignore_ascii_case("google.com")
+        }) && u.path().starts_with("/recaptcha")
+    })
 }
 
 /// Decides whether a non-Document subresource request from `page_url` should

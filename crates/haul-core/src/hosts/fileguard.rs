@@ -145,7 +145,7 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
             "fileguard.cc answered HTTP {status}; open the page"
         )));
     }
-    let html = r.text().await?;
+    let html = super::read_text_bounded(r, super::HTML_LIMIT).await?;
     // A session that passed this vault's gate before is shown its links.
     let shown = target_links(&html);
     if !shown.is_empty() {
@@ -160,12 +160,13 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
             "fileguard.cc answered without its proof-of-work form; open the page",
         ));
     };
-    // Where the page's own widget asks, and where fileguard.cc has it otherwise.
+    // Where the page's own widget asks, constrained to the same origin, else the default endpoint.
     let challenge_url = CHALLENGE_URL
         .captures(&html)
         .and_then(|c| {
-            let page = url::Url::parse(&page).ok()?;
-            page.join(&c[1].replace("&amp;", "&")).ok()
+            let parsed = url::Url::parse(&page).ok()?;
+            let joined = parsed.join(&c[1].replace("&amp;", "&")).ok()?;
+            super::same_origin(&page, &joined).then_some(joined)
         })
         .map_or_else(|| format!("{base}/altcha_challenge.php"), String::from);
     let r = cx
@@ -183,15 +184,15 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
             "fileguard.cc challenge answered HTTP {status}; open the page"
         )));
     }
-    let challenge: Challenge = match r.json().await {
+    let bytes = super::read_bounded(r, super::JSON_LIMIT).await?;
+    let challenge: Challenge = match serde_json::from_slice(&bytes) {
         Ok(challenge) => challenge,
         // A page where the challenge should be, a browser check say.
-        Err(e) if e.is_decode() => {
+        Err(_) => {
             return Err(ResolveError::person(
                 "fileguard.cc answered without its proof-of-work challenge; open the page",
             ));
         }
-        Err(e) => return Err(e.into()),
     };
     // A challenge Haul cannot work is still one a browser can.
     let unsolved = |why: &str| {
@@ -206,6 +207,10 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
     let Some(target) = unhex(&challenge.challenge) else {
         return Err(unsolved("is not hexadecimal"));
     };
+    const MAX_POW_ITERATIONS: u64 = 10_000_000;
+    if challenge.max_number > MAX_POW_ITERATIONS {
+        return Err(unsolved("asks for too many iterations"));
+    }
     let number = {
         let (salt, max) = (challenge.salt.clone(), challenge.max_number);
         let stop = Arc::new(AtomicBool::new(false));
@@ -245,7 +250,7 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
             "refused the solve (HTTP {status})"
         )));
     }
-    let solved = r.text().await?;
+    let solved = super::read_text_bounded(r, super::HTML_LIMIT).await?;
     let urls = target_links(&solved);
     if urls.is_empty() {
         return Err(ResolveError::failed(

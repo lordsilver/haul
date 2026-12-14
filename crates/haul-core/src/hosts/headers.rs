@@ -91,12 +91,62 @@ pub(crate) fn unsatisfied_total(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
-/// Seconds from `Retry-After`, or `default` when absent or a date.
+/// Upper bounds for bounded body reads so a redirected binary file or hostile
+/// endpoint cannot OOM the process.
+pub(crate) const HTML_LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const JSON_LIMIT: usize = 4 * 1024 * 1024;
+pub(crate) const DLC_LIMIT: usize = 4 * 1024 * 1024;
+/// Upper bound on `Retry-After` waits (24 hours).
+const MAX_RETRY_AFTER: u64 = 86_400;
+
+/// Reads at most `max` bytes from `r`, slicing the final chunk cleanly.
+pub(crate) async fn read_bounded(
+    mut r: reqwest::Response,
+    max: usize,
+) -> Result<Vec<u8>, reqwest::Error> {
+    let cap = content_length(r.headers())
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max));
+    let mut out = Vec::with_capacity(cap);
+    while out.len() < max {
+        let Some(chunk) = r.chunk().await? else {
+            break;
+        };
+        let room = max - out.len();
+        out.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    Ok(out)
+}
+
+/// Reads at most `max` bytes from `r` as UTF-8 (lossy).
+pub(crate) async fn read_text_bounded(
+    r: reqwest::Response,
+    max: usize,
+) -> Result<String, reqwest::Error> {
+    let bytes = read_bounded(r, max).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Seconds from `Retry-After`, or `default` when absent or a date, capped at 24h.
 pub(crate) fn retry_after(headers: &HeaderMap, default: u64) -> u64 {
     headers
         .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok()?.trim().parse().ok())
+        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
         .unwrap_or(default)
+        .min(MAX_RETRY_AFTER)
+}
+
+/// A 429 from `host` as the wait it asks for, checked *before* Cloudflare's
+/// `challenged()` so a 503 challenge still escalates to impersonation/browser.
+pub(super) fn wait_429(
+    r: &reqwest::Response,
+    host: &str,
+    otherwise: u64,
+) -> Result<(), ResolveError> {
+    if r.status().as_u16() == 429 {
+        return wait_from(r, host, otherwise);
+    }
+    Ok(())
 }
 
 /// A 429 or 503 as the wait it asks for: a rate limit, not a refusal.
@@ -131,8 +181,11 @@ pub(crate) fn wait_from(
 /// can fix in a browser.
 pub(super) fn gone_or_broken(r: &reqwest::Response) -> Result<(), ResolveError> {
     let status = r.status().as_u16();
-    if matches!(status, 404 | 410) || status >= 500 {
+    if matches!(status, 404 | 410) {
         return Err(ResolveError::Failed(format!("HTTP {status}")));
+    }
+    if status >= 500 {
+        return Err(ResolveError::Network(format!("HTTP {status}")));
     }
     Ok(())
 }
@@ -155,7 +208,7 @@ pub(super) async fn api_json<T: serde::de::DeserializeOwned>(
     // A refusal may say why in the host's own words, which the resolver
     // reads; one that does not is a plain refusal.
     let refused = status >= 400;
-    r.json().await.map_err(|e| {
+    let bytes = read_bounded(r, JSON_LIMIT).await.map_err(|e| {
         if refused {
             ResolveError::Failed(format!("{host}: HTTP {status}"))
         } else {
@@ -163,6 +216,13 @@ pub(super) async fn api_json<T: serde::de::DeserializeOwned>(
                 "{host}: not the answer expected ({})",
                 error_text(e)
             ))
+        }
+    })?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        if refused {
+            ResolveError::Failed(format!("{host}: HTTP {status}"))
+        } else {
+            ResolveError::Network(format!("{host}: not the answer expected ({e})"))
         }
     })
 }

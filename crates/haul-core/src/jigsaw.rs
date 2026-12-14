@@ -69,16 +69,28 @@ pub fn data_uri(uri: &str) -> Option<Vec<u8>> {
         .then(|| base64::engine::general_purpose::STANDARD.decode(data).ok())?
 }
 
+/// Maximum width or height accepted for untrusted puzzle images (OOM guard).
+const MAX_IMAGE_DIM: u32 = 4096;
+
+fn decode_bounded(bytes: &[u8], label: &str) -> Result<image::DynamicImage, String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("{label}: {e}"))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("{label}: {e}"))?;
+    if w == 0 || h == 0 || w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+        return Err(format!("{label}: image dimensions {w}x{h} out of bounds"));
+    }
+    image::load_from_memory(bytes).map_err(|e| format!("{label}: {e}"))
+}
+
 /// Where the puzzle's pieces go, or why that is not clear.
 pub fn solve(puzzle: &Puzzle) -> Result<Answer, String> {
-    let picture = image::load_from_memory(&puzzle.picture)
-        .map_err(|e| format!("the puzzle's picture: {e}"))?
-        .to_rgb8();
+    let picture = decode_bounded(&puzzle.picture, "the puzzle's picture")?.to_rgb8();
     let mut pieces = Vec::new();
     for p in &puzzle.pieces {
-        let image = image::load_from_memory(&p.image)
-            .map_err(|e| format!("a puzzle piece: {e}"))?
-            .to_rgba8();
+        let image = decode_bounded(&p.image, "a puzzle piece")?.to_rgba8();
         pieces.push((image, p.width));
     }
     Ok(solve_images(&picture, &pieces))

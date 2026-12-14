@@ -139,6 +139,42 @@ impl From<reqwest::Client> for Client {
     }
 }
 
+fn is_loopback_or_link_local(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        Some(url::Host::Ipv6(v6)) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_link_local() || v4.is_unspecified())
+        }
+        Some(url::Host::Domain(d)) => {
+            d.eq_ignore_ascii_case("localhost") || d.to_ascii_lowercase().ends_with(".localhost")
+        }
+        None => false,
+    }
+}
+
+/// Redirect policy that follows up to 10 redirects while refusing cross-zone
+/// redirects from a public host to loopback or link-local addresses (SSRF).
+fn safe_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let started_local = attempt
+            .previous()
+            .first()
+            .is_some_and(is_loopback_or_link_local);
+        if !started_local && is_loopback_or_link_local(attempt.url()) {
+            return attempt.error("refused redirect to local address");
+        }
+        attempt.follow()
+    })
+}
+
 /// A route's two clients, following redirects and not, on cookie jar `jar`.
 pub(super) fn clients(
     proxy: Option<&str>,
@@ -156,6 +192,8 @@ pub(super) fn clients(
             .read_timeout(Duration::from_secs(60));
         if !follow {
             b = b.redirect(reqwest::redirect::Policy::none());
+        } else if !stand_in {
+            b = b.redirect(safe_redirect_policy());
         }
         if fresh {
             b = b.pool_max_idle_per_host(0);

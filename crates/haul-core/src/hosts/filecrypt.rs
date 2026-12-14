@@ -350,6 +350,7 @@ const NOT_FOUND: &str =
 /// `r` when it is the page to read; else what it is instead: a rate limit to
 /// wait out, a container that is gone, or a refusal a person may get past.
 async fn refusal(r: reqwest::Response, what: &str) -> Result<reqwest::Response, ResolveError> {
+    super::wait_429(&r, "filecrypt.cc", 90)?;
     // Cloudflare's check in front of the page (with a 403, or a 503): a
     // browser passes it, which the desktop app does out of sight.
     if super::generic::challenged(r.headers()) {
@@ -548,7 +549,7 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
     let _one_at_a_time = SOLVING.lock().await;
     let r = cx.http.client.get(&page).send().await?;
     let r = refusal(r, "its page").await?;
-    let html = r.text().await?;
+    let html = super::read_text_bounded(r, super::HTML_LIMIT).await?;
     // A session that passed this container's gate before is shown its links.
     if shows_links(&html) {
         return solved(cx, &html).await;
@@ -576,7 +577,10 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.as_str())
     };
-    let resolve = |link: &str| url::Url::parse(&page).ok()?.join(link.trim()).ok();
+    let resolve = |link: &str| {
+        let u = url::Url::parse(&page).ok()?.join(link.trim()).ok()?;
+        super::same_origin(&page, &u).then_some(u)
+    };
     let Some(session) = attr("session").and_then(resolve) else {
         return Err(ResolveError::person(
             "filecrypt.cc's checkbox says nowhere to ask; open the page",
@@ -589,7 +593,11 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
     let nonce = probe_nonce();
     let mut probe_id = String::new();
     let probes = attr("px").unwrap_or_default().split(',');
-    for mut probe in probes.filter(|p| !p.trim().is_empty()).filter_map(resolve) {
+    for mut probe in probes
+        .filter(|p| !p.trim().is_empty())
+        .filter_map(resolve)
+        .take(5)
+    {
         probe.query_pairs_mut().append_pair("t", &nonce);
         let answer = cx
             .http
@@ -601,7 +609,10 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
             .send()
             .await;
         let id = match answer {
-            Ok(r) if r.status().is_success() => r.json::<serde_json::Value>().await.ok(),
+            Ok(r) if r.status().is_success() => super::read_bounded(r, super::JSON_LIMIT)
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()),
             _ => None,
         };
         if let Some(id) = id
@@ -630,11 +641,9 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
         .send()
         .await?;
     let r = refusal(r, "for its challenge").await?;
-    let answer: serde_json::Value = match r.json().await {
-        Ok(answer) => answer,
-        Err(e) if e.is_decode() => serde_json::Value::Null,
-        Err(e) => return Err(e.into()),
-    };
+    let bytes = super::read_bounded(r, super::JSON_LIMIT).await?;
+    let answer: serde_json::Value =
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
     let challenge = &answer["challenge"];
     let (Some(challenge_id), Some(challenge_hex)) =
         (challenge["id"].as_str(), challenge["challenge"].as_str())
@@ -690,7 +699,7 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
         .send()
         .await?;
     let r = refusal(r, "its form").await?;
-    let html = r.text().await?;
+    let html = super::read_text_bounded(r, super::HTML_LIMIT).await?;
     if shows_links(&html) {
         return solved(cx, &html).await;
     }
@@ -713,6 +722,7 @@ async fn from_dlc(cx: &Cx<'_>, id: &str) -> Result<Unwrapped, ResolveError> {
         .get(format!("{}/DLC/{id}.dlc", cx.cfg.endpoints.filecrypt))
         .send()
         .await?;
+    super::wait_429(&r, "filecrypt.cc", 90)?;
     if super::generic::challenged(r.headers()) {
         let dlc_url = format!("{}/DLC/{id}.dlc", cx.cfg.endpoints.filecrypt);
         return Err(super::generic::guarded_by(&dlc_url, r).await);
@@ -730,7 +740,7 @@ async fn from_dlc(cx: &Cx<'_>, id: &str) -> Result<Unwrapped, ResolveError> {
             "filecrypt.cc answered its .dlc link with a web page; solve its gate in a browser",
         ));
     }
-    let bytes = r.bytes().await?;
+    let bytes = super::read_bounded(r, super::DLC_LIMIT).await?;
     if bytes.trim_ascii().is_empty() {
         // What filecrypt.cc sends for an id its page has not handed out.
         return Err(ResolveError::failed(

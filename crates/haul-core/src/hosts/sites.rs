@@ -153,7 +153,7 @@ impl Site for Mediafire {
     }
 
     fn look<'a>(&self, cx: &'a Cx<'a>, url: &'a str) -> Fut<'a, Look> {
-        Box::pin(async move { mediafire::probe(cx, url).await.into() })
+        Box::pin(mediafire::look(cx, url))
     }
 }
 

@@ -121,7 +121,7 @@ async fn checker(cx: &Cx<'_>, urls: &[&str]) -> Option<String> {
     if !r.status().is_success() {
         return None;
     }
-    r.text().await.ok()
+    super::read_text_bounded(r, super::HTML_LIMIT).await.ok()
 }
 
 async fn check(cx: &Cx<'_>, url: &str) -> Option<Checked> {
@@ -212,14 +212,19 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         .form(&[("dl_no_ssl", "on"), ("dlinline", "on")])
         .send()
         .await?;
-    super::rate_limited(&r)?;
+    super::wait_429(&r, "1fichier", 90)?;
     if super::generic::challenged(r.headers()) {
         return Err(super::generic::guarded_by(url, r).await);
     }
-    if matches!(r.status().as_u16(), 404 | 410) {
+    super::rate_limited(&r)?;
+    let status = r.status().as_u16();
+    if matches!(status, 404 | 410) {
         return Err(ResolveError::gone(GONE));
     }
-    let html = r.text().await?;
+    if status >= 500 {
+        return Err(ResolveError::Network(format!("1fichier: HTTP {status}")));
+    }
+    let html = super::read_text_bounded(r, super::HTML_LIMIT).await?;
     if let Some(link) = OK_LINK.iter().find_map(|re| re.captures(&html)) {
         return Ok(vec![Entry {
             url: link[1].to_string(),

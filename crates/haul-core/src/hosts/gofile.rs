@@ -18,6 +18,9 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         ));
     };
     let id = super::last_path_part(url);
+    if !super::safe_path_segment(id) {
+        return Err(ResolveError::failed("gofile: bad link id"));
+    }
     let base = &cx.cfg.endpoints.gofile;
     let j = cx
         .http
@@ -46,11 +49,21 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         status => return Err(ResolveError::Failed(format!("gofile: {status}"))),
     }
     let mut out = Vec::new();
-    walk(&j["data"], &token, &mut out);
+    walk(&j["data"], base, &token, &mut out);
     Ok(out)
 }
 
-fn walk(node: &Value, token: &str, out: &mut Vec<Entry>) {
+fn token_headers(link: &str, base: &str, token: &str) -> BTreeMap<String, String> {
+    let send_cookie =
+        url::Url::parse(link).is_ok_and(|u| u.scheme() == "https" || super::same_origin(base, &u));
+    if send_cookie {
+        BTreeMap::from([("Cookie".into(), format!("accountToken={token}"))])
+    } else {
+        BTreeMap::new()
+    }
+}
+
+fn walk(node: &Value, base: &str, token: &str, out: &mut Vec<Entry>) {
     if node["type"] == "file"
         && let Some(link) = node["link"].as_str()
     {
@@ -58,7 +71,7 @@ fn walk(node: &Value, token: &str, out: &mut Vec<Entry>) {
             url: link.to_string(),
             name: node["name"].as_str().map(str::to_string),
             size: node["size"].as_u64(),
-            headers: BTreeMap::from([("Cookie".into(), format!("accountToken={token}"))]),
+            headers: token_headers(link, base, token),
             checksum: node["md5"]
                 .as_str()
                 .and_then(|h| Checksum::from_hex(Algo::Md5, h)),
@@ -71,13 +84,13 @@ fn walk(node: &Value, token: &str, out: &mut Vec<Entry>) {
     };
     for child in children.values() {
         if child["type"] == "folder" {
-            walk(child, token, out);
+            walk(child, base, token, out);
         } else if let Some(link) = child["link"].as_str() {
             out.push(Entry {
                 url: link.to_string(),
                 name: child["name"].as_str().map(str::to_string),
                 size: child["size"].as_u64(),
-                headers: BTreeMap::from([("Cookie".into(), format!("accountToken={token}"))]),
+                headers: token_headers(link, base, token),
                 checksum: child["md5"]
                     .as_str()
                     .and_then(|h| Checksum::from_hex(Algo::Md5, h)),

@@ -35,10 +35,11 @@ async fn lookup(cx: &Cx<'_>, url: &str) -> Result<File, ResolveError> {
         .get(format!("{base}/d/{short}"))
         .send()
         .await?;
-    super::rate_limited(&r)?;
+    super::wait_429(&r, "rootz", 90)?;
     if super::generic::challenged(r.headers()) {
         return Err(super::generic::guarded_by(url, r).await);
     }
+    super::rate_limited(&r)?;
     let status = r.status().as_u16();
     if matches!(status, 404 | 410) {
         return Err(ResolveError::gone(DELETED));
@@ -46,7 +47,7 @@ async fn lookup(cx: &Cx<'_>, url: &str) -> Result<File, ResolveError> {
     if status >= 500 {
         return Err(ResolveError::Network(format!("rootz: HTTP {status}")));
     }
-    let page = r.text().await?;
+    let page = super::read_text_bounded(r, super::HTML_LIMIT).await?;
     let token = TOKEN
         .captures(&page)
         .map(|c| c[1].to_string())

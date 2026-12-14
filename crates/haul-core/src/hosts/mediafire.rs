@@ -82,7 +82,7 @@ fn button(page: &str) -> Option<String> {
         }
         String::from_utf8(STANDARD.decode(found).ok()?)
             .ok()
-            .filter(|u| u.starts_with("http"))
+            .filter(|u| super::is_http(u))
     })
 }
 
@@ -96,9 +96,17 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         .get(format!("{base}/file/{key}"))
         .send()
         .await?;
-    super::rate_limited(&page)?;
+    super::wait_429(&page, "mediafire", 90)?;
     if super::generic::challenged(page.headers()) {
         return Err(super::generic::guarded_by(url, page).await);
+    }
+    super::rate_limited(&page)?;
+    let status = page.status().as_u16();
+    if matches!(status, 404 | 410) {
+        return Err(ResolveError::gone("mediafire: the file was deleted"));
+    }
+    if status >= 500 {
+        return Err(ResolveError::Network(format!("mediafire: HTTP {status}")));
     }
     // A file mediafire took down still has its info; its page says why.
     if page.url().path().contains("error.php") {
@@ -112,7 +120,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             "mediafire: the file is not available (mediafire error {errno})"
         )));
     }
-    let page = page.text().await?;
+    let page = super::read_text_bounded(page, super::HTML_LIMIT).await?;
     let address = button(&page).ok_or_else(|| {
         ResolveError::person("mediafire: its page gave no download button: open it")
     })?;
@@ -125,13 +133,17 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
     }])
 }
 
-pub(super) async fn probe(cx: &Cx<'_>, url: &str) -> Option<Probed> {
-    let info = info(cx, &key_of(url).ok()?).await.ok()?;
-    Some(Probed {
-        name: info.name,
-        size: Some(info.size),
-        checksum: info.checksum,
-    })
+pub(super) async fn look(cx: &Cx<'_>, url: &str) -> super::Look {
+    let Ok(key) = key_of(url) else {
+        return super::Look::Unknown;
+    };
+    super::look_from(info(cx, &key).await.map(|info| {
+        Some(Probed {
+            name: info.name,
+            size: Some(info.size),
+            checksum: info.checksum,
+        })
+    }))
 }
 
 #[cfg(test)]

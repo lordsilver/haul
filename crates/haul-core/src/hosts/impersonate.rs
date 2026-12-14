@@ -34,7 +34,7 @@ fn build_client(proxy: Option<&str>, follow_redirects: bool) -> Result<primp::Cl
         b = b.redirect(primp::redirect::Policy::none());
     }
     if let Some(proxy_url) = proxy {
-        let p = primp::Proxy::all(proxy_url).map_err(|e| e.to_string())?;
+        let p = primp::Proxy::all(super::http::remote_dns(proxy_url)).map_err(|e| e.to_string())?;
         b = b.proxy(p);
     } else {
         b = b.no_proxy();

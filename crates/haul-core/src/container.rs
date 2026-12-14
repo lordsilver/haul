@@ -148,6 +148,9 @@ pub async fn parse_dlc(
     service: &str,
     raw: &[u8],
 ) -> Result<Vec<Link>, String> {
+    if raw.len() > crate::hosts::DLC_LIMIT {
+        return Err("DLC file is too large".into());
+    }
     let data: String = raw
         .iter()
         .filter(|b| b.is_ascii())
@@ -158,15 +161,14 @@ pub async fn parse_dlc(
         return Err("not a DLC file".into());
     }
     let (body, dlc_key) = data.split_at(data.len() - 88);
-    let response = http
-        .get(format!(
-            "{service}?srcType=dlc&destType=pylo&data={dlc_key}"
-        ))
+    let resp = http
+        .get(service)
+        .query(&[("srcType", "dlc"), ("destType", "pylo"), ("data", dlc_key)])
         .timeout(std::time::Duration::from_secs(20))
         .send()
         .await
-        .map_err(|e| format!("JDownloader key service: {}", e.without_url()))?
-        .text()
+        .map_err(|e| format!("JDownloader key service: {}", e.without_url()))?;
+    let response = crate::hosts::read_text_bounded(resp, 64 * 1024)
         .await
         .map_err(|e| format!("JDownloader key service: {}", e.without_url()))?;
     let Some(rc) = RC.captures(&response) else {

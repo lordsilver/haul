@@ -72,12 +72,15 @@ impl FsNode {
 fn filesystem_path(url: &str) -> Option<String> {
     let parsed = url::Url::parse(url).ok()?;
     let rest = parsed.path().strip_prefix("/d/")?.trim_matches('/');
-    (!rest.is_empty()).then(|| rest.to_string())
+    if rest.is_empty() || rest.split('/').any(|seg| !super::safe_path_segment(seg)) {
+        return None;
+    }
+    Some(rest.to_string())
 }
 
 fn filesystem_download_url(base: &str, fs_path: &str, child: Option<&FsNode>) -> String {
     if let Some(node) = child {
-        if let Some(id) = node.id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(id) = node.id.as_deref().filter(|s| super::safe_path_segment(s)) {
             return format!("{base}/api/filesystem/{id}?attach");
         }
         if let Ok(mut u) = url::Url::parse(&format!("{base}/api/filesystem/{fs_path}")) {

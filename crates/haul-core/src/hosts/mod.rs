@@ -275,7 +275,7 @@ pub(crate) fn error_text(e: reqwest::Error) -> String {
 
 impl From<reqwest::Error> for ResolveError {
     fn from(e: reqwest::Error) -> Self {
-        let network = e.is_connect() || e.is_timeout();
+        let network = e.is_connect() || e.is_timeout() || e.is_request() || e.is_body();
         let message = error_text(e);
         if network {
             Self::Network(message)
@@ -283,6 +283,27 @@ impl From<reqwest::Error> for ResolveError {
             Self::Failed(message)
         }
     }
+}
+
+/// Whether `target` shares scheme, host, and effective port with `base_url`.
+pub(super) fn same_origin(base_url: &str, target: &url::Url) -> bool {
+    let Ok(base) = url::Url::parse(base_url) else {
+        return false;
+    };
+    base.scheme() == target.scheme()
+        && base.host() == target.host()
+        && base.port_or_known_default() == target.port_or_known_default()
+}
+
+/// Whether `s` is safe to interpolate as a single URL path segment.
+pub(super) fn safe_path_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && !s.contains("..")
+        && !s
+            .bytes()
+            .any(|b| b <= b' ' || b == 0x7f || matches!(b, b'/' | b'\\' | b'?' | b'#' | b'@'))
 }
 
 /// The allowance of the address `cx` reaches `host` from, for a host that

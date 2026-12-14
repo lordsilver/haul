@@ -28,7 +28,7 @@ async fn page(cx: &Cx<'_>, url: &str) -> Result<Option<String>, ResolveError> {
     if status >= 500 {
         return Err(ResolveError::Network(format!("ddownload: HTTP {status}")));
     }
-    let page = r.text().await?;
+    let page = super::read_text_bounded(r, super::HTML_LIMIT).await?;
     if page.contains("File Not Found") {
         return Err(ResolveError::gone(DELETED));
     }

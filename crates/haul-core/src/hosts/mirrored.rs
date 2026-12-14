@@ -58,7 +58,7 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
         .ok_or_else(|| ResolveError::failed("mirrored.to: the hosts' table moved"))?;
     let table = fetch(cx, &format!("{base}{table}"), &links_url).await?;
     let mut urls = Vec::new();
-    for getlink in GETLINK.captures_iter(&table) {
+    for getlink in GETLINK.captures_iter(&table).take(64) {
         let getlink = format!("{base}{}", super::decode_entities(&getlink[1]));
         // A host's page that does not answer leaves that host out.
         if let Ok(shown) = fetch(cx, &getlink, &links_url).await
@@ -97,10 +97,11 @@ async fn fetch(cx: &Cx<'_>, url: &str, referer: &str) -> Result<String, ResolveE
         .header(REFERER, referer)
         .send()
         .await?;
-    super::wait_from(&r, "mirrored.to", 60)?;
+    super::wait_429(&r, "mirrored.to", 60)?;
     if super::generic::challenged(r.headers()) {
         return Err(super::generic::guarded_by(url, r).await);
     }
+    super::wait_from(&r, "mirrored.to", 60)?;
     let status = r.status().as_u16();
     if matches!(status, 404 | 410) {
         return Err(ResolveError::gone(format!("mirrored.to: HTTP {status}")));
@@ -111,5 +112,5 @@ async fn fetch(cx: &Cx<'_>, url: &str, referer: &str) -> Result<String, ResolveE
     if status >= 400 {
         return Err(ResolveError::Failed(format!("mirrored.to: HTTP {status}")));
     }
-    Ok(r.text().await?)
+    Ok(super::read_text_bounded(r, super::HTML_LIMIT).await?)
 }
