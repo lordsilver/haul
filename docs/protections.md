@@ -107,3 +107,16 @@ walks other sites through the generic route. Probed 2026-12-14:
   file page means "re-mint", not a loop), can be single-use (a `HEAD`
   preflight burns the nonce unless exempted), and can bind to IP or user
   agent.
+- Throttled hosts throttle in identifiable shapes, and two of them cut
+  against haul's defaults: a strict parallel-connection cap (free-tier
+  lockers typically allow 1 stream per IP; an nginx `limit_conn` counts
+  concurrent HTTP/2 streams too, so multiplexing does not evade it) turns
+  `AT_ONCE = 32` into a `429`/`503`/`RST` source rather than a speedup;
+  and `Accept-Ranges: none` (deliberate — range sockets are how a download
+  manager multiplies a per-connection `limit_rate`) means `Range` requests
+  answer with a full `200`, so pause/resume has nothing to anchor to. When
+  a `429`/`503` arrives, honor `Retry-After` and back off past it: sticky
+  rate limiters (`mitigation_timeout`, fail2ban-style ladders) reset the
+  penalty TTL on every premature hit, so polling faster than the stated
+  interval locks haul out indefinitely, and a proxy tarpit holding the
+  socket open 5–30 s before answering is not a hung transfer.
