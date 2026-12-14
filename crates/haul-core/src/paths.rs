@@ -41,6 +41,7 @@ pub fn pass_profiles(data_dir: &Path) -> PathBuf {
 /// another, Edge) in `chrome` there, since Edge's profile is not Chrome's to
 /// open.
 pub fn pass_profile(data_dir: &Path, site: &str, second: bool) -> PathBuf {
+    let site = safe(site);
     match second {
         false => pass_profiles(data_dir).join(site),
         true => pass_profiles(data_dir).join("chrome").join(site),
@@ -50,7 +51,7 @@ pub fn pass_profile(data_dir: &Path, site: &str, second: bool) -> PathBuf {
 /// The picture of `site`'s last page that wanted a person, among the
 /// profiles ([`pass_profiles`]).
 pub fn wants_person_shot(data_dir: &Path, site: &str) -> PathBuf {
-    pass_profiles(data_dir).join(format!("{site}{WANTS_PERSON}"))
+    pass_profiles(data_dir).join(format!("{}{WANTS_PERSON}", safe(site)))
 }
 
 /// How such a picture's file name ends.
@@ -87,10 +88,37 @@ pub fn download_dir() -> PathBuf {
 }
 
 /// Device names Windows refuses as file names, with or without an extension.
-const RESERVED: [&str; 22] = [
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+const RESERVED: [&str; 26] = [
+    "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL", "COM0", "COM1", "COM2", "COM3", "COM4",
+    "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+    "LPT7", "LPT8", "LPT9",
 ];
+
+/// Unicode bidirectional control characters that can spoof a file's extension.
+pub(crate) fn is_bidi(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Whether `name`'s stem is a Windows reserved device name (including
+/// superscript `COM¹..³` / `LPT¹..³` aliases recognized by Win32).
+pub(crate) fn is_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end();
+    if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        return true;
+    }
+    let mut chars = stem.chars();
+    let prefix: String = chars.by_ref().take(3).collect();
+    if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+        && let Some(d) = chars.next()
+        && chars.next().is_none()
+    {
+        return matches!(d, '\u{00B9}' | '\u{00B2}' | '\u{00B3}');
+    }
+    false
+}
 
 const MAX_NAME: usize = 200;
 
@@ -99,8 +127,9 @@ const MAX_NAME: usize = 200;
 pub fn safe(name: &str) -> String {
     let cleaned: String = name
         .chars()
+        .filter(|&c| !is_bidi(c))
         .map(|c| {
-            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c < ' ' {
+            if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || c.is_control() {
                 '_'
             } else {
                 c
@@ -111,8 +140,7 @@ pub fn safe(name: &str) -> String {
     if trimmed.is_empty() {
         return "file".into();
     }
-    let stem = trimmed.split('.').next().unwrap_or_default().trim_end();
-    let mut out = if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+    let mut out = if is_reserved_name(trimmed) {
         format!("_{trimmed}")
     } else {
         trimmed.to_string()
@@ -143,6 +171,17 @@ pub fn safe(name: &str) -> String {
             cut -= 1;
         }
         out = format!("{}{tail}", &out[..cut]);
+        // Truncating without a tail can land on a trailing space or dot, which
+        // Windows strips silently.
+        let trimmed = out.trim_matches([' ', '.']);
+        if trimmed.is_empty() {
+            return "file".into();
+        }
+        out = if is_reserved_name(trimmed) {
+            format!("_{trimmed}")
+        } else {
+            trimmed.to_string()
+        };
     }
     out
 }
@@ -154,7 +193,7 @@ pub fn subfolder(value: &str) -> PathBuf {
     value
         .split(['/', '\\'])
         .map(str::trim)
-        .filter(|part| !part.chars().all(|c| c == '.'))
+        .filter(|part| !part.trim_matches([' ', '.']).is_empty())
         .map(safe)
         .collect()
 }
@@ -173,7 +212,13 @@ mod tests {
         assert_eq!(safe("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(safe("con.txt"), "_con.txt");
         assert_eq!(safe("con .txt"), "_con .txt");
+        assert_eq!(safe("CONIN$.txt"), "_CONIN$.txt");
+        assert_eq!(safe("COM\u{00B9}.rar"), "_COM\u{00B9}.rar");
         assert_eq!(safe("tab\there"), "tab_here");
+        assert_eq!(safe("a\u{007f}b\u{202e}rar.exe"), "a_brar.exe");
+        let dot_at_cut = format!("{}.{}", "x".repeat(199), "y".repeat(20));
+        let trimmed = safe(&dot_at_cut);
+        assert!(!trimmed.ends_with('.'), "{trimmed}");
         let long = format!("{}.part01.rar", "x".repeat(300));
         let s = safe(&long);
         assert!(s.len() <= 200 && s.ends_with(".part01.rar"), "{s}");
@@ -196,6 +241,7 @@ mod tests {
             Path::new("C_").join("Downloads")
         );
         assert_eq!(subfolder(" / .. / ... "), PathBuf::new());
+        assert_eq!(subfolder(" . . / .. . "), PathBuf::new());
     }
 
     #[test]

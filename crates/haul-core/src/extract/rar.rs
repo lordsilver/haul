@@ -1,6 +1,11 @@
 //! RAR volumes, through RARLAB's unrar library.
 
-use std::{fs::File, io, path::Path, sync::atomic::Ordering};
+use std::{
+    fs::File,
+    io,
+    path::Path,
+    sync::{LazyLock, Mutex, atomic::Ordering},
+};
 
 use super::{Failure, Part, Progress, enclosed};
 use crate::{parts::PartName, paths};
@@ -31,6 +36,10 @@ fn volume_name(name: &str) -> String {
     safe
 }
 
+/// unrar's C++ `ErrHandler` is a non-thread-local global, so only one thread
+/// may drive unrar at a time even outside the engine's extraction semaphore.
+static UNRAR_LOCK: LazyLock<Mutex<()>> = LazyLock::new(Mutex::default);
+
 pub(super) fn rar(
     parts: &[Part],
     staging: &Path,
@@ -38,6 +47,7 @@ pub(super) fn rar(
     password: Option<&str>,
     progress: &Progress,
 ) -> Result<(), Failure> {
+    let _unrar = crate::lock::held(&UNRAR_LOCK);
     let first_dir = parts[0].path.parent();
     let names: Vec<String> = parts.iter().map(|p| volume_name(&p.name)).collect();
     let in_place = parts.iter().zip(&names).all(|(p, expected)| {
@@ -71,14 +81,16 @@ pub(super) fn rar(
         }
         vol.join(&names[0])
     };
-    let mut total = 0;
+    let mut total = 0u64;
     let mut listing = dll::Rar::open(&first, false, password, &progress.done)?;
     while let Some(entry) = listing.next()? {
         if entry.encrypted && password.is_none() {
             return Err(Failure::Password { tried: false });
         }
-        if !entry.dir {
-            total += entry.size;
+        if !entry.dir && !entry.redirected {
+            total = total
+                .checked_add(entry.size)
+                .ok_or("the archive reports a size larger than u64")?;
         }
         listing.skip()?;
     }
@@ -87,6 +99,13 @@ pub(super) fn rar(
 
     let mut archive = dll::Rar::open(&first, true, password, &progress.done)?;
     while let Some(entry) = archive.next()? {
+        // Symlinks, junctions, hardlinks and file-copy redirects are skipped:
+        // unrar resolves hardlink/copy sources against its empty ExtrPath (CWD).
+        if entry.redirected {
+            tracing::warn!("left out of the RAR (link/redirect): {}", entry.name);
+            archive.skip()?;
+            continue;
+        }
         // A name that would lead out of the folder is left out.
         let Some(rel) = enclosed(&entry.name) else {
             tracing::warn!("left out of the RAR: {}", entry.name);
@@ -187,14 +206,17 @@ mod dll {
     /// The longest entry name read, in characters.
     const NAME_MAX: usize = 4096;
     /// Asks unrar whether a dictionary bigger than its default limit may
-    /// be used; the archive was made with it, so it may.
+    /// be used (`p1` is the dictionary size in KiB). Cap at 4 GiB so a
+    /// crafted 64 GiB RAR5 header cannot OOM the process.
     const UCM_LARGEDICT: c_uint = 5;
+    const MAX_DICT_KIB: sys::LPARAM = 4 * 1024 * 1024;
 
     pub struct Entry {
         pub name: String,
         pub size: u64,
         pub dir: bool,
         pub encrypted: bool,
+        pub redirected: bool,
     }
 
     /// An open archive: its first volume, read through every next one.
@@ -202,8 +224,10 @@ mod dll {
         handle: *const sys::Handle,
         header: Box<Header>,
         name: Vec<sys::WCHAR>,
-        /// What the callback reads, at an address that stays put.
-        _asked: Box<Asked<'a>>,
+        /// Heap-allocated `Asked<'a>` owned via raw pointer so `&mut self`
+        /// methods do not create aliasing `Box` references while unrar holds
+        /// `user_data`. Freed in `Drop` after `RARCloseArchive`.
+        asked: *mut Asked<'a>,
         /// unrar was given a password, so bad data means a wrong one.
         keyed: bool,
     }
@@ -237,7 +261,9 @@ mod dll {
                 }
             }
             sys::UCM_PROCESSDATA => {
-                asked.done.fetch_add(p2 as u64, Ordering::Relaxed);
+                if p2 > 0 {
+                    asked.done.fetch_add(p2 as u64, Ordering::Relaxed);
+                }
                 0
             }
             sys::UCM_NEEDPASSWORDW if !asked.password.is_empty() && p1 != 0 && p2 > 0 => {
@@ -253,7 +279,7 @@ mod dll {
                 1
             }
             sys::UCM_NEEDPASSWORD | sys::UCM_NEEDPASSWORDW => -1,
-            UCM_LARGEDICT => 1,
+            UCM_LARGEDICT => c_int::from(p1 > 0 && p1 <= MAX_DICT_KIB),
             _ => 0,
         }
     }
@@ -327,10 +353,10 @@ mod dll {
             done: &'a AtomicU64,
         ) -> Result<Self, Failure> {
             let name = native(first)?;
-            let asked = Box::new(Asked {
+            let asked = Box::into_raw(Box::new(Asked {
                 done,
                 password: password.map(wide).unwrap_or_default(),
-            });
+            }));
             let keyed = password.is_some();
             let mode = if extract {
                 sys::RAR_OM_EXTRACT
@@ -349,12 +375,20 @@ mod dll {
             }
             data.open_mode = mode;
             data.callback = Some(callback);
-            data.user_data = &raw const *asked as sys::LPARAM;
-            // SAFETY: `data` and the name it points to live through the call,
-            // and `Open` is laid out as unrar reads it.
-            let handle = unsafe { sys::RAROpenArchiveEx((&raw const data).cast()) };
-            if handle.is_null() {
-                return Err(error(data.open_result as c_int, keyed));
+            data.user_data = asked as sys::LPARAM;
+            // SAFETY: `data` is passed with mutable provenance (`RAROpenArchiveEx`
+            // writes `open_result`, `flags`, `cmt_state`, `cmt_size`), `name`
+            // lives through the call, and `Open` matches `dll.hpp`.
+            let handle = unsafe { sys::RAROpenArchiveEx((&raw mut data).cast()) };
+            let open_result = data.open_result;
+            if handle.is_null() || open_result != sys::ERAR_SUCCESS as c_uint {
+                if !handle.is_null() {
+                    // SAFETY: `handle` was just returned by `RAROpenArchiveEx`.
+                    unsafe { sys::RARCloseArchive(handle) };
+                }
+                // SAFETY: handle is closed (or null), so no callback can read `asked`.
+                unsafe { drop(Box::from_raw(asked)) };
+                return Err(error(open_result as c_int, keyed));
             }
             // SAFETY: every field of `Header` is an integer, an array of them,
             // a raw pointer or an optional function, for all of which zero is
@@ -364,7 +398,7 @@ mod dll {
                 handle,
                 header,
                 name: vec![0; NAME_MAX],
-                _asked: asked,
+                asked,
                 keyed,
             })
         }
@@ -403,6 +437,7 @@ mod dll {
                 size: u64::from(h.unp_size_high) << 32 | u64::from(h.unp_size),
                 dir: h.flags & sys::RHDF_DIRECTORY != 0,
                 encrypted: h.flags & sys::RHDF_ENCRYPTED != 0,
+                redirected: h.redir_type != 0,
             }))
         }
 
@@ -438,8 +473,12 @@ mod dll {
 
     impl Drop for Rar<'_> {
         fn drop(&mut self) {
-            // SAFETY: opened in `open` and closed only here.
-            unsafe { sys::RARCloseArchive(self.handle) };
+            // SAFETY: opened in `open` and closed only here, before reclaiming
+            // `asked` so no callback can run after it is freed.
+            unsafe {
+                sys::RARCloseArchive(self.handle);
+                drop(Box::from_raw(self.asked));
+            }
         }
     }
 

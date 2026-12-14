@@ -249,14 +249,30 @@ fn join(parts: &[Part], dest: &Path, name: &str, progress: &Progress) -> Result<
 }
 
 /// `name` from an archive as a path inside the folder it unpacks to, or
-/// `None` when it would lead out of it (`..`, a root or a drive).
+/// `None` when it would lead out of it (`..`, a root or a drive) or uses a
+/// name unsafe on Windows (reserved device names, NTFS ADS `:`, control/BiDi
+/// characters, illegal characters, or trailing dots/spaces).
 fn enclosed(name: &str) -> Option<PathBuf> {
     use std::path::Component;
 
     let mut rel = PathBuf::new();
     for c in Path::new(&name.replace('\\', "/")).components() {
         match c {
-            Component::Normal(part) => rel.push(part),
+            Component::Normal(part) => {
+                let s = part.to_str()?;
+                if s.is_empty()
+                    || s.ends_with([' ', '.'])
+                    || paths::is_reserved_name(s)
+                    || s.chars().any(|ch| {
+                        matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+                            || ch.is_control()
+                            || paths::is_bidi(ch)
+                    })
+                {
+                    return None;
+                }
+                rel.push(part);
+            }
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
         }
@@ -287,10 +303,16 @@ fn seven_zip(
     let archive = match sevenz_rust2::Archive::read(&mut joined, &key) {
         Ok(archive) => archive,
         // Its headers are encrypted, and this password does not open them.
+        // Keep real I/O errors from looking like a wrong password.
+        Err(e @ Error::Io(_, _)) => return Err(failure(e)),
         Err(_) if password.is_some() => return Err(Failure::Password { tried: true }),
         Err(e) => return Err(failure(e)),
     };
-    let total = archive.files.iter().map(|f| f.size()).sum();
+    let total = archive
+        .files
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.size()))
+        .ok_or("the archive reports a size larger than u64")?;
     progress.total.store(total, Ordering::Relaxed);
     room_for(out, total)?;
     joined.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
@@ -325,9 +347,11 @@ fn zip(
     let mut archive = zip::ZipArchive::new(joined).map_err(|e| e.to_string())?;
     let total = (0..archive.len())
         .filter_map(|i| archive.by_index_raw(i).ok().map(|f| f.size()))
-        .sum();
+        .try_fold(0u64, u64::checked_add)
+        .ok_or("the archive reports a size larger than u64")?;
     progress.total.store(total, Ordering::Relaxed);
     room_for(out, total)?;
+    let mut buf = vec![0u8; 64 * 1024];
     for i in 0..archive.len() {
         let encrypted = archive.by_index_raw(i).is_ok_and(|f| f.encrypted());
         let file = match (encrypted, password) {
@@ -342,8 +366,11 @@ fn zip(
             }
             Err(e) => return Err(e.to_string().into()),
         };
-        // A name that would lead out of the folder is left out.
-        let Some(rel) = file.enclosed_name() else {
+        // A name that would lead out of the folder or is unsafe on Windows is left out.
+        let Some(rel) = file
+            .enclosed_name()
+            .and_then(|p| p.to_str().and_then(enclosed))
+        else {
             tracing::warn!(
                 "left out of the zip: {}",
                 String::from_utf8_lossy(file.name_raw())
@@ -360,15 +387,26 @@ fn zip(
         }
         let to = File::create(&target).map_err(|e| format!("{}: {e}", target.display()))?;
         let mut to = BufWriter::with_capacity(READ_BUFFER, to);
-        if let Err(e) =
-            io::copy(&mut Counted(&mut file, &progress.done), &mut to).and_then(|_| to.flush())
-        {
-            return Err(if encrypted {
-                Failure::Password { tried: true }
-            } else {
-                format!("{}: {e}", rel.display()).into()
-            });
+        // Keep read/decryption errors separate from destination write/flush
+        // errors so disk-full / permission errors on encrypted zips are not
+        // misreported as a wrong password.
+        let mut src = Counted(&mut file, &progress.done);
+        loop {
+            let n = match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    return Err(if encrypted {
+                        Failure::Password { tried: true }
+                    } else {
+                        format!("{}: {e}", rel.display()).into()
+                    });
+                }
+            };
+            to.write_all(&buf[..n])
+                .map_err(|e| format!("{}: {e}", rel.display()))?;
         }
+        to.flush().map_err(|e| format!("{}: {e}", rel.display()))?;
     }
     Ok(())
 }
@@ -443,7 +481,15 @@ fn place(out: &Path, dest: &Path) -> Result<Vec<PathBuf>, String> {
     let mut placed = Vec::new();
     for e in std::fs::read_dir(out).map_err(|e| e.to_string())? {
         let e = e.map_err(|e| e.to_string())?;
-        let target = paths::unused_name(dest, &e.file_name().to_string_lossy());
+        let raw = e.file_name().to_string_lossy().into_owned();
+        // Never place a top-level entry under our own staging prefix, or the
+        // next extraction's `clear_staging` would delete it.
+        let name = if raw.starts_with(STAGING) {
+            format!("_{raw}")
+        } else {
+            raw
+        };
+        let target = paths::unused_name(dest, &name);
         std::fs::rename(e.path(), &target).map_err(|e| format!("{}: {e}", target.display()))?;
         placed.push(target);
     }
@@ -887,5 +933,64 @@ mod tests {
         clear_staging(dir.path());
         assert!(!leftover_file.exists());
         assert!(!leftover_dir.exists());
+    }
+
+    #[test]
+    fn enclosed_rejects_windows_unsafe_names() {
+        assert_eq!(
+            enclosed("Example/sub/readme.txt"),
+            Some(PathBuf::from("Example/sub/readme.txt"))
+        );
+        for bad in [
+            "../outside.txt",
+            "/abs/file.txt",
+            "CON",
+            "sub/nul.txt",
+            "COM\u{00B9}.bin",
+            "file.txt:evil",
+            "dir./file.txt",
+            "trailing ",
+            "bad\u{202e}txt.exe",
+            "bad\u{007f}name",
+        ] {
+            assert_eq!(enclosed(bad), None, "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn place_avoids_staging_prefix_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let dest = dir.path().join("dest");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(out.join(format!("{STAGING}note.txt")), b"keep").unwrap();
+        let placed = place(&out, &dest).unwrap();
+        assert_eq!(placed.len(), 1);
+        clear_staging(&dest);
+        assert!(placed[0].exists(), "placed file survived clear_staging");
+    }
+
+    #[test]
+    fn spanned_zip_rejects_oversized_directory_without_oom() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("bad.zip");
+        // Minimal crafted EOCD claiming a 4 GiB central directory inside a 26-byte file.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"PK\x07\x08");
+        bytes.extend_from_slice(b"PK\x05\x06");
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // disk
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // start disk
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // total entries
+        bytes.extend_from_slice(&0xffff_ffffu32.to_le_bytes()); // huge dir size
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // offset
+        bytes.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        std::fs::write(&p, &bytes).unwrap();
+        let part = Part {
+            path: p,
+            name: "bad.zip".into(),
+        };
+        assert!(spanned::unspan(&[part]).is_err());
     }
 }

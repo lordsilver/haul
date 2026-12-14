@@ -23,6 +23,9 @@ const LOCATOR64: &[u8; 4] = b"PK\x06\x07";
 const ZIP64_EXTRA: u16 = 0x0001;
 const FULL16: u16 = 0xffff;
 const FULL32: u32 = 0xffff_ffff;
+/// Upper bound on a split zip's central directory read into memory so a
+/// crafted header cannot trigger a multi-GB allocation.
+const MAX_READ: u64 = 128 * 1024 * 1024;
 
 fn u16_at(b: &[u8], at: usize) -> Result<u16, String> {
     b.get(at..at + 2)
@@ -47,6 +50,9 @@ fn damaged() -> String {
 }
 
 fn read_at(j: &mut Joined, at: u64, len: u64) -> Result<Vec<u8>, String> {
+    if len > MAX_READ || at.checked_add(len).is_none_or(|end| end > j.len()) {
+        return Err(damaged());
+    }
     let mut buf = vec![0; usize::try_from(len).map_err(|_| damaged())?];
     j.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
     j.read_exact(&mut buf).map_err(|_| damaged())?;
@@ -69,7 +75,15 @@ fn directory(j: &mut Joined, len: u64) -> Result<Directory, String> {
     let bytes = read_at(j, from, tail)?;
     let at = bytes
         .windows(4)
-        .rposition(|w| w == END)
+        .enumerate()
+        .rev()
+        .find_map(|(i, w)| {
+            if w != END || i + 22 > bytes.len() {
+                return None;
+            }
+            let comment = usize::from(u16::from_le_bytes([bytes[i + 20], bytes[i + 21]]));
+            (i + 22 + comment == bytes.len()).then_some(i)
+        })
         .ok_or("no zip directory at the end of the last piece")?;
     let end = &bytes[at..];
     let mut dir = Directory {
