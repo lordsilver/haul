@@ -13,7 +13,7 @@ use reqwest::header::{ACCEPT_ENCODING, RANGE};
 use super::{
     Cx, Entry, FILE_EXTENSIONS, Look, Need, Probed, ResolveError, content_length, content_range,
     disposition_name, gates, gone_or_broken, guess_name, header_checksum, host_of, is_html_type,
-    is_text_html, rate_limited, reach, real, site_of, wraps,
+    is_text_html, rate_limited, real, site_of, wraps,
 };
 
 pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, ResolveError> {
@@ -240,12 +240,14 @@ async fn check_reason(url: &str, mut r: reqwest::Response) -> String {
 /// The solver's per-round deadline: a round ends the moment its page
 /// settles, so a well-behaved check clears in seconds; the ceiling is this
 /// wait times the rounds, which the engine's own waits take up.
+#[cfg(feature = "cf-solver")]
 const SOLVE_WAIT_SECONDS: u64 = 8;
 
 /// How many solves run at once. A solve keeps a V8 heap to itself, capped
 /// near 200 MiB, and a host's checks arrive in a storm — 32 downloads at
 /// once — which would start that many heaps together; the rest of the
 /// solves wait here for a free one.
+#[cfg(feature = "cf-solver")]
 static SOLVE_SLOTS: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
@@ -256,6 +258,7 @@ static SOLVE_SLOTS: LazyLock<tokio::sync::Semaphore> =
 /// pass hands them over. `None` on any failure — a solve that errors or
 /// leaves the page challenged or blocked is a dead end here, and the
 /// caller's escalation takes the page on.
+#[cfg(feature = "cf-solver")]
 async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)> {
     // A slot for the whole solve, held off the runtime's threads below.
     let Ok(_slot) = SOLVE_SLOTS.acquire().await else {
@@ -264,7 +267,7 @@ async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)
     // Where the solver sends its own requests: the stand-in's in stand-in
     // mode, else the real site — the URL as it is, for an address or a
     // non-HTTP scheme.
-    let target = reach(url).into_owned();
+    let target = super::reach(url).into_owned();
     let proxy = cx.http.proxy.clone();
     // The solver blocks, running V8 on a thread of its own: off the
     // runtime's threads, as any blocking work goes.
@@ -289,6 +292,11 @@ async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)
         .map(|(name, value)| format!("{name}={value}"))
         .collect();
     Some((cookies, solved.clearance.user_agent))
+}
+
+#[cfg(not(feature = "cf-solver"))]
+async fn solve_challenge(_cx: &Cx<'_>, _url: &str) -> Option<(Vec<String>, String)> {
+    None
 }
 
 static CHALLENGE_KIND: LazyLock<Regex> =
