@@ -82,6 +82,14 @@ walks other sites through the generic route. Probed 2026-12-14:
   appear at runtime; the solver seam keys solely on `cf-mitigated`.
 - "Unverified" gates above mean the download flow was not exercised, not that
   nothing stands there.
+- Pages where a shield's script is merely embedded (the Datanodes, ControlC
+  and MediaFire rows) can still be strictly gated with nothing visible
+  client-side: the provider auto-injects a hidden response field
+  (`cf-turnstile-response`, `g-recaptcha-response`, `h-captcha-response`)
+  into the enclosing form, and the server checks it on `POST` with no
+  JavaScript in sight. Scanning click/submit handlers can prove gating but
+  never prove absence; the hidden field on a posting form is itself the
+  marker.
 - When live file links arrive, the unverified gates have a vocabulary to check
   against: a server-enforced wait shows up as `wait_required`-style JSON or
   `Retry-After`, or as a re-render with a rotated nonce that resets the
