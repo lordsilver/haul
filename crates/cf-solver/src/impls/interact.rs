@@ -236,7 +236,12 @@ pub fn synthetic_click<'s>(scope: &mut v8::PinScope<'s, '_>, node: NodeId, trust
 /// What a check asks to have pressed. Not every check shows a checkbox:
 /// some show an ARIA check, a button, or a label standing over a control of
 /// another kind. Rank the candidates by how sure they are of being the
-/// prompt's own control and take the first of the best rank there is.
+/// prompt's own control and take the first of the best rank there is. A
+/// slider handle ranks last (5): a bare range input is common on ordinary
+/// pages, and `find_prompt` only runs on challenge pages, so a slider is
+/// worth dragging only once no real prompt is present. An image grid is not
+/// a prompt at all — `click_prompt` checks for one first (see
+/// `grid_puzzle`), because pressing its tiles can only burn the round.
 fn find_prompt(doc: NodeId) -> Option<NodeId> {
     dom(|dom| {
         let body = dom.body(doc)?;
@@ -244,7 +249,7 @@ fn find_prompt(doc: NodeId) -> Option<NodeId> {
         if let Some(shadow) = dom.node(body).element().and_then(|element| element.shadow) {
             roots.insert(0, shadow);
         }
-        let mut found: [Option<NodeId>; 5] = [None, None, None, None, None];
+        let mut found: [Option<NodeId>; 6] = [None, None, None, None, None, None];
         for root in roots {
             let mut stack = vec![root];
             while let Some(current) = stack.pop() {
@@ -275,6 +280,10 @@ fn find_prompt(doc: NodeId) -> Option<NodeId> {
                         Some(3)
                     } else if dom.node(child).is_html("label") {
                         Some(4)
+                    } else if is_slider(child, dom, &role) {
+                        // Last resort only: a page with a real prompt keeps
+                        // ranks 0-4, and this runs only on challenge pages.
+                        Some(5)
                     } else {
                         None
                     };
@@ -324,6 +333,179 @@ fn press_and_hold(node: NodeId) -> bool {
             || haystack.contains("hold to confirm")
             || haystack.contains("keep holding")
             || haystack.contains("px-captcha")
+    })
+}
+
+fn is_range_input(node: NodeId, dom: &crate::dom::Dom) -> bool {
+    dom.node(node).is_html("input")
+        && dom
+            .attr(node, "type")
+            .map(|kind| kind.eq_ignore_ascii_case("range"))
+            .unwrap_or(false)
+}
+
+/// Whether `node` is a slider handle worth dragging: an explicit
+/// `role="slider"`, a range input, or an element whose own naming (id,
+/// class, aria-label, text) announces slider/drag/handle. The naming check
+/// is deliberately loose — a challenge slider is the only control left on
+/// the page by the time ranks 0-4 miss — but it must still name the gesture,
+/// so an arbitrary div does not qualify. `role` is the caller's already-read
+/// role attribute, so the check costs nothing extra in the scan.
+fn is_slider(node: NodeId, dom: &crate::dom::Dom, role: &Option<&str>) -> bool {
+    // A handle is never a raw-text element: a script whose source mentions
+    // "slider" (`getElementById("slider")`) must not claim the slot ahead of
+    // the real handle — the scan visits later siblings first, so it would.
+    if dom.node(node).is_html("script")
+        || dom.node(node).is_html("style")
+        || dom.node(node).is_html("title")
+        || dom.node(node).is_html("textarea")
+    {
+        return false;
+    }
+    if role.is_some_and(|role| role.eq_ignore_ascii_case("slider")) {
+        return true;
+    }
+    if is_range_input(node, dom) {
+        return true;
+    }
+    let mut haystack = String::new();
+    for attr in ["id", "class", "aria-label", "title"] {
+        if let Some(value) = dom.attr(node, attr) {
+            haystack.push_str(&value.to_ascii_lowercase());
+            haystack.push(' ');
+        }
+    }
+    haystack.push_str(&dom.child_text(node).to_ascii_lowercase());
+    haystack.contains("slider") || haystack.contains("drag") || haystack.contains("handle")
+}
+
+fn parse_number(text: Option<&str>) -> Option<f64> {
+    text.and_then(|text| text.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+}
+
+/// A slider's (min, max, step): aria-valuemin/max/now for a role=slider,
+/// min/max/step for a range input. Defaults follow the ARIA spec (zero to
+/// one hundred by one) when an attribute is absent or unparsable — a drag
+/// needs some scale to aim at, and the spec defaults are what a page that
+/// omitted them means. The settle value is computed in `drag_prompt`.
+fn slider_bounds(node: NodeId) -> (f64, f64, f64) {
+    dom(|dom| {
+        if is_range_input(node, dom) {
+            (
+                parse_number(dom.attr(node, "min")).unwrap_or(0.0),
+                parse_number(dom.attr(node, "max")).unwrap_or(100.0),
+                parse_number(dom.attr(node, "step")).unwrap_or(1.0),
+            )
+        } else {
+            (
+                parse_number(dom.attr(node, "aria-valuemin")).unwrap_or(0.0),
+                parse_number(dom.attr(node, "aria-valuemax")).unwrap_or(100.0),
+                parse_number(dom.attr(node, "aria-valuestep")).unwrap_or(1.0),
+            )
+        }
+    })
+}
+
+/// The settled value for a slider at fraction `f` of the min..max travel,
+/// rounded to the step grid a real control reports (and clamped to the
+/// range — a page reading aria-valuenow outside its own bounds is a page
+/// that never expected a drag).
+fn slider_value_at(min: f64, max: f64, step: f64, fraction: f64) -> f64 {
+    let raw = min + (max - min) * fraction.clamp(0.0, 1.0);
+    let step = if step > 0.0 && step.is_finite() { step } else { 1.0 };
+    let snapped = min + ((raw - min) / step).round() * step;
+    if snapped < min {
+        min
+    } else if snapped > max {
+        max
+    } else {
+        snapped
+    }
+}
+
+fn format_slider_value(value: f64) -> String {
+    if value.fract() == 0.0 && value.abs() < 1e15 {
+        format!("{}", value as i64)
+    } else {
+        let text = format!("{value:.6}");
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+/// Whether `doc` shows an image-grid puzzle: many tile-like imgs/cells, a
+/// "select all …" caption, an rc-imageselect-tile, an h-captcha grid
+/// container — the shapes a "tick every matching tile" check takes. Such a
+/// puzzle has no client-side answer key (validation is server-side over tile
+/// indices) and only vision can pick the tiles, so pressing anything burns
+/// the round and looks robotic. `click_prompt` therefore ends the round
+/// without pressing; the caller sees `Unsolved` as it does for any absent
+/// prompt, and the log line says why. Detection is deliberately broad
+/// (a false positive only costs a round we could not have solved blind
+/// anyway) but requires a real tile count or an explicit grid marker, so a
+/// page with a stray thumbnail and a checkbox still presses its checkbox.
+/// Returns a one-line summary (tile count, first few srcs) for the log.
+fn grid_puzzle(doc: NodeId) -> Option<String> {
+    dom(|dom| {
+        let body = dom.body(doc)?;
+        let mut tiles = 0usize;
+        let mut markers = 0usize;
+        let mut srcs: Vec<String> = Vec::new();
+        let mut text = String::new();
+        let mut stack = vec![body];
+        while let Some(current) = stack.pop() {
+            for child in dom.children(current).into_iter().rev() {
+                let is_tile = dom.node(child).is_html("img")
+                    || dom
+                        .attr(child, "class")
+                        .map(|class| {
+                            let class = class.to_ascii_lowercase();
+                            class.contains("rc-imageselect-tile")
+                                || class.contains("tile")
+                                || class.contains("grid")
+                                || class.contains("cell")
+                        })
+                        .unwrap_or(false)
+                    || dom
+                        .attr(child, "role")
+                        .map(|role| role.eq_ignore_ascii_case("gridcell"))
+                        .unwrap_or(false);
+                if is_tile {
+                    tiles += 1;
+                    if srcs.len() < 3
+                        && let Some(src) = dom.attr(child, "src")
+                    {
+                        srcs.push(src.to_string());
+                    }
+                }
+                let class = dom.attr(child, "class").unwrap_or("").to_ascii_lowercase();
+                let id = dom.attr(child, "id").unwrap_or("").to_ascii_lowercase();
+                if class.contains("rc-imageselect")
+                    || id.contains("rc-imageselect")
+                    || class.contains("h-captcha-grid")
+                    || id.contains("h-captcha-grid")
+                {
+                    markers += 1;
+                }
+                text.push_str(&dom.child_text(child).to_ascii_lowercase());
+                text.push(' ');
+                if let Some(shadow) = dom.node(child).element().and_then(|element| element.shadow) {
+                    stack.push(shadow);
+                }
+                stack.push(child);
+            }
+        }
+        let select_all = text.contains("select all");
+        if (tiles >= 6 && (markers > 0 || select_all)) || markers > 0 || (tiles >= 9 && select_all) {
+            let srcs = if srcs.is_empty() {
+                "no tile srcs".to_string()
+            } else {
+                srcs.join(" ")
+            };
+            Some(format!("grid puzzle: needs vision ({tiles} tiles, markers {markers}, {srcs})"))
+        } else {
+            None
+        }
     })
 }
 
@@ -428,6 +610,173 @@ fn cross_page<'s>(scope: &mut v8::PinScope<'s, '_>, page: RealmId) {
     }
 }
 
+/// Drags a slider handle instead of clicking it: pointerdown on the handle,
+/// a human-shaped series of pointermoves (ease-in acceleration, a slight
+/// overshoot past the settle point, deceleration back onto it, ±1px
+/// micro-jitter, irregular timing over ~600-1200ms), then pointerup and
+/// click. A range input also reports through its value, so after pointerup
+/// it gets the new value plus bubbling `input`/`change` (the same shape
+/// `activate_checkbox` uses); a role=slider gets `aria-valuenow` updated to
+/// the settle value. Pointer type stays "mouse": there is no Touch/TouchEvent
+/// surface here to drive a touch drag with (events.rs registers the
+/// TouchEvent name but carries no touches), and a fake TouchEvent nothing
+/// listens to would be worse than an honest mouse drag — touch-driven
+/// sliders remain unsupported until a real Touch surface exists. The settle
+/// point is ~60% of travel when the control reports a range (aria-valuemin/
+/// max or min/max); without bounds the drag aims ~120px, the least a human
+/// would move a handle and still call it a drag. Assumes the caller has
+/// already run the travel arc onto the handle and focused it.
+#[allow(clippy::too_many_arguments)]
+fn drag_prompt<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    frame: RealmId,
+    target: NodeId,
+    press: NodeId,
+    geometry: &Geometry,
+    x: f64,
+    y: f64,
+) {
+    let (min, max, step) = slider_bounds(target);
+    let range_input = dom(|dom| is_range_input(target, dom));
+    let bounded = if range_input {
+        dom(|dom| dom.attr(target, "min").is_some() || dom.attr(target, "max").is_some())
+    } else {
+        dom(|dom| {
+            dom.attr(target, "aria-valuemin").is_some()
+                || dom.attr(target, "aria-valuemax").is_some()
+        })
+    };
+    let fraction = 0.60_f64;
+    let travel_px = if bounded && max > min {
+        // ~200px of track for a full 0..1 range, so the settle lands where
+        // the fraction says; an unbounded slider just moves 120px.
+        fraction * 200.0
+    } else {
+        120.0
+    };
+    let settle = slider_value_at(min, max, step, fraction);
+    fire(
+        scope,
+        frame,
+        press,
+        "PointerEvent",
+        "pointerdown",
+        mouse(geometry, x, y, 1, 0, (0.0, 0.0)),
+        true,
+    );
+    fire(
+        scope,
+        frame,
+        press,
+        "MouseEvent",
+        "mousedown",
+        mouse(geometry, x, y, 1, 1, (0.0, 0.0)),
+        true,
+    );
+    // Trajectory waypoints (dx, dy, pause_ms after firing): ease-in (small
+    // steps grow), overshoot ~8% past the settle point, settle back with
+    // deceleration, then a couple of ±1px corrections. Pauses are irregular
+    // and sum to ~950ms, inside the human drag band; the runtime pump
+    // between steps lets the page's own timers see the same elapsed time
+    // the events carry, exactly as the hold loop above does.
+    let waypoints: [(f64, f64, u64); 14] = [
+        (4.0, 0.0, 40),
+        (11.0, 1.0, 55),
+        (24.0, 0.0, 70),
+        (42.0, -1.0, 85),
+        (63.0, 1.0, 95),
+        (82.0, 0.0, 105),
+        (98.0, -1.0, 110),
+        (travel_px * 1.08, 1.0, 120),
+        (travel_px * 1.02, 0.0, 90),
+        (travel_px, 0.0, 70),
+        (travel_px + 1.0, 1.0, 45),
+        (travel_px - 1.0, 0.0, 40),
+        (travel_px, 0.0, 30),
+        (travel_px, 0.0, 25),
+    ];
+    let context = host::context_of(scope, frame);
+    let scope = &mut v8::ContextScope::new(scope, context);
+    let mut previous = (x, y);
+    for (dx, dy, pause_ms) in waypoints {
+        let cx = x + dx;
+        let cy = y + dy;
+        fire(
+            scope,
+            frame,
+            press,
+            "PointerEvent",
+            "pointermove",
+            mouse(geometry, cx, cy, 1, 0, (cx - previous.0, cy - previous.1)),
+            true,
+        );
+        fire(
+            scope,
+            frame,
+            press,
+            "MouseEvent",
+            "mousemove",
+            mouse(geometry, cx, cy, 1, 0, (cx - previous.0, cy - previous.1)),
+            true,
+        );
+        previous = (cx, cy);
+        crate::runtime::run_until(
+            scope,
+            std::time::Instant::now() + std::time::Duration::from_millis(pause_ms),
+            || false,
+        );
+    }
+    let end_x = x + travel_px;
+    // Settle the reported value before `pointerup`: a handler that reads the
+    // value on release sees the end state, as it would from a widget that
+    // tracked the thumb through the moves. The `input`/`change` pair a range
+    // input fires for the change still goes after pointerup, below.
+    let text = format_slider_value(settle);
+    if range_input {
+        host::dom_mut(|dom| {
+            if let Some(element) = dom.node_mut(target).element_mut() {
+                element.value = Some(text.clone());
+            }
+        });
+    } else if dom(|dom| dom.attr(target, "aria-valuenow").is_some()) {
+        host::dom_mut(|dom| dom.set_attr(target, "aria-valuenow", &text));
+    }
+    fire(
+        scope,
+        frame,
+        press,
+        "PointerEvent",
+        "pointerup",
+        mouse(geometry, end_x, y, 0, 0, (0.0, 0.0)),
+        true,
+    );
+    fire(
+        scope,
+        frame,
+        press,
+        "MouseEvent",
+        "mouseup",
+        mouse(geometry, end_x, y, 0, 1, (0.0, 0.0)),
+        true,
+    );
+    fire(
+        scope,
+        frame,
+        target,
+        "PointerEvent",
+        "click",
+        mouse(geometry, end_x, y, 0, 1, (0.0, 0.0)),
+        true,
+    );
+    // A range input reports its settled value (set above, where an up
+    // handler can read it) through bubbling input/change after the release.
+    if range_input {
+        fire_plain(scope, frame, target, "input", true, true, true, None);
+        fire_plain(scope, frame, target, "change", true, false, true, None);
+    }
+    host::log(format!("slider dragged to {text}"));
+}
+
 pub fn click_prompt<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
     // The prompt usually lives in the check's own frame, but some checks
     // stand the control in the main document itself; when no frame is open
@@ -449,6 +798,14 @@ pub fn click_prompt<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
     });
     let Some(frame) = frame else { return false };
     let doc = with(|host| host.realms[frame as usize].doc);
+    // An image grid cannot be answered blind (server-side validation over
+    // tile indices; only vision picks tiles), and pressing anything burns
+    // the round while looking robotic. End promptly with a clear signal
+    // instead: the round then ends Unsolved, as a prompt-not-found does.
+    if let Some(summary) = grid_puzzle(doc) {
+        host::log(summary);
+        return false;
+    }
     let Some(target) = find_prompt(doc) else {
         host::log("prompt not found");
         return false;
@@ -519,6 +876,17 @@ pub fn click_prompt<'s>(scope: &mut v8::PinScope<'s, '_>) -> bool {
         mouse(&geometry, x, y, 0, 0, (0.0, 0.0)),
         true,
     );
+    // A slider handle is dragged, not clicked: down on the handle, a human
+    // trajectory of moves while held, up at the settle point (see
+    // `drag_prompt`). Everything else keeps the press sequence below.
+    let slider = dom(|dom| {
+        let role = dom.attr(target, "role");
+        is_slider(target, dom, &role)
+    });
+    if slider {
+        drag_prompt(scope, frame, target, press, &geometry, x, y);
+        return true;
+    }
     fire(
         scope,
         frame,

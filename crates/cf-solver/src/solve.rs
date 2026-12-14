@@ -616,6 +616,7 @@ mod tests {
     use crate::options::Options;
     use crate::session::{self, Session};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(not(windows))]
     use std::sync::Barrier;
     use std::time::{Duration, Instant};
@@ -733,6 +734,152 @@ setInterval(function () {}, 100000);
             result.is_ok(),
             "checkbox press did not complete the page: {result:?} after {:?}",
             started.elapsed()
+        );
+    }
+
+    /// A page whose slider handle must be dragged: the script posts
+    /// `interactiveBegin`, records pointerdown/move/up coordinates into
+    /// window vars, and on pointerup loads `/done` only when the drag
+    /// travelled far enough (clientX from 91 to ~211) with at least five
+    /// moves and aria-valuenow settled at 60 — a click-shaped press
+    /// (down/up in place) must not pass. The epsilon in the check mirrors
+    /// the endpoint tolerance a real slider scores against (~±3-6px).
+    struct SliderPage;
+
+    impl Transport for SliderPage {
+        fn dispatch(&self, request: HttpRequest, reply: Reply) {
+            if request.kind == "document" {
+                let body = br#"<html><head><script>postMessage({ event: 'interactiveBegin' }, '*')</script></head><body>
+<div id="slider" role="slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0"></div>
+<script>
+var handle = document.getElementById("slider");
+var startX = null, lastX = null, moves = 0;
+handle.addEventListener("pointerdown", function (e) { startX = e.clientX; lastX = e.clientX; window.__down = e.clientX; });
+handle.addEventListener("pointermove", function (e) { if (startX !== null) { moves += 1; lastX = e.clientX; window.__moves = moves; } });
+handle.addEventListener("pointerup", function (e) {
+  window.__up = e.clientX;
+  var dx = (lastX === null ? e.clientX : lastX) - startX;
+  if (startX !== null && moves >= 5 && dx >= 110 && dx <= 130 && handle.getAttribute("aria-valuenow") === "60") { location.href = "/done"; }
+});
+setInterval(function () {}, 100000);
+</script></body></html>"#;
+                reply.respond(HttpResponse::new(
+                    403,
+                    vec![("cf-mitigated".into(), "challenge".into())],
+                    body.to_vec(),
+                ));
+            } else if request.url.contains("/done") {
+                reply.respond(HttpResponse::new(200, Vec::new(), b"ok".to_vec()));
+            } else {
+                reply.fail("stand-in transport: no answer");
+            }
+        }
+    }
+
+    /// The drag primitive moves the pointer while held (candidate rank 5,
+    /// since no checkbox/button is on this page) and the page completes on
+    /// a trajectory with enough moves and the right endpoint; without the
+    /// drag it would stall unsolved. A regression reads as `Unsolved` (or a
+    /// stalled solve), not a pass.
+    #[test]
+    fn a_slider_handle_is_dragged_not_clicked() {
+        initialise_engine(None);
+        let mut options = Options::new("https://site.example/")
+            .with_transport(Arc::new(SliderPage))
+            .with_wait(Duration::from_secs(10))
+            .with_max_rounds(1);
+        options.stall_limit = Some(Duration::from_millis(2_000));
+        let started = Instant::now();
+        let result = solve(&options);
+        assert!(
+            result.is_ok(),
+            "slider drag did not complete the page: {result:?} after {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A page showing an image grid (rc-imageselect tiles, a "select all"
+    /// caption) beside a checkbox: the grid cannot be answered blind, so
+    /// the solver must press nothing — and end promptly (Unsolved via the
+    /// short stall limit) without fetching /done, even though the checkbox
+    /// would complete the page if pressed. The transport records any /done
+    /// fetch, which the page only makes from its change handler, so a press
+    /// is observable from outside the realm.
+    struct GridPage {
+        done: Arc<AtomicBool>,
+    }
+
+    impl Transport for GridPage {
+        fn dispatch(&self, request: HttpRequest, reply: Reply) {
+            if request.kind == "document" {
+                let tiles = (0..9)
+                    .map(|i| {
+                        format!(
+                            r#"<div class="rc-imageselect-tile"><img src="/tile-{i}.png"></div>"#
+                        )
+                    })
+                    .collect::<String>();
+                let body = format!(
+                    r#"<html><head><script>postMessage({{ event: 'interactiveBegin' }}, '*')</script></head><body>
+<div class="rc-imageselect" id="grid">Select all images with traffic lights</div>
+{tiles}
+<form id="verify-form"><input type="checkbox" id="verify"></form>
+<script>
+document.body.addEventListener("change", function (e) {{ if (e.target.checked) {{ location.href = "/done"; }} }});
+setInterval(function () {{}}, 100000);
+</script></body></html>"#
+                );
+                reply.respond(HttpResponse::new(
+                    403,
+                    vec![("cf-mitigated".into(), "challenge".into())],
+                    body.into_bytes(),
+                ));
+            } else if request.url.contains("/done") {
+                self.done.store(true, Ordering::SeqCst);
+                reply.respond(HttpResponse::new(200, Vec::new(), b"ok".to_vec()));
+            } else {
+                reply.fail("stand-in transport: no answer");
+            }
+        }
+    }
+
+    /// A grid puzzle ends the round without pressing: nothing is clicked,
+    /// /done is never fetched, and the solve stops fast (the small stall
+    /// limit) instead of burning the full wait. `Stalled` (silence) and
+    /// `Unsolved` (round end) both mean "ended without pressing" here — the
+    /// loop's stall check can trip before its unsolved exit when the limit
+    /// is small — so accept either, but never Ok and never a /done fetch.
+    /// Pressing the checkbox here would fetch /done and clear — the
+    /// assertions fail loudly if it does.
+    #[test]
+    fn a_grid_puzzle_is_left_untouched() {
+        initialise_engine(None);
+        let done = Arc::new(AtomicBool::new(false));
+        let page = GridPage {
+            done: done.clone(),
+        };
+        let mut options = Options::new("https://site.example/")
+            .with_transport(Arc::new(page))
+            .with_wait(Duration::from_secs(10))
+            .with_max_rounds(1);
+        options.stall_limit = Some(Duration::from_millis(400));
+        let started = Instant::now();
+        let result = solve(&options);
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(
+                result,
+                Err(Error::Unsolved { .. }) | Err(Error::Stalled { .. })
+            ),
+            "grid page gave {result:?}, expected the round to end without pressing"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "grid solve took {elapsed:?}, expected a prompt end well under the 10s wait"
+        );
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the checkbox was pressed on a grid page (/done fetched)"
         );
     }
 
