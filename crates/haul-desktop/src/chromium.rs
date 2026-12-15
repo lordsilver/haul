@@ -853,10 +853,9 @@ fn handle_fetch_paused(params: &Value, state_lock: &Mutex<FetchState>) -> FetchA
             if keep_last.is_none() {
                 walk.set_out(now);
             }
-            if !walk.may_leave(now) {
-                true
-            } else if site.as_deref().is_some_and(|s| !walk.may_visit(s))
-                && !hosts::walk_ends_at(&real)
+            if !walk.may_leave(now)
+                || (site.as_deref().is_some_and(|s| !walk.may_visit(s))
+                    && !hosts::walk_ends_at(&real))
             {
                 true
             } else if hosts::walk_ends_at(&real) && !hosts::names_a_file(url) {
