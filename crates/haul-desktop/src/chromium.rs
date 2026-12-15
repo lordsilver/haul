@@ -679,18 +679,6 @@ async fn drive_pass(
         EventInterest::NavigationNetworkAndDownloads
     });
 
-    // Drop well-known ad, pop-under, and tracker networks directly inside
-    // Chromium's network stack (zero DevTools round-trips).
-    if haul_core::adblock::enabled() && !haul_core::adblock::quiet() {
-        let _ = pass_ctx
-            .session()
-            .call(
-                "Network.setBlockedURLs",
-                json!({ "urls": haul_core::adblock::BLOCKED_URL_PATTERNS }),
-            )
-            .await;
-    }
-
     if let Err(error) = pass_ctx
         .session()
         .call(
@@ -721,7 +709,10 @@ async fn drive_pass(
     }
 
     let keep_docs = p.keep_to_site || p.walk;
-    let block_subresources = haul_core::adblock::is_loaded();
+    // Ads are refused here rather than by `Network.setBlockedURLs`, whose
+    // failed requests are what pages that hide their steps from an ad
+    // blocker look for: a refused one is answered with a stand-in instead.
+    let block_subresources = haul_core::adblock::enabled();
     let keep = keep_docs.then(|| {
         let home = (hosts::wraps(p.url) || hosts::is_paste(p.url)).then(|| hosts::site_of(p.url));
         Keep {
@@ -825,19 +816,14 @@ fn handle_fetch_paused(params: &Value, state_lock: &Mutex<FetchState>) -> FetchA
         let req_method = params["request"]["method"].as_str().unwrap_or("GET");
         let blocked =
             haul_core::adblock::should_block_subresource(url, &state.page_url, rtype, req_method);
-        if blocked && haul_core::adblock::quiet() {
-            let kind = match rtype {
-                "Script" => "application/javascript",
-                "Subdocument" => "text/html",
-                _ => "text/plain",
-            };
+        if blocked {
+            let (kind, body) = haul_core::adblock::stand_in(url, rtype);
             return FetchAction::Fulfill {
                 status: 200,
                 content_type: Some(kind),
                 cors: true,
+                body,
             };
-        } else if blocked {
-            return FetchAction::Fail("BlockedByClient");
         }
         return FetchAction::Continue;
     }
@@ -914,6 +900,7 @@ fn handle_fetch_paused(params: &Value, state_lock: &Mutex<FetchState>) -> FetchA
             status: 204,
             content_type: None,
             cors: false,
+            body: "",
         }
     } else {
         FetchAction::Continue

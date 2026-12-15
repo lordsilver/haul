@@ -656,6 +656,7 @@ async fn rich_fetch_handler_auto_dialogs_and_browser_download_routing() {
                 status: 204,
                 content_type: None,
                 cors: false,
+                body: "",
             }
         } else {
             FetchAction::Continue

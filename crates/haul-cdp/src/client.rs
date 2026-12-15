@@ -170,11 +170,12 @@ pub enum FetchAction {
     Fail(&'static str),
     /// Fulfill the paused request locally (`Fetch.fulfillRequest`), e.g.
     /// HTTP 204 to cancel a navigation without replacing the current page, or
-    /// an empty 200 for quiet ad-blocking.
+    /// a 200 with a stand-in `body` (base64) for a refused ad.
     Fulfill {
         status: u16,
         content_type: Option<&'static str>,
         cors: bool,
+        body: &'static str,
     },
 }
 
@@ -795,6 +796,7 @@ fn handle_incoming_message(inner: &Inner, value: Value) {
                     status,
                     content_type,
                     cors,
+                    body,
                 } => {
                     let mut fulfill = json!({
                         "requestId": req_id,
@@ -810,7 +812,7 @@ fn handle_incoming_message(inner: &Inner, value: Value) {
                     }
                     if !headers.is_empty() {
                         fulfill["responseHeaders"] = Value::Array(headers);
-                        fulfill["body"] = Value::String(String::new());
+                        fulfill["body"] = Value::String(body.to_string());
                     }
                     json!({
                         "id": reply_id,
