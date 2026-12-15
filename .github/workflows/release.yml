@@ -174,7 +174,7 @@ jobs:
           ref: ${{ env.TAG }}
           persist-credentials: false
       - name: Exclude build paths from Windows Defender
-        if: runner.environment == 'github-hosted'
+        if: runner.environment == 'github-hosted' && runner.os == 'Windows'
         shell: pwsh
         run: Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
       # No Actions cache in a workflow that builds attested release binaries.
