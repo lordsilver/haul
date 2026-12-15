@@ -47,6 +47,11 @@ pub enum Next<'a> {
 pub struct Walker {
     /// Presses of each step, by page address and step key.
     pressed: HashMap<(String, String), u32>,
+    /// Presses of each step's words, by page address without its fragment:
+    /// a step the page put back in another place, or a link that only
+    /// scrolled the page, keeps the presses its words already had (issue
+    /// #95).
+    pressed_words: HashMap<(String, String), u32>,
     presses: u32,
     /// The last press, or the walk's start: what a change of site soon
     /// after is the doing of.
@@ -115,6 +120,7 @@ impl Walker {
     pub fn new(now: Instant) -> Self {
         Self {
             pressed: HashMap::new(),
+            pressed_words: HashMap::new(),
             presses: 0,
             moved: now,
             busy: now,
@@ -242,10 +248,18 @@ impl Walker {
         }
         // The step pressed least, the page's first among equals: one that
         // changed nothing (a link that only scrolls) gives way to the next
-        // before it is pressed again.
+        // before it is pressed again. Among equals, one whose words were
+        // not pressed on this page yet goes first: a step put back in
+        // another place counts as new by its key (issue #95).
         let presses = |s: &Step| {
             self.pressed
                 .get(&(self.page.clone(), s.key.clone()))
+                .copied()
+                .unwrap_or(0)
+        };
+        let worded = |s: &Step| {
+            self.pressed_words
+                .get(&(without_fragment(&self.page).to_string(), s.text.clone()))
                 .copied()
                 .unwrap_or(0)
         };
@@ -258,7 +272,7 @@ impl Walker {
         let Some(step) = steps
             .iter()
             .filter(|s| presses(s) < Self::AT_MOST)
-            .min_by_key(|s| presses(s))
+            .min_by_key(|s| (presses(s), worded(s)))
             .filter(|_| self.presses < Self::IN_ALL)
         else {
             return self.idle(now);
@@ -269,6 +283,10 @@ impl Walker {
         *self
             .pressed
             .entry((self.page.clone(), step.key.clone()))
+            .or_default() += 1;
+        *self
+            .pressed_words
+            .entry((without_fragment(&self.page).to_string(), step.text.clone()))
             .or_default() += 1;
         self.presses += 1;
         self.last_press = Some(now);
@@ -283,6 +301,10 @@ impl Walker {
     /// instead): it does not count against the step.
     pub fn not_pressed(&mut self, step: &Step) {
         if let Some(n) = self.pressed.get_mut(&(self.page.clone(), step.key.clone())) {
+            *n = n.saturating_sub(1);
+        }
+        let words = (without_fragment(&self.page).to_string(), step.text.clone());
+        if let Some(n) = self.pressed_words.get_mut(&words) {
             *n = n.saturating_sub(1);
         }
         self.presses = self.presses.saturating_sub(1);
@@ -324,6 +346,12 @@ impl Walker {
     pub fn may_visit(&self, site: &str) -> bool {
         self.sites.iter().any(|s| s == site) || self.sites.len() < Self::MAX_SITES
     }
+}
+
+/// `address` without its `#fragment`: a link that only scrolls the page
+/// leaves it on the same page.
+fn without_fragment(address: &str) -> &str {
+    address.split_once('#').map_or(address, |(page, _)| page)
 }
 
 #[cfg(test)]
@@ -525,6 +553,33 @@ mod tests {
         assert_eq!(w.next(PAGE, &page, false, at(1)), Next::Press(&page[0]));
         assert_eq!(w.next(PAGE, &page, false, at(2)), Next::Press(&page[1]));
         assert_eq!(w.next(PAGE, &page, false, at(3)), Next::Press(&page[0]));
+    }
+
+    /// A step the page put back in another place after a countdown has a
+    /// new key, but its words were pressed already: the step not pressed
+    /// yet goes first, though it is further down the page (issue #95).
+    #[test]
+    fn a_step_put_back_elsewhere_gives_way_to_one_not_pressed() {
+        let t = Instant::now();
+        let at = |n: u32| t + Walker::EVERY * n;
+        let step = |key: &str, text: &str| Step {
+            key: key.into(),
+            text: text.into(),
+            leads: None,
+        };
+        let mut w = Walker::new(t);
+        let before = [step("4 Continue...", "Continue...")];
+        assert_eq!(w.next(PAGE, &before, false, at(1)), Next::Press(&before[0]));
+        assert_eq!(w.next(PAGE, &before, false, at(2)), Next::Press(&before[0]));
+        let after = [
+            step("9 Continue...", "Continue..."),
+            step("12 Get Link", "Get Link"),
+        ];
+        let scrolled = format!("{PAGE}#getmylink");
+        assert_eq!(
+            w.next(&scrolled, &after, false, at(4)),
+            Next::Press(&after[1])
+        );
     }
 
     /// On the page a press led to, the next step is pressed after a moment,

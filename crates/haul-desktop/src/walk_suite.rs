@@ -127,6 +127,15 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        name: "a countdown that ends with a link scrolling down to Get Link",
+        start: "short.localhost/scrolldown",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/scrolldown1"]),
+        floor: 5,
+        within: 25,
+        gap: false,
+    },
+    Scenario {
         name: "a step whose script loads late, in a link around a block",
         start: "short.localhost/late",
         lists: true,
@@ -445,6 +454,44 @@ const tick = setInterval(() => {{
 }}, 1000);
 </script>"#
         )),
+
+        // A shortener's blog page (issue #95): its first press is taken by
+        // nothing (a cookie layer, gone by the next), Continue... then starts
+        // a countdown, and when it ends the page puts a Continue... that only
+        // scrolls in another place (ads pushed it down the page's buttons)
+        // and Get Link at the foot. Pressing Continue... again spends the
+        // walk's last press on another site.
+        ("short.localhost", "GET", "/scrolldown") => html(&format!(
+            r#"<title>Short</title><form action="http://articles.localhost:{{P}}/scrolldown"><button style="{BUTTON}">Continue</button></form>"#
+        )),
+        ("articles.localhost", "GET", "/scrolldown") => html(
+            r##"<title>Ten things</title><h1>Ten things to know</h1>
+<div id="ads"></div>
+<a id="start"><p style="margin:9px;background:#e44;color:#fff;display:inline-block;padding:10px 30px"> Continue...</p></a>
+<div id="timer" style="display:none"></div>
+<p style="height:1600px">Made-up words about nothing in particular.</p>
+<div id="getmylink"></div>
+<script>
+let taken = false;
+document.getElementById('start').addEventListener('click', function () {
+  if (!taken) return void (taken = true);
+  this.remove();
+  const timer = document.getElementById('timer');
+  timer.style.display = 'block';
+  let left = 5;
+  timer.innerText = `Please Wait ${left} Seconds...`;
+  const tick = setInterval(() => {
+    left--;
+    if (left > 0) return void (timer.innerText = `Please Wait ${left} Seconds...`);
+    clearInterval(tick);
+    timer.style.display = 'none';
+    for (let i = 0; i < 3; i++) document.getElementById('ads').insertAdjacentHTML('beforeend', '<a href="#">&nbsp;</a>');
+    document.getElementById('ads').insertAdjacentHTML('afterend', '<a id="down" href="#getmylink"><p style="margin:9px;background:#e44;color:#fff;display:inline-block;padding:10px 30px"> Continue...</p></a>');
+    document.getElementById('getmylink').innerHTML = '<button style="font-size:20px;padding:10px 30px" onclick="location.href=\'https://pixeldrain.com/u/scrolldown1\'">Get Link</button>';
+  }, 1000);
+});
+</script>"##,
+        ),
 
         ("short.localhost", "GET", "/successive") => html(
             r#"<button id="go">Continue</button><script>
