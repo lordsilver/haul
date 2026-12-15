@@ -34,7 +34,7 @@ jobs:
   version:
     name: Check tag version
     if: github.ref_type == 'tag' || inputs.tag != ''
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
@@ -60,51 +60,56 @@ jobs:
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
+      - name: Exclude build paths from Windows Defender
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
       # No Actions cache in a workflow that builds attested release binaries.
-      - name: Setup tools
-        uses: jdx/mise-action@v5
-        env:
-          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
-        with:
-          cache: false
-          mise_dir: ${{ runner.temp }}/mise
-          mise_toml: |
-            [tools]
-            node = "26"
-            rust = { version = "stable", profile = "minimal" }
-      # Bundle a pinned, BSD-3-Clause ungoogled-chromium build right beside
-      # Haul.exe so background page passes are reproducible across machines
-      # and insulated from Edge/Chrome auto-updates or restart-manager quirks.
-      - name: Bundle ungoogled-chromium
-        shell: bash
-        run: |
-          set -euo pipefail
-          url="https://github.com/ungoogled-software/ungoogled-chromium-windows/releases/download/159.0.8154.58-1.1/ungoogled-chromium_159.0.8154.58-1.1_windows_x64.zip"
-          sha="2d0d7967644adf1c96c668bb998fef14ff631c7cfc6ccd9af451a7dd49326d83"
-          zip="${RUNNER_TEMP}/ungoogled-chromium.zip"
-          stage="${RUNNER_TEMP}/ungoogled-chromium"
-          curl -fsSL --retry 3 -o "$zip" "$url"
-          # From stdin: given RUNNER_TEMP's backslashed Windows path,
-          # sha256sum escapes the line and puts a backslash before the hash.
-          actual=$(sha256sum < "$zip" | awk '{print $1}')
-          if [ "$actual" != "$sha" ]; then
-            echo "::error::ungoogled-chromium SHA-256 mismatch: got $actual, expected $sha"
-            exit 1
-          fi
-          mkdir -p "$stage" crates/haul-desktop/browser
-          7z x -bd -o"$stage" "$zip" >/dev/null
-          chrome=$(find "$stage" -maxdepth 3 -name chrome.exe -print -quit)
-          if [ -z "$chrome" ]; then
-            echo "::error::chrome.exe not found in ungoogled-chromium archive"
-            exit 1
-          fi
-          cp -R "$(dirname "$chrome")/." crates/haul-desktop/browser/
-          # Drop non-English locale packs (~35 MB uncompressed) from the bundled browser.
-          if [ -d crates/haul-desktop/browser/locales ]; then
-            find crates/haul-desktop/browser/locales -type f ! -name 'en-US.pak' ! -name 'en-US.pak.info' -delete
-          fi
-          ls -la crates/haul-desktop/browser/chrome.exe
-          rm -rf "$zip" "$stage"
+      - parallel:
+          - name: Setup tools
+            uses: jdx/mise-action@v5
+            env:
+              MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+            with:
+              cache: false
+              mise_dir: ${{ runner.temp }}/mise
+              mise_toml: |
+                [tools]
+                node = "26"
+                rust = { version = "stable", profile = "minimal" }
+          # Bundle a pinned, BSD-3-Clause ungoogled-chromium build right beside
+          # Haul.exe so background page passes are reproducible across machines
+          # and insulated from Edge/Chrome auto-updates or restart-manager quirks.
+          - name: Bundle ungoogled-chromium
+            shell: bash
+            run: |
+              set -euo pipefail
+              url="https://github.com/ungoogled-software/ungoogled-chromium-windows/releases/download/159.0.8154.58-1.1/ungoogled-chromium_159.0.8154.58-1.1_windows_x64.zip"
+              sha="2d0d7967644adf1c96c668bb998fef14ff631c7cfc6ccd9af451a7dd49326d83"
+              zip="${RUNNER_TEMP}/ungoogled-chromium.zip"
+              stage="${RUNNER_TEMP}/ungoogled-chromium"
+              curl -fsSL --retry 3 -o "$zip" "$url"
+              # From stdin: given RUNNER_TEMP's backslashed Windows path,
+              # sha256sum escapes the line and puts a backslash before the hash.
+              actual=$(sha256sum < "$zip" | awk '{print $1}')
+              if [ "$actual" != "$sha" ]; then
+                echo "::error::ungoogled-chromium SHA-256 mismatch: got $actual, expected $sha"
+                exit 1
+              fi
+              mkdir -p "$stage" crates/haul-desktop/browser
+              7z x -bd -o"$stage" "$zip" >/dev/null
+              chrome=$(find "$stage" -maxdepth 3 -name chrome.exe -print -quit)
+              if [ -z "$chrome" ]; then
+                echo "::error::chrome.exe not found in ungoogled-chromium archive"
+                exit 1
+              fi
+              cp -R "$(dirname "$chrome")/." crates/haul-desktop/browser/
+              # Drop non-English locale packs (~35 MB uncompressed) from the bundled browser.
+              if [ -d crates/haul-desktop/browser/locales ]; then
+                find crates/haul-desktop/browser/locales -type f ! -name 'en-US.pak' ! -name 'en-US.pak.info' -delete
+              fi
+              ls -la crates/haul-desktop/browser/chrome.exe
+              rm -rf "$zip" "$stage"
       # crates/haul-desktop/windows/installer.nsi is Tauri's installer template
       # for this CLI version, with Haul's changes; update the two together.
       - name: Build desktop installers
@@ -143,6 +148,7 @@ jobs:
         with:
           name: windows-installers
           path: dist/*
+          compression-level: 0
           if-no-files-found: error
           retention-days: 7
 
@@ -167,6 +173,10 @@ jobs:
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
+      - name: Exclude build paths from Windows Defender
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
       # No Actions cache in a workflow that builds attested release binaries.
       - name: Setup tools
         uses: jdx/mise-action@v5

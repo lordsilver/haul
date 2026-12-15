@@ -112,6 +112,10 @@ jobs:
       - name: Skip online TRIM for file deletes
         if: runner.environment == 'github-hosted' && runner.os == 'Linux'
         run: sudo mount -o remount,nodiscard /
+      - name: Exclude build paths from Windows Defender
+        if: runner.environment == 'github-hosted' && runner.os == 'Windows'
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
       - parallel:
           - name: Setup tools
             uses: jdx/mise-action@v5

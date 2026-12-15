@@ -1,0 +1,59 @@
+name: Windows test build
+
+# Fast, mbx-cached Windows desktop binary for testing a branch locally without
+# repacking ungoogled-chromium or building NSIS/MSI installers.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-test-build-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_BUILD_WARNINGS: deny
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop:
+    name: Haul.exe (windows-x64)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Exclude build paths from Windows Defender
+        if: runner.environment == 'github-hosted'
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, "$env:USERPROFILE\.cargo" -ErrorAction SilentlyContinue
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+        with:
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            rust = { version = "stable", profile = "minimal" }
+      - name: Cache Cargo with mbx
+        uses: jdx/mr-boxington-action@v1
+      - name: Build Haul.exe
+        run: mbx build --locked --release -p haul-desktop
+      - name: Collect
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/haul-desktop.exe dist/Haul.exe
+          ls -lh dist/Haul.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: haul-desktop-windows-x64
+          path: dist/Haul.exe
+          compression-level: 1
+          if-no-files-found: error
+          retention-days: 3
