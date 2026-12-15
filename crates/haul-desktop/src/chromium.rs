@@ -997,7 +997,10 @@ async fn drive_loop(
     let mut pending_download: Option<Download> = None;
     let mut doc_generation = 0u64;
 
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(200),
+        Duration::from_millis(200),
+    );
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
