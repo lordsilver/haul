@@ -42,4 +42,5 @@ The server listens on 127.0.0.1 only. [Installing](https://github.com/lordsilver
 - [Hosts](https://github.com/lordsilver/haul/blob/main/docs/hosts.md): how each site is handled.
 - [HTTP API](https://github.com/lordsilver/haul/blob/main/docs/api.md): the local API the UI, the bookmarklet and scripts use.
 - [Debug mode](https://github.com/lordsilver/haul/blob/main/docs/debugging.md) and [development](https://github.com/lordsilver/haul/blob/main/docs/development.md): for diagnosing Haul and working on it.
+- [Architecture](https://github.com/lordsilver/haul/blob/main/docs/architecture.md): the five-crate layout, the three generations of browser passes, benchmarks and caveats.
 - [Decisions](https://github.com/lordsilver/haul/blob/main/docs/decisions.md): design decisions and why they were made.

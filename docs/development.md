@@ -1,6 +1,6 @@
 # Development
 
-The engine is `crates/haul-core`, the server and its API `crates/haul-web`, and the desktop app `crates/haul-desktop`. Plain `cargo build` and `cargo test` cover the engine and the server; add `--workspace` for the desktop app, which needs WebKitGTK on Linux (see [Installing](install.md)).
+The engine is `crates/haul-core` (with the optional vendored Cloudflare solver in `crates/cf-solver`), the async CDP driver `crates/haul-cdp`, the server and its API `crates/haul-web`, and the desktop app `crates/haul-desktop`. Plain `cargo build` and `cargo test` cover the engine, the CDP driver and the server; add `--workspace` for the desktop app, which needs WebKitGTK on Linux (see [Installing](install.md)). See [Architecture](architecture.md) for how the crates and browser-pass layers fit together.
 
 ## The web UI
 
