@@ -912,3 +912,114 @@ fn high_level_pass_futures_are_send() {
     );
     assert_send(&f3);
 }
+
+#[tokio::test]
+async fn chromium_daemon_live_pass_and_cookie_persistence() {
+    let Ok(exe) = std::env::var("HAUL_CHROMIUM") else {
+        return;
+    };
+    let exe_path = std::path::PathBuf::from(exe);
+    assert!(
+        exe_path.is_file(),
+        "HAUL_CHROMIUM not found: {}",
+        exe_path.display()
+    );
+
+    // Local HTTP fixture that sets a clearance cookie on first visit and echoes cookies on /check.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let resp = if first_line.starts_with("GET /set ") {
+                    let body = "<html><head><title>Set</title></head><body>ok</body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nSet-Cookie: cf_clearance=tok_live_123; Path=/\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    let has_cookie = req.lines().any(|l| {
+                        l.to_ascii_lowercase().starts_with("cookie:")
+                            && l.contains("cf_clearance=tok_live_123")
+                    });
+                    let body = if has_cookie {
+                        "<html><head><title>Cleared</title></head><body><div id='ok'>yes</div></body></html>"
+                    } else {
+                        "<html><head><title>Missing</title></head><body>no</body></html>"
+                    };
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = DaemonConfig::chromium(
+        &exe_path,
+        dir.path().join("cookies"),
+        dir.path().join("profile"),
+    );
+    cfg.headless = false;
+    let daemon = BrowserDaemon::new(cfg);
+
+    // Pass 1: obtain cookie and persist via PassContext::finish().
+    let ctx1 = daemon
+        .open_pass("127.0.0.1", None)
+        .await
+        .expect("open pass 1");
+    let pid1 = daemon.pid().expect("daemon pid");
+    ctx1.session()
+        .call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{port}/set") }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(probe::has_clearance_cookie(ctx1.session()).await.unwrap());
+    let saved = ctx1.finish().await.unwrap();
+    assert!(
+        saved
+            .iter()
+            .any(|c| c.name == "cf_clearance" && c.value == "tok_live_123")
+    );
+
+    // Pass 2: reuse the same daemon PID, restore cookie into a fresh isolated context.
+    let ctx2 = daemon
+        .open_pass("127.0.0.1", None)
+        .await
+        .expect("open pass 2");
+    assert_eq!(daemon.pid(), Some(pid1), "must reuse single shared daemon");
+    ctx2.session()
+        .call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{port}/check") }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let ok_node = probe::query_selector(ctx2.session(), "#ok").await.unwrap();
+    assert!(
+        ok_node.is_some(),
+        "persisted cookie was not sent in fresh browser context"
+    );
+    let _ = ctx2.finish().await;
+
+    daemon.shutdown().await;
+    assert!(!daemon.is_running());
+    server.abort();
+}

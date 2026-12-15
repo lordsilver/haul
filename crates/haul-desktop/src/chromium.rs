@@ -771,6 +771,10 @@ async fn drive_pass(
     }
 
     let start = Instant::now();
+    let is_headless = !p.force_offscreen && headless();
+    if !is_headless && let Some(pid) = daemon.pid() {
+        taskbar::hide(pid);
+    }
     haul_core::debug::emit(
         "pass",
         json!({
