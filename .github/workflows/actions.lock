@@ -16,6 +16,11 @@ workflows:
         - 'actions/download-artifact@v8'
         - 'actions/upload-artifact@v7'
         - 'jdx/mise-action@v5'
+    '.github/workflows/windows-test-build.yml':
+        - 'actions/checkout@v7'
+        - 'actions/upload-artifact@v7'
+        - 'jdx/mise-action@v5'
+        - 'jdx/mr-boxington-action@v1'
 dependencies:
     'actions/attest-build-provenance@v4':
         ref: 'v4'

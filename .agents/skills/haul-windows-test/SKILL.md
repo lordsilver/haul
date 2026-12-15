@@ -11,17 +11,17 @@ Never touch the user's own Haul (the program in `%LOCALAPPDATA%\Programs\Haul`, 
 
 ## A Windows build of a branch
 
-The local `cargo xwin` build fails in unrar's C++ code, so build on CI (about 15 minutes) and take `Haul.exe` out of the setup:
+The local `cargo xwin` build fails in unrar's C++ code, so build `Haul.exe` on CI with the `mbx`-cached `windows-test-build.yml` workflow (uploads just `Haul.exe`, skipping NSIS/MSI/ungoogled-chromium repacking):
 
 ```sh
-~/.local/bin/gh workflow run release.yml --ref "$BRANCH"
-id=$(~/.local/bin/gh run list --workflow release.yml --branch "$BRANCH" --limit 1 --json databaseId --jq '.[0].databaseId')
-# wait for it (a Monitor until-loop on `gh run view $id --json status`), then:
-D=$SCRATCH/build && rm -rf "$D" && mkdir -p "$D/x"
-~/.local/bin/gh run download "$id" --dir "$D"
-7z e -y -o"$D/x" "$D"/windows-installers/*setup.exe Haul.exe
-T=/mnt/c/Users/$WINUSER/AppData/Local/Temp/haul-test && mkdir -p "$T" && cp "$D/x/Haul.exe" "$T/" && rm -rf "$D"
+~/.local/bin/gh workflow run windows-test-build.yml --ref "$BRANCH"
+id=$(~/.local/bin/gh run list --workflow windows-test-build.yml --branch "$BRANCH" --limit 1 --json databaseId --jq '.[0].databaseId')
+# wait for it (`gh run watch "$id" --interval 20 --exit-status`), then:
+T=/mnt/c/Users/$WINUSER/AppData/Local/Temp/haul-test && mkdir -p "$T"
+~/.local/bin/gh run download "$id" -n haul-desktop-windows-x64 --dir "$T"
 ```
+
+Keep any previously extracted `browser/` folder beside `Haul.exe` in `$T` (or extract `browser/` once from a `release.yml` setup); without it, `Haul.exe` falls back to installed Edge/Chrome. Use `release.yml` only when you specifically need to test the NSIS/MSI installer or a bundled browser update.
 
 ## Start, follow, act, stop
 
