@@ -77,6 +77,12 @@ pub struct Walker {
     sites: Vec<String>,
     current_site: String,
     foreign_presses: u32,
+    /// The page, without its fragment, of the last press counted against
+    /// [`Walker::MAX_FOREIGN_PRESSES`]: a press that took the walk on to
+    /// another page is given back, [`Walker::MAX_FOREIGN_PAGES`] times at
+    /// most (issue #95).
+    foreign_press_on: Option<String>,
+    foreign_pages: u32,
 }
 
 impl Walker {
@@ -113,6 +119,11 @@ impl Walker {
     /// the page to an advertiser's article walks that article for as long
     /// as it has buttons (issue #85).
     pub const MAX_FOREIGN_PRESSES: u32 = 3;
+    /// Presses off the walk's own site that took it on to another page, and
+    /// so do not count against [`Walker::MAX_FOREIGN_PRESSES`]: a
+    /// shortener's chain of blog pages, each with its own countdown and
+    /// steps (issue #95). Past this, such presses count as any other.
+    pub const MAX_FOREIGN_PAGES: u32 = 4;
     /// Distinct sites a walk may be on, its own included: past this the
     /// browser refuses the navigation, as it refuses an unsolicited one.
     pub const MAX_SITES: usize = 4;
@@ -135,6 +146,8 @@ impl Walker {
             sites: Vec::new(),
             current_site: String::new(),
             foreign_presses: 0,
+            foreign_press_on: None,
+            foreign_pages: 0,
         }
     }
 
@@ -185,6 +198,17 @@ impl Walker {
             && self.sites.first().is_some_and(|home| home != &site)
             && !crate::hosts::walk_ends_at(address);
         if address != self.page {
+            // The last press off the walk's site took it on to another page
+            // (a fragment only scrolls): that press is given back.
+            if self
+                .foreign_press_on
+                .take_if(|on| without_fragment(address) != on.as_str())
+                .is_some()
+                && self.foreign_pages < Self::MAX_FOREIGN_PAGES
+            {
+                self.foreign_pages += 1;
+                self.foreign_presses = self.foreign_presses.saturating_sub(1);
+            }
             self.page = address.to_string();
             self.previous_label = None;
             self.replacement = None;
@@ -279,6 +303,7 @@ impl Walker {
         };
         if foreign {
             self.foreign_presses += 1;
+            self.foreign_press_on = Some(without_fragment(&self.page).to_string());
         }
         *self
             .pressed
@@ -314,6 +339,7 @@ impl Walker {
             && !crate::hosts::walk_ends_at(&self.page)
         {
             self.foreign_presses = self.foreign_presses.saturating_sub(1);
+            self.foreign_press_on = None;
         }
     }
 
@@ -419,6 +445,53 @@ mod tests {
             w.next(PAGE, &home, false, at(200)),
             Next::Press(_)
         ));
+    }
+
+    /// A press off the walk's site that takes it on to another page of
+    /// that site does not count against the budget, a few pages at most: a
+    /// shortener's chain of blog pages is walked to its end, and presses
+    /// that only scroll a page still end the walk (issue #95).
+    #[test]
+    fn a_press_that_moves_on_to_another_page_is_given_back() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = Walker::new(t);
+        let home = steps(&["0 Continue"]);
+        let away = steps(&["0 Get Link"]);
+        assert_eq!(w.next(PAGE, &home, false, t), Next::Press(&home[0]));
+        let mut s = 10;
+        for page in 1..=Walker::MAX_FOREIGN_PAGES + Walker::MAX_FOREIGN_PRESSES {
+            let article = format!("https://articles.example/story{page}");
+            assert!(
+                matches!(w.next(&article, &away, false, at(s)), Next::Press(_)),
+                "article {page}"
+            );
+            s += 10;
+        }
+        let last = "https://articles.example/last";
+        assert_eq!(
+            w.next(last, &away, false, at(s)),
+            Next::Over,
+            "past the pages given back, the budget ends the walk"
+        );
+        // Presses that only scroll the page are not given back.
+        let mut w = Walker::new(t);
+        assert_eq!(w.next(PAGE, &home, false, t), Next::Press(&home[0]));
+        let story = "https://articles.example/story";
+        assert!(matches!(
+            w.next(story, &away, false, at(10)),
+            Next::Press(_)
+        ));
+        let scrolled = format!("{story}#more");
+        assert!(matches!(
+            w.next(&scrolled, &away, false, at(20)),
+            Next::Press(_)
+        ));
+        assert!(matches!(
+            w.next(story, &away, false, at(30)),
+            Next::Press(_)
+        ));
+        assert_eq!(w.next(story, &away, false, at(40)), Next::Over);
     }
 
     /// Sites past the budget are refused before they are visited; a site
