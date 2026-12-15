@@ -112,7 +112,10 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    # A cold Windows build (clippy and tests) takes about 20 minutes and its
+    # cache save about 10 more; a timeout during the save leaves the next run
+    # cold too.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 45 || 25 }}
     steps:
       - uses: actions/checkout@v7
         with:
