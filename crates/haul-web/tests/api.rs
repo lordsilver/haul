@@ -326,9 +326,19 @@ async fn streams_state_events() {
     assert_eq!(events.headers()["content-type"], "text/event-stream");
     let mut seen = String::new();
     read_until(&mut events, &mut seen, "event: state").await;
+    assert!(
+        seen.contains(r#""rev":"#),
+        "state event must carry rev: {seen}"
+    );
+    let rev_before = s.state().await["rev"].as_u64().unwrap();
     s.post("/api/add", json!({"text": "https://a.example/pushed.zip"}))
         .await;
     read_until(&mut events, &mut seen, "pushed.zip").await;
+    let rev_after = s.state().await["rev"].as_u64().unwrap();
+    assert!(
+        rev_after > rev_before,
+        "rev must increase monotonically on structural mutations ({rev_before} -> {rev_after})"
+    );
 }
 
 /// What the engine has to tell (a download that failed) comes as a

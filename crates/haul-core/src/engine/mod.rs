@@ -13,7 +13,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -53,14 +53,14 @@ mod views;
 
 pub use friction::{Ask, Friction};
 pub use pages::Pasted;
-pub use passes::{Browsing, PassPlan};
+pub use passes::{ActivePass, Browsing, PassPlan};
 pub use reconnect::ReconnectView;
 pub use services::ServicesView;
 
 pub use settings::{SettingError, SettingsView};
 pub use snapshot::{
-    HostView, InQueue, ItemProgress, ItemView, PoolView, ProgressTick, QuotaView, Snapshot,
-    WrapperView,
+    ArchiveProgress, HostProgress, HostView, InQueue, ItemProgress, ItemView, PoolView,
+    ProgressTick, QuotaView, Snapshot, WrapperView,
 };
 pub use views::{
     Alert, ArchiveView, CardSummary, Command, Counts, HostGroup, HostParts, List, Passing,
@@ -1367,6 +1367,8 @@ struct Inner {
     limiter: Limiter,
     wake: Notify,
     version: watch::Sender<u64>,
+    progress_seq: AtomicU64,
+    progress_basis: Mutex<Option<snapshot::ProgressBasis>>,
     events: broadcast::Sender<Event>,
     probes: Semaphore,
     /// One comparison with a file on disk at a time: they read whole files,
@@ -1514,6 +1516,8 @@ impl Engine {
             tokens: Tokens::default(),
             wake: Notify::new(),
             version: watch::Sender::new(0),
+            progress_seq: AtomicU64::new(0),
+            progress_basis: Mutex::new(None),
             events: broadcast::Sender::new(EVENT_BACKLOG),
             probes: Semaphore::new(4),
             verifier: Semaphore::new(1),
@@ -1736,6 +1740,11 @@ impl Engine {
     /// refreshes even when no queue mutation happens.
     pub fn needs_live_tick(&self) -> bool {
         self.live_tick_kind() != LiveTick::None
+    }
+
+    /// Current structural state revision shared by [`Snapshot`] and [`ProgressTick`].
+    pub fn rev(&self) -> u64 {
+        *self.0.version.borrow()
     }
 
     /// A counter that moves whenever the queue changes.

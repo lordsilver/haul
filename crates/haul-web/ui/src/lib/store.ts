@@ -53,6 +53,23 @@ function sharedBy<T>(before: T[] | undefined, now: T[], keyOf: (x: T) => string)
   return same ? before : out;
 }
 
+// Cached key -> array-index lookup maps keyed by array identity so 1-second
+// `progress` ticks patch O(k) changed rows instead of scanning the full queue.
+const indexCache = new WeakMap<readonly unknown[], Map<string, number>>();
+
+function indexOf<T>(arr: readonly T[], keyOf: (x: T) => string): Map<string, number> {
+  let map = indexCache.get(arr);
+  if (!map) {
+    map = new Map<string, number>();
+    for (let i = 0; i < arr.length; i++) {
+      const entry = arr[i];
+      if (entry !== undefined) map.set(keyOf(entry), i);
+    }
+    indexCache.set(arr, map);
+  }
+  return map;
+}
+
 // The engine's state as it streams in over /api/events, and how the stream
 // stands: lost for a moment (`offline`), or answered by another version of
 // Haul than the one that served this page (`updated`).
@@ -67,103 +84,182 @@ function set(next: Partial<Live>) {
   store.notify();
 }
 
-// Applies a lightweight 1-second SSE `progress` delta onto `prev`, keeping
-// unchanged item/archive/counts object references intact so memoized rows
-// skip re-rendering.
-export function applyProgress(prev: State, tick: ProgressTick): State {
-  const byId = new Map(tick.items.map((p) => [p.id, p]));
+// Merges a full `state` snapshot onto `prev`, discarding snapshots older than
+// `prev.rev` and preserving untouched object references for memoized rows.
+export function applyState(prev: State | null, state: State): State {
+  if (prev) {
+    if (state.rev < prev.rev) return prev;
+    state.items = sharedBy(prev.items, state.items, (x) => x.id);
+    state.archives = sharedBy(prev.archives, state.archives, (x) => x.key);
+    state.hosts = sharedBy(prev.hosts, state.hosts, (x) => x.name);
+    state.wrappers = sharedBy(prev.wrappers, state.wrappers, (x) => x.id);
+    state.wrapper_cards = sharedBy(prev.wrapper_cards, state.wrapper_cards, (x) => x.key);
+    if (deepEqual(prev.counts, state.counts)) state.counts = prev.counts;
+  }
+  return state;
+}
+
+export type ProgressResult = {
+  state: State;
+  applied: boolean;
+  needsSync: boolean;
+};
+
+// Applies a revisioned 1-second SSE `progress` delta onto `prev` in O(k) time:
+// - Discards obsolete ticks (`tick.rev < prev.rev` or `tick.seq <= lastSeq`).
+// - Flags `needsSync` if `tick.rev > prev.rev` (missed structural snapshot).
+// - Uses engine-derived archive progress, host telemetry, and remaining bytes
+//   directly without duplicating calculation logic in TypeScript.
+export function applyProgressTick(prev: State, tick: ProgressTick, lastSeq = 0): ProgressResult {
+  if (tick.rev < prev.rev) {
+    return { state: prev, applied: false, needsSync: false };
+  }
+  if (tick.rev > prev.rev) {
+    return { state: prev, applied: false, needsSync: true };
+  }
+  if (tick.seq <= lastSeq) {
+    return { state: prev, applied: false, needsSync: false };
+  }
+
+  let items = prev.items;
   let itemsChanged = false;
-  const dirtyArchives = new Set<string>();
-  const itemsById = new Map<string, State['items'][number]>();
-
-  const nextItems = prev.items.map((item) => {
-    const p = byId.get(item.id);
-    if (!p) {
-      itemsById.set(item.id, item);
-      return item;
-    }
-    const ext = p.extract_progress ?? null;
-    if (item.done === p.done && item.speed === p.speed && item.extract_progress === ext) {
-      itemsById.set(item.id, item);
-      return item;
-    }
-    itemsChanged = true;
-    if (item.archive) dirtyArchives.add(item.archive);
-    const updated = { ...item, done: p.done, speed: p.speed, extract_progress: ext };
-    itemsById.set(updated.id, updated);
-    return updated;
-  });
-
-  const items = itemsChanged ? nextItems : prev.items;
-
-  let archivesChanged = false;
-  const nextArchives =
-    dirtyArchives.size === 0
-      ? prev.archives
-      : prev.archives.map((a) => {
-          if (!dirtyArchives.has(a.key)) return a;
-          let done = 0;
-          let speed = 0;
-          let sized = true;
-          let firstExt: number | null = null;
-          for (const [i, id] of a.ids.entries()) {
-            const part = itemsById.get(id);
-            if (!part) continue;
-            if (i === 0) firstExt = part.extract_progress;
-            speed += part.speed;
-            if (part.status === 'done') {
-              done += part.size;
-            } else {
-              done += part.size > 0 ? Math.min(part.done, part.size) : part.done;
-              if (part.size === 0) sized = false;
-            }
-          }
-          const share = sized && a.size > 0 ? done / a.size : a.ids.length > 0 ? a.tally.done / a.ids.length : a.share;
-          const extract_progress = a.complete ? firstExt : a.extract_progress;
-          if (done === a.done && speed === a.speed && share === a.share && extract_progress === a.extract_progress) {
-            return a;
-          }
-          archivesChanged = true;
-          return { ...a, done, speed, share, extract_progress };
-        });
-
-  const archives = archivesChanged ? nextArchives : prev.archives;
-
-  let left = prev.counts.left;
-  if (itemsChanged) {
-    left = 0;
-    for (const item of items) {
-      if (item.list === 'active') {
-        left += Math.max(0, item.size - item.done);
+  if (tick.items.length > 0 && prev.items.length > 0) {
+    const itemIdx = indexOf(prev.items, (x) => x.id);
+    let nextItems: State['items'] | null = null;
+    for (const p of tick.items) {
+      const idx = itemIdx.get(p.id);
+      if (idx === undefined) continue;
+      const cur = prev.items[idx];
+      if (!cur) continue;
+      const ext = p.extract_progress ?? null;
+      if (cur.done === p.done && cur.speed === p.speed && cur.extract_progress === ext) {
+        continue;
       }
+      nextItems ??= prev.items.slice();
+      nextItems[idx] = { ...cur, done: p.done, speed: p.speed, extract_progress: ext };
+      itemsChanged = true;
+    }
+    if (nextItems) {
+      // Carry the same key -> index map onto the shallow-copied array (IDs and
+      // positions are invariant within a single `rev`).
+      indexCache.set(nextItems, itemIdx);
+      items = nextItems;
     }
   }
-  const oldestWait = tick.oldest_pass_wait_secs;
-  const passingChanged = prev.counts.passing.oldest_wait_secs !== oldestWait;
+
+  let archives = prev.archives;
+  let archivesChanged = false;
+  if (tick.archives.length > 0 && prev.archives.length > 0) {
+    const archiveIdx = indexOf(prev.archives, (x) => x.key);
+    let nextArchives: State['archives'] | null = null;
+    for (const a of tick.archives) {
+      const idx = archiveIdx.get(a.key);
+      if (idx === undefined) continue;
+      const cur = prev.archives[idx];
+      if (!cur) continue;
+      const ext = a.extract_progress ?? null;
+      if (cur.done === a.done && cur.speed === a.speed && cur.share === a.share && cur.extract_progress === ext) {
+        continue;
+      }
+      nextArchives ??= prev.archives.slice();
+      nextArchives[idx] = { ...cur, done: a.done, speed: a.speed, share: a.share, extract_progress: ext };
+      archivesChanged = true;
+    }
+    if (nextArchives) {
+      indexCache.set(nextArchives, archiveIdx);
+      archives = nextArchives;
+    }
+  }
+
+  let hosts = prev.hosts;
+  let hostsChanged = false;
+  if (tick.hosts.length > 0 && prev.hosts && prev.hosts.length > 0) {
+    const hostIdx = indexOf(prev.hosts, (x) => x.name);
+    let nextHosts: State['hosts'] | null = null;
+    for (const h of tick.hosts) {
+      const idx = hostIdx.get(h.name);
+      if (idx === undefined) continue;
+      const cur = prev.hosts[idx];
+      if (!cur) continue;
+      if (cur.speed === h.speed && cur.bytes === h.bytes) {
+        continue;
+      }
+      nextHosts ??= prev.hosts.slice();
+      nextHosts[idx] = { ...cur, speed: h.speed, bytes: h.bytes };
+      hostsChanged = true;
+    }
+    if (nextHosts) {
+      indexCache.set(nextHosts, hostIdx);
+      hosts = nextHosts;
+    }
+  }
+
+  const leftChanged = prev.counts.left !== tick.left;
+  const passingChanged = prev.counts.passing.oldest_wait_secs !== tick.oldest_pass_wait_secs;
   const counts =
-    left !== prev.counts.left || passingChanged
+    leftChanged || passingChanged
       ? {
           ...prev.counts,
-          left,
-          passing: passingChanged ? { ...prev.counts.passing, oldest_wait_secs: oldestWait } : prev.counts.passing,
+          left: tick.left,
+          passing: passingChanged
+            ? { ...prev.counts.passing, oldest_wait_secs: tick.oldest_pass_wait_secs }
+            : prev.counts.passing,
         }
       : prev.counts;
 
-  if (!itemsChanged && !archivesChanged && counts === prev.counts && prev.speed === tick.speed) {
-    return prev;
+  if (!itemsChanged && !archivesChanged && !hostsChanged && counts === prev.counts && prev.speed === tick.speed) {
+    return { state: prev, applied: true, needsSync: false };
   }
   return {
-    ...prev,
-    speed: tick.speed,
-    items,
-    archives,
-    counts,
+    state: {
+      ...prev,
+      speed: tick.speed,
+      items,
+      archives,
+      hosts,
+      counts,
+    },
+    applied: true,
+    needsSync: false,
   };
+}
+
+// Convenience wrapper returning the next `State` (or `prev` if discarded/unchanged).
+export function applyProgress(prev: State, tick: ProgressTick, lastSeq = 0): State {
+  return applyProgressTick(prev, tick, lastSeq).state;
 }
 
 export function connect() {
   const events = new EventSource(paths.events);
   let timer: ReturnType<typeof setTimeout> | null = null;
+  let lastSeq = 0;
+  let syncing = false;
+
+  const commitState = (incoming: State) => {
+    const prev = live.state;
+    const merged = applyState(prev, incoming);
+    if (merged === prev && prev && incoming.rev < prev.rev) return;
+    lastSeq = 0;
+    // Another version means Haul was updated and restarted under this page,
+    // whose code the new one may no longer understand.
+    pageVersion ??= merged.version;
+    set({ state: merged, offline: false, updated: merged.version !== pageVersion });
+  };
+
+  const resync = () => {
+    if (syncing) return;
+    syncing = true;
+    fetch(paths.state)
+      .then((res) => (res.ok ? (res.json() as Promise<State>) : null))
+      .then((fresh) => {
+        if (fresh) commitState(fresh);
+      })
+      .catch(() => {})
+      .finally(() => {
+        syncing = false;
+      });
+  };
+
   events.addEventListener('state', (e) => {
     if (timer) clearTimeout(timer);
     timer = null;
@@ -173,19 +269,7 @@ export function connect() {
     } catch {
       return;
     }
-    const prev = live.state;
-    if (prev) {
-      state.items = sharedBy(prev.items, state.items, (x) => x.id);
-      state.archives = sharedBy(prev.archives, state.archives, (x) => x.key);
-      state.hosts = sharedBy(prev.hosts, state.hosts, (x) => x.name);
-      state.wrappers = sharedBy(prev.wrappers, state.wrappers, (x) => x.id);
-      state.wrapper_cards = sharedBy(prev.wrapper_cards, state.wrapper_cards, (x) => x.key);
-      if (deepEqual(prev.counts, state.counts)) state.counts = prev.counts;
-    }
-    // Another version means Haul was updated and restarted under this page,
-    // whose code the new one may no longer understand.
-    pageVersion ??= state.version;
-    set({ state, offline: false, updated: state.version !== pageVersion });
+    commitState(state);
   });
   events.addEventListener('progress', (e) => {
     if (timer) clearTimeout(timer);
@@ -198,9 +282,15 @@ export function connect() {
     } catch {
       return;
     }
-    const next = applyProgress(prev, tick);
-    if (next !== prev || live.offline) {
-      set({ state: next, offline: false });
+    const res = applyProgressTick(prev, tick, lastSeq);
+    if (res.needsSync) {
+      resync();
+      return;
+    }
+    if (!res.applied) return;
+    lastSeq = tick.seq;
+    if (res.state !== prev || live.offline) {
+      set({ state: res.state, offline: false });
     }
   });
   events.addEventListener('notice', (e) => {

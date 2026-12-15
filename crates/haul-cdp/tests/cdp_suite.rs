@@ -14,8 +14,8 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use haul_cdp::{
-    BrowserDaemon, CdpClient, CheckOutcome, CheckboxGateState, CookieJar, DaemonConfig,
-    FallbackCache, FetchAction, StoredCookie, probe,
+    BrowserDaemon, CancelSignal, CdpClient, CheckOutcome, CheckboxGateState, CookieJar,
+    DaemonConfig, EventInterest, FallbackCache, FetchAction, OpenError, StoredCookie, probe,
 };
 use serde_json::{Value, json};
 use tokio::{
@@ -1129,6 +1129,560 @@ document.getElementById('box').addEventListener('click', () => {
         CheckboxGateState::Puzzle
     );
     let _ = ctx2.finish().await;
+
+    daemon.shutdown().await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn closed_pass_delayed_download_never_routes_to_other_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut stream) = ws.split();
+        let mut next_sess = 1u64;
+
+        while let Some(Ok(Message::Text(text))) = stream.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap();
+
+            match method {
+                "Target.attachToTarget" => {
+                    let sid = format!("sess-{next_sess}");
+                    next_sess += 1;
+                    let reply = json!({ "id": id, "result": { "sessionId": sid } });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+                "Test.emitEvents" => {
+                    // 1. Delayed download from closed pass A (frame t1) + unknown frame:
+                    //    MUST NOT route to remaining pass B!
+                    // 2. Popup target created inside ctx-2 triggers a download:
+                    //    MUST route to pass B via target -> browserContextId -> session!
+                    // 3. Browser.downloadProgress for that guid MUST route to pass B!
+                    let events = [
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": "t1",
+                                "guid": "dl-stale-a",
+                                "url": "https://a.example/archive.part1.rar",
+                                "suggestedFilename": "archive.part1.rar"
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": "unknown-frame",
+                                "guid": "dl-unknown",
+                                "url": "https://unknown.example/file.bin",
+                                "suggestedFilename": "file.bin"
+                            }
+                        }),
+                        json!({
+                            "method": "Target.targetCreated",
+                            "params": {
+                                "targetInfo": {
+                                    "targetId": "popup-b",
+                                    "type": "page",
+                                    "url": "https://b.example/pop",
+                                    "browserContextId": "ctx-2"
+                                }
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {
+                                "frameId": "popup-b",
+                                "guid": "dl-b-popup",
+                                "url": "https://b.example/video.mkv",
+                                "suggestedFilename": "video.mkv"
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": "dl-b-popup",
+                                "state": "completed"
+                            }
+                        }),
+                        json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {
+                                "guid": "dl-stale-a",
+                                "state": "completed"
+                            }
+                        }),
+                    ];
+                    for ev in events {
+                        let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                    }
+                    let reply = json!({ "id": id, "result": {} });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+                _ => {
+                    let reply = json!({ "id": id, "result": {} });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+    let s1 = client
+        .attach_target_in_context("t1", Some("ctx-1"))
+        .await
+        .unwrap();
+    let mut s2 = client
+        .attach_target_in_context("t2", Some("ctx-2"))
+        .await
+        .unwrap();
+
+    // Pass A closes while Pass B remains the sole active session.
+    drop(s1);
+
+    client.call("Test.emitEvents", json!({})).await.unwrap();
+
+    let mut received = Vec::new();
+    while let Some(ev) = s2.recv_event_timeout(Duration::from_millis(150)).await {
+        received.push(ev);
+    }
+
+    assert_eq!(
+        received.len(),
+        2,
+        "s2 must receive ONLY its own popup download + progress, never stale pass A downloads: {received:?}"
+    );
+    assert_eq!(received[0].method, "Browser.downloadWillBegin");
+    assert_eq!(
+        received[0].params["url"].as_str(),
+        Some("https://b.example/video.mkv")
+    );
+    assert_eq!(received[1].method, "Browser.downloadProgress");
+    assert_eq!(received[1].params["guid"].as_str(), Some("dl-b-popup"));
+}
+
+#[tokio::test]
+async fn cookie_capture_persists_empty_deletion_and_preserves_on_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    // 0 = returns 1 cookie for host.example + 1 third-party ad cookie
+    // 1 = returns empty [] (cookie deleted)
+    // 2 = returns CDP error (capture failed)
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_srv = Arc::clone(&mode);
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut stream) = ws.split();
+
+        while let Some(Ok(Message::Text(text))) = stream.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap();
+
+            let reply = match method {
+                "Target.attachToTarget" => json!({ "id": id, "result": { "sessionId": "s1" } }),
+                "Storage.getCookies" | "Network.getAllCookies" | "Network.getCookies" => {
+                    match mode_srv.load(Ordering::Relaxed) {
+                        0 => json!({
+                            "id": id,
+                            "result": {
+                                "cookies": [
+                                    { "name": "sid", "value": "tok1", "domain": ".host.example", "path": "/" },
+                                    { "name": "ad_id", "value": "trk9", "domain": ".ads.example", "path": "/" }
+                                ]
+                            }
+                        }),
+                        1 => json!({ "id": id, "result": { "cookies": [] } }),
+                        _ => {
+                            json!({ "id": id, "error": { "code": -32000, "message": "capture failed" } })
+                        }
+                    }
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            let _ = sink.send(Message::Text(reply.to_string().into())).await;
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let jar = CookieJar::new(dir.path());
+    let client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+    let session = client
+        .attach_target_in_context("t1", Some("ctx-1"))
+        .await
+        .unwrap();
+
+    // Pass 1: cookie set -> persisted (third-party ad cookie reconciled out).
+    let captured = jar.capture_from(&session, "host.example").await.unwrap();
+    assert_eq!(captured.len(), 2);
+    let loaded = jar.load("host.example");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].name, "sid");
+
+    // Pass 2: cookie deleted -> successful empty capture clears persisted file.
+    mode.store(1, Ordering::Relaxed);
+    let captured_empty = jar.capture_from(&session, "host.example").await.unwrap();
+    assert!(captured_empty.is_empty());
+    assert!(
+        jar.load("host.example").is_empty(),
+        "deleted cookie must stay deleted in fresh context"
+    );
+
+    // Pass 3: set again, then simulate failed capture -> existing file preserved.
+    mode.store(0, Ordering::Relaxed);
+    jar.capture_from(&session, "host.example").await.unwrap();
+    assert_eq!(jar.load("host.example").len(), 1);
+
+    mode.store(2, Ordering::Relaxed);
+    assert!(jar.capture_from(&session, "host.example").await.is_err());
+    assert_eq!(
+        jar.load("host.example").len(),
+        1,
+        "failed capture must not wipe persisted cookies"
+    );
+}
+
+#[tokio::test]
+async fn target_registry_tracks_lifecycle_and_coalesces_queries() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let get_targets_calls = Arc::new(AtomicUsize::new(0));
+    let get_targets_srv = Arc::clone(&get_targets_calls);
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut stream) = ws.split();
+
+        while let Some(Ok(Message::Text(text))) = stream.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap();
+
+            match method {
+                "Target.getTargets" => {
+                    get_targets_srv.fetch_add(1, Ordering::Relaxed);
+                    // Simulate slight delay so concurrent callers hit single-flight lock.
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    let reply = json!({
+                        "id": id,
+                        "result": {
+                            "targetInfos": [
+                                { "targetId": "T1", "type": "page", "url": "https://one.example", "browserContextId": "ctx-1" },
+                                { "targetId": "T2", "type": "page", "url": "https://two.example", "browserContextId": "ctx-2" }
+                            ]
+                        }
+                    });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+                "Target.setDiscoverTargets" => {
+                    let reply = json!({ "id": id, "result": {} });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+                "Test.popup" => {
+                    let ev = json!({
+                        "method": "Target.targetCreated",
+                        "params": {
+                            "targetInfo": {
+                                "targetId": "POP1",
+                                "type": "page",
+                                "url": "https://ads.example/pop",
+                                "browserContextId": "ctx-1"
+                            }
+                        }
+                    });
+                    let _ = sink.send(Message::Text(ev.to_string().into())).await;
+                    let reply = json!({ "id": id, "result": {} });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+                _ => {
+                    let reply = json!({ "id": id, "result": {} });
+                    let _ = sink.send(Message::Text(reply.to_string().into())).await;
+                }
+            }
+        }
+    });
+
+    let client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+
+    // Without discovery enabled, 6 concurrent callers coalesce into 1 Target.getTargets RPC.
+    let mut joins = Vec::new();
+    for _ in 0..6 {
+        let c = client.clone();
+        joins.push(tokio::spawn(async move {
+            c.context_pages_fresh("ctx-1", "T1", Duration::from_secs(5))
+                .await
+                .unwrap()
+        }));
+    }
+    for j in joins {
+        let (pages, url) = j.await.unwrap();
+        assert_eq!(pages, vec!["T1".to_string()]);
+        assert_eq!(url.as_deref(), Some("https://one.example"));
+    }
+    assert_eq!(
+        get_targets_calls.load(Ordering::Relaxed),
+        1,
+        "six concurrent passes must share one Target.getTargets call"
+    );
+
+    // Enable target discovery: lifecycle events update the registry with 0 extra RPCs.
+    client.enable_target_discovery().await.unwrap();
+    let calls_after_seed = get_targets_calls.load(Ordering::Relaxed);
+    client.call("Test.popup", json!({})).await.unwrap();
+    let (mut pages, _) = client
+        .context_pages_fresh("ctx-1", "T1", Duration::from_secs(30))
+        .await
+        .unwrap();
+    pages.sort();
+    assert_eq!(pages, vec!["POP1".to_string(), "T1".to_string()]);
+    assert_eq!(
+        get_targets_calls.load(Ordering::Relaxed),
+        calls_after_seed,
+        "target discovery must avoid Target.getTargets polling"
+    );
+}
+
+#[tokio::test]
+async fn event_interest_filters_noisy_telemetry() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut sink, mut stream) = ws.split();
+
+        while let Some(Ok(Message::Text(text))) = stream.next().await {
+            let req: Value = serde_json::from_str(&text).unwrap();
+            let id = req["id"].as_u64().unwrap();
+            let method = req["method"].as_str().unwrap();
+
+            if method == "Target.attachToTarget" {
+                let reply = json!({ "id": id, "result": { "sessionId": "s1" } });
+                let _ = sink.send(Message::Text(reply.to_string().into())).await;
+            } else if method == "Test.flood" {
+                for i in 0..200 {
+                    let noisy = json!({
+                        "method": "Network.dataReceived",
+                        "sessionId": "s1",
+                        "params": { "requestId": format!("r{i}"), "dataLength": 1024 }
+                    });
+                    let _ = sink.send(Message::Text(noisy.to_string().into())).await;
+                }
+                let nav = json!({
+                    "method": "Page.frameNavigated",
+                    "sessionId": "s1",
+                    "params": { "frame": { "id": "t1", "url": "https://site.example/done" } }
+                });
+                let _ = sink.send(Message::Text(nav.to_string().into())).await;
+                let reply = json!({ "id": id, "result": {} });
+                let _ = sink.send(Message::Text(reply.to_string().into())).await;
+            }
+        }
+    });
+
+    let client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+    let mut sess = client.attach_target("t1").await.unwrap();
+    sess.set_event_interest(EventInterest::NavigationAndDownloads);
+
+    sess.call("Test.flood", json!({})).await.unwrap();
+    let ev = sess
+        .recv_event_timeout(Duration::from_millis(200))
+        .await
+        .expect("Page.frameNavigated must be delivered");
+    assert_eq!(ev.method, "Page.frameNavigated");
+    assert!(
+        sess.try_recv_event().is_none(),
+        "noisy Network.dataReceived events must be dropped at reader task"
+    );
+}
+
+#[tokio::test]
+async fn cancel_signal_aborts_open_pass_before_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = BrowserDaemon::new(DaemonConfig::obscura(
+        dir.path().join("nonexistent-obscura"),
+        dir.path().join("cookies"),
+    ));
+    let cancel = CancelSignal::new();
+    cancel.cancel();
+
+    let err = daemon
+        .open_pass_cancellable("site.example", None, Some(&cancel))
+        .await
+        .err()
+        .expect("cancelled open_pass must return Err");
+    assert_eq!(err, OpenError::Cancelled);
+    assert_eq!(daemon.active_passes(), 0);
+}
+
+#[tokio::test]
+async fn chromium_deleted_cookie_stays_deleted_and_bg_fetch_not_a_download() {
+    let Ok(exe) = std::env::var("HAUL_CHROMIUM") else {
+        return;
+    };
+    let exe_path = std::path::PathBuf::from(exe);
+    assert!(
+        exe_path.is_file(),
+        "HAUL_CHROMIUM not found: {}",
+        exe_path.display()
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let resp = match path {
+                    "/set" => {
+                        let body = "<html><body>set</body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nSet-Cookie: sess=tok1; Path=/\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/clear" => {
+                        let body = "<html><body>cleared</body></html>";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nSet-Cookie: sess=; Path=/; Max-Age=0\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/bg-page" => {
+                        let body = r#"<!doctype html><html><body><p>Page</p><script>fetch('/asset.bin').then(r => r.arrayBuffer());</script></body></html>"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    "/asset.bin" => {
+                        let body = "BINARY_BACKGROUND_ASSET";
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                    _ => {
+                        let has = req.lines().any(|l| {
+                            l.to_ascii_lowercase().starts_with("cookie:") && l.contains("sess=tok1")
+                        });
+                        let body = if has {
+                            "<html><div id='present'>yes</div></html>"
+                        } else {
+                            "<html><div id='absent'>no</div></html>"
+                        };
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    }
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = DaemonConfig::chromium(
+        &exe_path,
+        dir.path().join("cookies"),
+        dir.path().join("profile"),
+    );
+    let daemon = BrowserDaemon::new(cfg);
+
+    // 1. Set cookie -> 1 persisted.
+    let c1 = daemon.open_pass("127.0.0.1", None).await.unwrap();
+    c1.session()
+        .call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{port}/set") }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let saved1 = c1.finish().await.unwrap();
+    assert_eq!(saved1.len(), 1);
+
+    // 2. Delete cookie -> 0 persisted.
+    let c2 = daemon.open_pass("127.0.0.1", None).await.unwrap();
+    c2.session()
+        .call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{port}/clear") }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let saved2 = c2.finish().await.unwrap();
+    assert!(
+        saved2.is_empty(),
+        "expected 0 cookies after delete: {saved2:?}"
+    );
+
+    // 3. Fresh context -> deleted cookie MUST NOT come back.
+    let c3 = daemon.open_pass("127.0.0.1", None).await.unwrap();
+    c3.session()
+        .call(
+            "Page.navigate",
+            json!({ "url": format!("http://127.0.0.1:{port}/check") }),
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        probe::query_selector(c3.session(), "#absent")
+            .await
+            .unwrap()
+            .is_some(),
+        "deleted cookie was restored in fresh browser context"
+    );
+    let _ = c3.finish().await;
+
+    // 4. Background fetch('/asset.bin') must NOT cause pass_walk to return File.
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let outcome = haul_cdp::pass_walk(
+        &daemon,
+        "127.0.0.1",
+        &format!("http://127.0.0.1:{port}/bg-page"),
+        None,
+        haul_cdp::WalkConfig {
+            timeout: Duration::from_secs(2),
+            idle_timeout: Duration::from_millis(600),
+            ..haul_cdp::WalkConfig::default()
+        },
+        &stop,
+        |_| true,
+        &|_| false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !matches!(outcome, haul_cdp::WalkOutcome::File { .. }),
+        "background asset.bin fetch must not be classified as a download: {outcome:?}"
+    );
 
     daemon.shutdown().await;
     server.abort();

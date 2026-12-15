@@ -22,13 +22,147 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     process::{Child, Command},
-    sync::{Mutex, OwnedSemaphorePermit, Semaphore},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
 };
 
 use crate::{
-    client::{CdpClient, CdpSession},
+    client::{CdpClient, CdpSession, EventInterest, TargetInfo},
     cookies::{CookieJar, StoredCookie},
 };
+
+/// Short timeout for per-pass teardown CDP commands (`Target.closeTarget`,
+/// `Target.disposeBrowserContext`) so a wedged browser cannot hold slots.
+const TEARDOWN_CALL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Cooperative cancellation signal shared across all stages of a pass
+/// (semaphore wait, daemon launch, context creation, navigation, and loop).
+#[derive(Clone, Default)]
+pub struct CancelSignal {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a [`CancelSignal`] backed by an existing flag and [`Notify`].
+    pub fn from_parts(cancelled: Arc<AtomicBool>, notify: Arc<Notify>) -> Self {
+        Self { cancelled, notify }
+    }
+
+    /// Signals cancellation and wakes every task awaiting [`Self::cancelled`].
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Resolves once [`Self::cancel`] has been called (immediately if already
+    /// cancelled).
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// Runs `fut` until completion or cancellation, returning `None` when
+    /// cancelled.
+    pub async fn race<F: Future>(&self, fut: F) -> Option<F::Output> {
+        if self.is_cancelled() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            () = self.cancelled() => None,
+            out = fut => Some(out),
+        }
+    }
+}
+
+/// Failure modes for [`BrowserDaemon::open_pass_cancellable`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenError {
+    /// Cancelled via [`CancelSignal`] before the pass context finished opening.
+    Cancelled,
+    /// Browser startup, CDP command, or target attachment failed.
+    Failed(String),
+}
+
+impl std::fmt::Display for OpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Cancelled => f.write_str("pass cancelled"),
+            Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+async fn race_cancel<F: Future>(
+    cancel: Option<&CancelSignal>,
+    fut: F,
+) -> Result<F::Output, OpenError> {
+    match cancel {
+        Some(c) => c.race(fut).await.ok_or(OpenError::Cancelled),
+        None => Ok(fut.await),
+    }
+}
+
+/// Cleanup guard established immediately after `Target.createBrowserContext`
+/// so any cancellation or error during target creation, attachment, or cookie
+/// restoration disposes the isolated context without leaking browser resources.
+struct ContextGuard {
+    client: CdpClient,
+    browser_context_id: String,
+    target_id: Option<String>,
+    armed: bool,
+}
+
+impl ContextGuard {
+    fn new(client: CdpClient, browser_context_id: String) -> Self {
+        Self {
+            client,
+            browser_context_id,
+            target_id: None,
+            armed: true,
+        }
+    }
+
+    fn set_target(&mut self, target_id: String) {
+        self.target_id = Some(target_id);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        if self.armed && self.client.is_connected() {
+            if let Some(ref tid) = self.target_id {
+                self.client.unregister_target(tid);
+                self.client
+                    .notify_in(None, "Target.closeTarget", json!({ "targetId": tid }));
+            }
+            self.client.notify_in(
+                None,
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": self.browser_context_id }),
+            );
+        }
+    }
+}
 
 /// Which CDP browser engine backs a [`BrowserDaemon`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,8 +223,48 @@ impl DaemonConfig {
     }
 }
 
+#[cfg(windows)]
+mod desktop;
+
+enum DaemonChild {
+    Regular(Box<Child>),
+    #[cfg(windows)]
+    Desktop(desktop::Browser),
+}
+
+impl DaemonChild {
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Regular(child) => child.try_wait(),
+            #[cfg(windows)]
+            Self::Desktop(child) => child.try_wait(),
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            Self::Regular(child) => child.wait().await,
+            #[cfg(windows)]
+            Self::Desktop(child) => loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(status);
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            },
+        }
+    }
+
+    async fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Regular(child) => child.kill().await,
+            #[cfg(windows)]
+            Self::Desktop(child) => child.terminate(),
+        }
+    }
+}
+
 struct RunningDaemon {
-    child: Child,
+    child: DaemonChild,
     client: CdpClient,
     ready_file: Option<PathBuf>,
     kind: EngineKind,
@@ -109,6 +283,7 @@ impl RunningDaemon {
                 .await;
             let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         }
+        self.client.close();
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
         if let Some(ref path) = self.ready_file {
@@ -254,6 +429,10 @@ impl BrowserDaemon {
         }
         let started = spawn_daemon(&self.config).await?;
         let client = started.client.clone();
+        // Enable daemon-wide target lifecycle notifications once so concurrent
+        // passes share one in-memory target registry instead of polling
+        // `Target.getTargets` independently.
+        let _ = client.enable_target_discovery().await;
         self.pid.store(started.pid, Ordering::Release);
         *self.browser_name.lock().unwrap_or_else(|e| e.into_inner()) = started.browser_name.clone();
         self.alive.store(true, Ordering::Release);
@@ -268,11 +447,30 @@ impl BrowserDaemon {
         site: &str,
         proxy_override: Option<SocketAddr>,
     ) -> Result<PassContext, String> {
-        let permit = Arc::clone(&self.permits)
-            .acquire_owned()
+        self.open_pass_cancellable(site, proxy_override, None)
             .await
-            .map_err(|_| "browser daemon semaphore closed".to_string())?;
-        let client = self.client().await?;
+            .map_err(|e| e.to_string())
+    }
+
+    /// Cancellation-aware [`BrowserDaemon::open_pass`]: stops immediately if
+    /// `cancel` fires while waiting for a concurrency permit, launching the
+    /// daemon, creating the context/target, or restoring cookies, and disposes
+    /// any partially created context automatically.
+    pub async fn open_pass_cancellable(
+        &self,
+        site: &str,
+        proxy_override: Option<SocketAddr>,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<PassContext, OpenError> {
+        if cancel.is_some_and(CancelSignal::is_cancelled) {
+            return Err(OpenError::Cancelled);
+        }
+        let permit = race_cancel(cancel, Arc::clone(&self.permits).acquire_owned())
+            .await?
+            .map_err(|_| OpenError::Failed("browser daemon semaphore closed".to_string()))?;
+        let client = race_cancel(cancel, self.client())
+            .await?
+            .map_err(OpenError::Failed)?;
 
         let mut ctx_params = json!({});
         if self.config.kind == EngineKind::Chromium
@@ -280,14 +478,23 @@ impl BrowserDaemon {
         {
             ctx_params["proxyServer"] = Value::String(format!("socks5://{proxy}"));
         }
-        let created = client
-            .call("Target.createBrowserContext", ctx_params)
-            .await?;
+        let created = race_cancel(
+            cancel,
+            client.call("Target.createBrowserContext", ctx_params),
+        )
+        .await?
+        .map_err(OpenError::Failed)?;
         let browser_context_id = created
             .get("browserContextId")
             .and_then(Value::as_str)
-            .ok_or_else(|| "Target.createBrowserContext returned no browserContextId".to_string())?
+            .ok_or_else(|| {
+                OpenError::Failed("Target.createBrowserContext returned no browserContextId".into())
+            })?
             .to_string();
+
+        // Establish cleanup guard immediately so any error or cancellation
+        // below disposes the browser context (and target if created).
+        let mut guard = ContextGuard::new(client.clone(), browser_context_id.clone());
 
         let mut target_params = json!({
             "url": "about:blank",
@@ -296,44 +503,37 @@ impl BrowserDaemon {
         if self.config.kind == EngineKind::Chromium {
             target_params["background"] = Value::Bool(true);
         }
-        let target = match client.call("Target.createTarget", target_params).await {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = client
-                    .call(
-                        "Target.disposeBrowserContext",
-                        json!({ "browserContextId": browser_context_id }),
-                    )
-                    .await;
-                return Err(e);
-            }
-        };
+        let target = race_cancel(cancel, client.call("Target.createTarget", target_params))
+            .await?
+            .map_err(OpenError::Failed)?;
         let target_id = target
             .get("targetId")
             .and_then(Value::as_str)
-            .ok_or_else(|| "Target.createTarget returned no targetId".to_string())?
+            .ok_or_else(|| OpenError::Failed("Target.createTarget returned no targetId".into()))?
             .to_string();
+        guard.set_target(target_id.clone());
+        client.register_target(TargetInfo {
+            target_id: target_id.clone(),
+            target_type: "page".into(),
+            url: "about:blank".into(),
+            browser_context_id: Some(browser_context_id.clone()),
+        });
 
-        let session = match client.attach_target(&target_id).await {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = client
-                    .call(
-                        "Target.disposeBrowserContext",
-                        json!({ "browserContextId": browser_context_id }),
-                    )
-                    .await;
-                return Err(e);
-            }
-        };
+        let session = race_cancel(
+            cancel,
+            client.attach_target_in_context(&target_id, Some(&browser_context_id)),
+        )
+        .await?
+        .map_err(OpenError::Failed)?;
 
-        let _ = session.call("Page.enable", json!({})).await;
-        let _ = session.call("DOM.enable", json!({})).await;
-        let _ = session.call("Network.enable", json!({})).await;
-        if let Err(e) = self.cookies.restore_into(&session, site).await {
+        let _ = race_cancel(cancel, session.call("Page.enable", json!({}))).await?;
+        let _ = race_cancel(cancel, session.call("DOM.enable", json!({}))).await?;
+        let _ = race_cancel(cancel, session.call("Network.enable", json!({}))).await?;
+        if let Err(e) = race_cancel(cancel, self.cookies.restore_into(&session, site)).await? {
             tracing::debug!(site, error = %e, "could not restore persisted cookies");
         }
 
+        guard.disarm();
         Ok(PassContext {
             client,
             session,
@@ -485,25 +685,86 @@ pub async fn pass_clearance(
     timeout: Duration,
     stop: &AtomicBool,
 ) -> Result<Option<(Vec<String>, Option<String>)>, String> {
-    if stop.load(Ordering::Relaxed) {
+    pass_clearance_cancellable(daemon, site, url, proxy_override, timeout, stop, None).await
+}
+
+/// Cancellation-aware variant of [`pass_clearance`].
+pub async fn pass_clearance_cancellable(
+    daemon: &BrowserDaemon,
+    site: &str,
+    url: &str,
+    proxy_override: Option<SocketAddr>,
+    timeout: Duration,
+    stop: &AtomicBool,
+    cancel: Option<&CancelSignal>,
+) -> Result<Option<(Vec<String>, Option<String>)>, String> {
+    let is_stopped =
+        || stop.load(Ordering::Relaxed) || cancel.is_some_and(CancelSignal::is_cancelled);
+    if is_stopped() {
         return Ok(None);
     }
-    let mut pass = daemon.open_pass(site, proxy_override).await?;
+    let mut pass = match daemon
+        .open_pass_cancellable(site, proxy_override, cancel)
+        .await
+    {
+        Ok(p) => p,
+        Err(OpenError::Cancelled) => return Ok(None),
+        Err(OpenError::Failed(e)) => return Err(e),
+    };
     pass.session()
-        .call("Page.navigate", json!({ "url": url }))
-        .await?;
+        .set_event_interest(EventInterest::NavigationAndDownloads);
+
+    let nav_res = match cancel {
+        Some(c) => {
+            c.race(pass.session().call("Page.navigate", json!({ "url": url })))
+                .await
+        }
+        None => Some(
+            pass.session()
+                .call("Page.navigate", json!({ "url": url }))
+                .await,
+        ),
+    };
+    match nav_res {
+        None => {
+            pass.dispose().await;
+            return Ok(None);
+        }
+        Some(Err(e)) => {
+            pass.dispose().await;
+            return Err(e);
+        }
+        Some(Ok(_)) => {}
+    }
 
     let deadline = Instant::now() + timeout;
     let mut cleared = false;
     while Instant::now() < deadline {
-        if stop.load(Ordering::Relaxed) {
-            let _ = pass.finish().await;
+        if is_stopped() {
+            pass.dispose().await;
             return Ok(None);
         }
         let step = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(500));
-        match crate::probe::wait_check_clear(pass.session_mut(), url, step).await {
+        let wait_res = match cancel {
+            Some(c) => match c
+                .race(crate::probe::wait_check_clear(
+                    pass.session_mut(),
+                    url,
+                    step,
+                ))
+                .await
+            {
+                Some(r) => r,
+                None => {
+                    pass.dispose().await;
+                    return Ok(None);
+                }
+            },
+            None => crate::probe::wait_check_clear(pass.session_mut(), url, step).await,
+        };
+        match wait_res {
             crate::probe::CheckOutcome::Cleared { .. } => {
                 if crate::probe::has_clearance_cookie(pass.session())
                     .await
@@ -514,7 +775,7 @@ pub async fn pass_clearance(
                 }
             }
             crate::probe::CheckOutcome::Disconnected => {
-                let _ = pass.finish().await;
+                pass.dispose().await;
                 return Err("browser daemon disconnected during clearance pass".into());
             }
             crate::probe::CheckOutcome::TimedOut => {}
@@ -586,17 +847,61 @@ impl PassContext {
         &mut self.session
     }
 
+    /// Configures the browser to deny saving downloads to disk and emit
+    /// `Browser.downloadWillBegin` events for this pass's isolated context.
+    pub async fn enable_download_events(&self) -> Result<(), String> {
+        if self
+            .client
+            .call(
+                "Browser.setDownloadBehavior",
+                json!({
+                    "behavior": "deny",
+                    "eventsEnabled": true,
+                    "browserContextId": self.browser_context_id,
+                }),
+            )
+            .await
+            .is_ok()
+        {
+            return Ok(());
+        }
+        self.client
+            .call(
+                "Browser.setDownloadBehavior",
+                json!({ "behavior": "deny", "eventsEnabled": true }),
+            )
+            .await
+            .map(|_| ())
+    }
+
     /// Saves cookies captured during the pass back to [`CookieJar`], closes
     /// the target, disposes the isolated browser context, and releases the
     /// concurrency permit.
     pub async fn finish(mut self) -> Result<Vec<StoredCookie>, String> {
-        let saved = self
+        let saved = match self
             .cookies
-            .capture_from(&self.session, &self.site)
+            .capture_from_context(
+                &self.client,
+                &self.session,
+                Some(&self.browser_context_id),
+                &self.site,
+            )
             .await
-            .unwrap_or_default();
+        {
+            Ok(cookies) => cookies,
+            Err(e) => {
+                tracing::debug!(site = %self.site, error = %e, "could not capture context cookies");
+                Vec::new()
+            }
+        };
         self.dispose_now().await;
         Ok(saved)
+    }
+
+    /// Disposes the target and isolated browser context promptly without
+    /// capturing cookies (used when a pass is cancelled or abandoned mid-flight).
+    pub async fn dispose(mut self) {
+        self.dispose_now().await;
     }
 
     async fn dispose_now(&mut self) {
@@ -604,15 +909,23 @@ impl PassContext {
             return;
         }
         self.disposed = true;
+        self.client.unregister_target(&self.target_id);
         let _ = self
             .client
-            .call("Target.closeTarget", json!({ "targetId": self.target_id }))
+            .call_in(
+                None,
+                "Target.closeTarget",
+                json!({ "targetId": self.target_id }),
+                TEARDOWN_CALL_TIMEOUT,
+            )
             .await;
         let _ = self
             .client
-            .call(
+            .call_in(
+                None,
                 "Target.disposeBrowserContext",
                 json!({ "browserContextId": self.browser_context_id }),
+                TEARDOWN_CALL_TIMEOUT,
             )
             .await;
     }
@@ -621,6 +934,7 @@ impl PassContext {
 impl Drop for PassContext {
     fn drop(&mut self) {
         if !self.disposed && self.client.is_connected() {
+            self.client.unregister_target(&self.target_id);
             let client = self.client.clone();
             let target_id = self.target_id.clone();
             let bcid = self.browser_context_id.clone();
@@ -653,6 +967,16 @@ async fn spawn_obscura(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
             .as_nanos()
     ));
     let _ = std::fs::remove_file(&ready_file);
+    let mut ready_guard = Some(ready_file.clone());
+    struct ReadyCleanup(Option<PathBuf>);
+    impl Drop for ReadyCleanup {
+        fn drop(&mut self) {
+            if let Some(ref p) = self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let mut ready_cleanup = ReadyCleanup(ready_guard.take());
 
     let mut cmd = Command::new(&cfg.exe);
     cmd.args([
@@ -684,7 +1008,7 @@ async fn spawn_obscura(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
         .map_err(|e| format!("launch obscura {}: {e}", cfg.exe.display()))?;
     let pid = child.id().unwrap_or(0);
     #[cfg(windows)]
-    let job = WinJob::holding(&child);
+    let job = child.raw_handle().and_then(WinJob::holding);
 
     let deadline = Instant::now() + Duration::from_secs(10);
     let (host, port) = loop {
@@ -712,9 +1036,9 @@ async fn spawn_obscura(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
     let (ws_url, browser_name) = fetch_version_info(&host, port, Duration::from_secs(5)).await?;
     let client = CdpClient::connect(&ws_url).await?;
     Ok(RunningDaemon {
-        child,
+        child: DaemonChild::Regular(Box::new(child)),
         client,
-        ready_file: Some(ready_file),
+        ready_file: ready_cleanup.0.take(),
         kind: EngineKind::Obscura,
         pid,
         browser_name,
@@ -769,12 +1093,39 @@ async fn spawn_chromium(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("launch chromium {}: {e}", cfg.exe.display()))?;
-    let pid = child.id().unwrap_or(0);
+    let mut spawn = || {
+        cmd.spawn()
+            .map_err(|e| format!("launch chromium {}: {e}", cfg.exe.display()))
+    };
     #[cfg(windows)]
-    let job = WinJob::holding(&child);
+    let (mut child, pid, job) = {
+        let private = if cfg.headless {
+            None
+        } else {
+            match desktop::Browser::spawn(&cfg.exe, &args) {
+                Ok(pair) => Some(pair),
+                Err(error) => {
+                    tracing::warn!(%error, "private desktop unavailable, using off-screen windows");
+                    None
+                }
+            }
+        };
+        if let Some((child, job)) = private {
+            let pid = child.pid;
+            (DaemonChild::Desktop(child), pid, Some(job))
+        } else {
+            let child = spawn()?;
+            let job = child.raw_handle().and_then(WinJob::holding);
+            let pid = child.id().unwrap_or(0);
+            (DaemonChild::Regular(Box::new(child)), pid, job)
+        }
+    };
+    #[cfg(not(windows))]
+    let (mut child, pid) = {
+        let child = spawn()?;
+        let pid = child.id().unwrap_or(0);
+        (DaemonChild::Regular(Box::new(child)), pid)
+    };
 
     let started = Instant::now();
     let deadline = started + Duration::from_secs(20);
@@ -913,14 +1264,13 @@ unsafe impl Send for WinJob {}
 
 #[cfg(windows)]
 impl WinJob {
-    fn holding(child: &Child) -> Option<Self> {
+    fn holding(raw: std::os::windows::io::RawHandle) -> Option<Self> {
         use windows_sys::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
             SetInformationJobObject,
         };
 
-        let raw = child.raw_handle()?;
         // SAFETY: no attributes and no name, as CreateJobObjectW permits.
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() {

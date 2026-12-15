@@ -26,6 +26,7 @@ const e = encodeURIComponent;
 
 // What GETs and the event stream are read from.
 export const paths = {
+  state: '/api/state',
   events: '/api/events',
   settings: '/api/settings',
   diagnostics: '/api/diagnostics',

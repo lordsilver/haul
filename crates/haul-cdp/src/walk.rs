@@ -7,9 +7,9 @@
 //! - Pure-CDP `DOM.*` clickable step discovery with shortest-match action
 //!   scoring (inspired by Zendriver's `best_match`),
 //! - Event-driven adaptive waiting on `Page.frameNavigated`,
-//!   `Page.domContentEventFired`, and `Network.responseReceived` (inspired by
-//!   Flashwright),
-//! - Direct attachment download recognition from `Network.responseReceived`.
+//!   `Page.domContentEventFired`, and `Browser.downloadWillBegin` /
+//!   main-frame `Document` attachment responses (never mistaking background
+//!   subresource fetches for downloads).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -22,9 +22,9 @@ use serde_json::{Value, json};
 use url::Url;
 
 use crate::{
-    client::{CdpEvent, CdpSession},
+    client::{CdpEvent, CdpSession, EventInterest, parse_download_will_begin},
     cookies::StoredCookie,
-    daemon::BrowserDaemon,
+    daemon::{BrowserDaemon, CancelSignal, OpenError},
     listing::{enable_document_guard, resolve_http_url, strip_tags},
     probe::{self, Rect},
 };
@@ -71,8 +71,8 @@ impl Default for WalkConfig {
 pub enum WalkOutcome {
     /// Walk reached or discovered one or more target URLs (`is_target(url)`).
     LedTo(Vec<String>),
-    /// Walk triggered a direct file download (`Content-Disposition: attachment`
-    /// or `application/octet-stream`).
+    /// Walk triggered a direct file download (`Browser.downloadWillBegin` or a
+    /// main-frame `Document` attachment navigation).
     File {
         url: String,
         name: Option<String>,
@@ -233,18 +233,121 @@ pub async fn discover_steps(session: &CdpSession) -> Result<Vec<StepCandidate>, 
     Ok(out)
 }
 
-/// Checks whether a `Network.responseReceived` event represents a direct file
-/// attachment download (`Content-Disposition: attachment` or binary MIME).
+/// Correlates CDP download and navigation events for a single walk session so
+/// background subresource requests (e.g. `fetch('/asset.bin')` with
+/// `application/octet-stream`) are never mistaken for file downloads.
+#[derive(Debug, Default)]
+pub struct WalkEventTracker {
+    main_frame_id: String,
+    document_requests: HashSet<String>,
+}
+
+impl WalkEventTracker {
+    pub fn new(main_frame_id: impl Into<String>) -> Self {
+        Self {
+            main_frame_id: main_frame_id.into(),
+            document_requests: HashSet::new(),
+        }
+    }
+
+    /// Processes a CDP event and returns `Some((url, filename))` only when an
+    /// actual download begins (`Browser.downloadWillBegin`) or a main-frame
+    /// `Document` navigation responds with a file attachment.
+    pub fn observe(&mut self, ev: &CdpEvent) -> Option<(String, Option<String>)> {
+        match ev.method.as_str() {
+            "Browser.downloadWillBegin" => {
+                let dl = parse_download_will_begin(&ev.params)?;
+                Some((dl.url, dl.suggested_filename))
+            }
+            "Network.requestWillBeSent" => {
+                let is_doc = ev.params.get("type").and_then(Value::as_str) == Some("Document");
+                let frame_ok = self.main_frame_id.is_empty()
+                    || ev
+                        .params
+                        .get("frameId")
+                        .and_then(Value::as_str)
+                        .is_none_or(|f| f == self.main_frame_id);
+                if is_doc
+                    && frame_ok
+                    && let Some(req_id) = ev.params.get("requestId").and_then(Value::as_str)
+                {
+                    self.document_requests.insert(req_id.to_string());
+                }
+                None
+            }
+            "Network.loadingFinished" | "Network.loadingFailed" => {
+                if let Some(req_id) = ev.params.get("requestId").and_then(Value::as_str) {
+                    self.document_requests.remove(req_id);
+                }
+                None
+            }
+            "Network.responseReceived" => self.attachment_from_response(ev),
+            _ => None,
+        }
+    }
+
+    fn attachment_from_response(&self, ev: &CdpEvent) -> Option<(String, Option<String>)> {
+        let req_type = ev.params.get("type").and_then(Value::as_str);
+        // Never treat background Fetch/XHR/Script/Image/Media/Other subresources
+        // as browser downloads, even when they return binary MIME types.
+        if let Some(rtype) = req_type
+            && rtype != "Document"
+        {
+            return None;
+        }
+        if !self.main_frame_id.is_empty()
+            && let Some(fid) = ev.params.get("frameId").and_then(Value::as_str)
+            && fid != self.main_frame_id
+        {
+            return None;
+        }
+        let is_known_doc = req_type == Some("Document")
+            || ev
+                .params
+                .get("requestId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| self.document_requests.contains(id));
+        attachment_from_response_params(&ev.params, is_known_doc)
+    }
+}
+
+/// Checks whether a CDP event represents an actual download:
+/// - `Browser.downloadWillBegin` (authoritative), or
+/// - a `Document` navigation `Network.responseReceived` carrying
+///   `Content-Disposition: attachment` or a binary archive/octet-stream MIME.
+///
+/// Rejects background `Fetch`/`XHR`/`Other`/subresource responses so ordinary
+/// binary asset requests are never misclassified as downloads.
 pub fn attachment_from_event(ev: &CdpEvent) -> Option<(String, Option<String>)> {
+    if ev.method == "Browser.downloadWillBegin" {
+        let dl = parse_download_will_begin(&ev.params)?;
+        return Some((dl.url, dl.suggested_filename));
+    }
     if ev.method != "Network.responseReceived" {
         return None;
     }
-    let resp = ev.params.get("response")?;
+    let req_type = ev.params.get("type").and_then(Value::as_str);
+    if let Some(rtype) = req_type
+        && rtype != "Document"
+    {
+        return None;
+    }
+    attachment_from_response_params(&ev.params, req_type == Some("Document"))
+}
+
+fn attachment_from_response_params(
+    params: &Value,
+    is_document_nav: bool,
+) -> Option<(String, Option<String>)> {
+    let resp = params.get("response")?;
     let status = resp.get("status").and_then(Value::as_u64).unwrap_or(0);
     if !(200..300).contains(&status) {
         return None;
     }
     let url = resp.get("url").and_then(Value::as_str)?.to_string();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
     let mime = resp
         .get("mimeType")
         .and_then(Value::as_str)
@@ -263,7 +366,10 @@ pub fn attachment_from_event(ev: &CdpEvent) -> Option<(String, Option<String>)> 
         || mime == "application/x-rar-compressed"
         || mime == "application/zip"
         || mime == "application/x-7z-compressed";
-    if !is_attachment && !is_binary {
+    // Require an explicit Document navigation for binary MIME detection; when
+    // `type` was omitted by a minimal engine, only accept explicit
+    // `Content-Disposition: attachment`.
+    if !is_attachment && !(is_document_nav && is_binary) {
         return None;
     }
     let name = disp.and_then(parse_disposition_filename);
@@ -307,16 +413,74 @@ pub async fn pass_walk(
     allow_nav: impl Fn(&str) -> bool + Send + Sync + 'static,
     is_target: &(dyn Fn(&str) -> bool + Sync),
 ) -> Result<WalkOutcome, String> {
-    if stop.load(Ordering::Relaxed) {
+    pass_walk_cancellable(
+        daemon,
+        site,
+        url,
+        proxy_override,
+        config,
+        stop,
+        None,
+        allow_nav,
+        is_target,
+    )
+    .await
+}
+
+/// Cancellation-aware variant of [`pass_walk`].
+#[allow(clippy::too_many_arguments)]
+pub async fn pass_walk_cancellable(
+    daemon: &BrowserDaemon,
+    site: &str,
+    url: &str,
+    proxy_override: Option<SocketAddr>,
+    config: WalkConfig,
+    stop: &AtomicBool,
+    cancel: Option<&CancelSignal>,
+    allow_nav: impl Fn(&str) -> bool + Send + Sync + 'static,
+    is_target: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<WalkOutcome, String> {
+    let is_stopped =
+        || stop.load(Ordering::Relaxed) || cancel.is_some_and(CancelSignal::is_cancelled);
+    if is_stopped() {
         return Ok(WalkOutcome::Stopped);
     }
-    let mut pass = daemon.open_pass(site, proxy_override).await?;
+    let mut pass = match daemon
+        .open_pass_cancellable(site, proxy_override, cancel)
+        .await
+    {
+        Ok(p) => p,
+        Err(OpenError::Cancelled) => return Ok(WalkOutcome::Stopped),
+        Err(OpenError::Failed(e)) => return Err(e),
+    };
+    pass.session()
+        .set_event_interest(EventInterest::NavigationNetworkAndDownloads);
     pass.session().set_fetch_guard(allow_nav);
     let _ = enable_document_guard(pass.session()).await;
+    let _ = pass.enable_download_events().await;
 
-    pass.session()
-        .call("Page.navigate", json!({ "url": url }))
-        .await?;
+    let nav_res = match cancel {
+        Some(c) => {
+            c.race(pass.session().call("Page.navigate", json!({ "url": url })))
+                .await
+        }
+        None => Some(
+            pass.session()
+                .call("Page.navigate", json!({ "url": url }))
+                .await,
+        ),
+    };
+    match nav_res {
+        None => {
+            pass.dispose().await;
+            return Ok(WalkOutcome::Stopped);
+        }
+        Some(Err(e)) => {
+            pass.dispose().await;
+            return Err(e);
+        }
+        Some(Ok(_)) => {}
+    }
 
     let home_host = host_of(url);
     let deadline = Instant::now() + config.timeout;
@@ -328,24 +492,38 @@ pub async fn pass_walk(
     let mut total_presses = 0u32;
     let mut foreign_presses = 0u32;
     let mut pressed: HashMap<(String, String), u32> = HashMap::new();
+    let mut tracker = WalkEventTracker::new(pass.target_id());
 
     while Instant::now() < deadline {
-        if stop.load(Ordering::Relaxed) {
-            let _ = pass.finish().await;
+        if is_stopped() {
+            pass.dispose().await;
             return Ok(WalkOutcome::Stopped);
         }
 
         // Event-driven wait: react immediately to navigations, load events,
-        // and attachment downloads without blind sleeps.
+        // and real downloads without blind sleeps.
         let step = deadline.saturating_duration_since(Instant::now()).min(poll);
         let mut download: Option<(String, Option<String>)> = None;
-        if let Some(ev) = pass.session_mut().recv_event_timeout(step).await {
-            if let Some(att) = attachment_from_event(&ev) {
+        let maybe_ev = match cancel {
+            Some(c) => match c.race(pass.session_mut().recv_event_timeout(step)).await {
+                Some(ev) => ev,
+                None => {
+                    pass.dispose().await;
+                    return Ok(WalkOutcome::Stopped);
+                }
+            },
+            None => pass.session_mut().recv_event_timeout(step).await,
+        };
+        if let Some(ev) = maybe_ev {
+            if let Some(att) = tracker.observe(&ev) {
                 download = Some(att);
             }
-            while let Some(more) = pass.session_mut().try_recv_event() {
-                if download.is_none()
-                    && let Some(att) = attachment_from_event(&more)
+            for _ in 0..64 {
+                let Some(more) = pass.session_mut().try_recv_event() else {
+                    break;
+                };
+                if let Some(att) = tracker.observe(&more)
+                    && download.is_none()
                 {
                     download = Some(att);
                 }
@@ -363,7 +541,7 @@ pub async fn pass_walk(
         }
 
         if !pass.session().client().is_connected() {
-            let _ = pass.finish().await;
+            pass.dispose().await;
             return Err("browser daemon disconnected during walk".into());
         }
 
@@ -501,6 +679,110 @@ mod tests {
         assert_eq!(
             parse_disposition_filename("inline; filename=pic.png").as_deref(),
             Some("pic.png")
+        );
+    }
+
+    #[test]
+    fn ignores_background_binary_subresource_and_accepts_real_downloads() {
+        let mut tracker = WalkEventTracker::new("frame-main");
+
+        // Background fetch() returning application/octet-stream (and even
+        // Content-Disposition: attachment) is NOT a browser download.
+        let bg_fetch = CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("s1".into()),
+            params: json!({
+                "requestId": "req-bg-1",
+                "frameId": "frame-main",
+                "type": "Fetch",
+                "response": {
+                    "url": "https://site.example/asset.bin",
+                    "status": 200,
+                    "mimeType": "application/octet-stream",
+                    "headers": { "Content-Disposition": "attachment; filename=\"asset.bin\"" }
+                }
+            }),
+        };
+        assert_eq!(tracker.observe(&bg_fetch), None);
+        assert_eq!(attachment_from_event(&bg_fetch), None);
+
+        // Background XHR binary response is ignored.
+        let bg_xhr = CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("s1".into()),
+            params: json!({
+                "requestId": "req-bg-2",
+                "frameId": "frame-main",
+                "type": "XHR",
+                "response": {
+                    "url": "https://site.example/chunk.bin",
+                    "status": 200,
+                    "mimeType": "application/octet-stream",
+                    "headers": {}
+                }
+            }),
+        };
+        assert_eq!(tracker.observe(&bg_xhr), None);
+
+        // Subframe document response is ignored by tracker.
+        let subframe_doc = CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("s1".into()),
+            params: json!({
+                "requestId": "req-sub-1",
+                "frameId": "frame-ad-iframe",
+                "type": "Document",
+                "response": {
+                    "url": "https://ads.example/payload.zip",
+                    "status": 200,
+                    "mimeType": "application/zip",
+                    "headers": {}
+                }
+            }),
+        };
+        assert_eq!(tracker.observe(&subframe_doc), None);
+
+        // Main-frame Document attachment navigation IS accepted.
+        let main_doc = CdpEvent {
+            method: "Network.responseReceived".into(),
+            session_id: Some("s1".into()),
+            params: json!({
+                "requestId": "req-doc-1",
+                "frameId": "frame-main",
+                "type": "Document",
+                "response": {
+                    "url": "https://files.example/archive.part1.rar",
+                    "status": 200,
+                    "mimeType": "application/octet-stream",
+                    "headers": { "Content-Disposition": "attachment; filename=\"archive.part1.rar\"" }
+                }
+            }),
+        };
+        assert_eq!(
+            tracker.observe(&main_doc),
+            Some((
+                "https://files.example/archive.part1.rar".into(),
+                Some("archive.part1.rar".into())
+            ))
+        );
+
+        // Authoritative Browser.downloadWillBegin IS accepted.
+        let dl_begin = CdpEvent {
+            method: "Browser.downloadWillBegin".into(),
+            session_id: None,
+            params: json!({
+                "frameId": "frame-main",
+                "guid": "dl-1",
+                "url": "https://files.example/video.mkv",
+                "suggestedFilename": "video.mkv"
+            }),
+        };
+        assert_eq!(
+            tracker.observe(&dl_begin),
+            Some((
+                "https://files.example/video.mkv".into(),
+                Some("video.mkv".into())
+            ))
         );
     }
 }

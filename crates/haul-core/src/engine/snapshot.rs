@@ -3,6 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    sync::atomic::Ordering,
     time::Instant,
 };
 
@@ -36,6 +37,9 @@ pub struct PoolView {
 #[derive(Debug, Serialize, ts_rs::TS)]
 #[ts(export)]
 pub struct Snapshot {
+    /// Monotonically increasing structural state revision shared with SSE
+    /// `progress` ticks so views discard stale deltas.
+    pub rev: u64,
     pub items: Vec<ItemView>,
     /// The archives in parts among the items.
     pub archives: Vec<ArchiveView>,
@@ -255,14 +259,155 @@ pub struct ItemProgress {
     pub extract_progress: Option<f32>,
 }
 
+/// Compact per-archive progress derived by the engine for SSE `progress` ticks
+/// so the UI never duplicates archive progress calculations.
+#[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
+#[ts(export)]
+pub struct ArchiveProgress {
+    pub key: String,
+    pub done: u64,
+    pub speed: f64,
+    pub share: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extract_progress: Option<f32>,
+}
+
+/// Compact per-host telemetry emitted on SSE `progress` ticks so the Hosts
+/// view stays live during long downloads.
+#[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
+#[ts(export)]
+pub struct HostProgress {
+    pub name: String,
+    pub speed: f64,
+    pub bytes: u64,
+}
+
 /// Lightweight telemetry tick streamed as SSE `progress` events while only
 /// active transfers, extractions, or pass-queue wait times are changing.
 #[derive(Debug, Clone, Serialize, PartialEq, ts_rs::TS)]
 #[ts(export)]
 pub struct ProgressTick {
+    /// Structural state revision (`Snapshot::rev`) this tick applies to.
+    pub rev: u64,
+    /// Monotonically increasing sequence number for ordering ticks.
+    pub seq: u64,
     pub speed: f64,
+    /// Remaining bytes across active downloads (`Counts::left`).
+    pub left: u64,
     pub oldest_pass_wait_secs: u64,
     pub items: Vec<ItemProgress>,
+    pub archives: Vec<ArchiveProgress>,
+    pub hosts: Vec<HostProgress>,
+}
+
+/// Cached O(k) basis built once per structural `rev` so 1-second
+/// [`Engine::progress_tick`] calls only inspect actively downloading/extracting
+/// items, their archives, and their hosts rather than scanning the full queue.
+#[derive(Debug, Clone)]
+pub(super) struct ProgressBasis {
+    rev: u64,
+    active_items: Vec<ActiveItemBasis>,
+    active_archives: Vec<ActiveArchiveBasis>,
+    active_hosts: Vec<String>,
+    static_left: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveItemBasis {
+    id: String,
+    extracting: bool,
+    in_active_list: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveArchiveBasis {
+    key: String,
+    first_id: String,
+    complete: bool,
+    size: u64,
+    sized: bool,
+    tally_done: usize,
+    part_count: usize,
+    static_done: u64,
+    active_part_ids: Vec<String>,
+    static_extract_progress: Option<f32>,
+}
+
+fn build_progress_basis(rev: u64, items: &[ItemView], archives: &[ArchiveView]) -> ProgressBasis {
+    let mut active_items = Vec::new();
+    let mut active_ids = HashSet::new();
+    let mut host_seen = HashSet::new();
+    let mut active_hosts = Vec::new();
+    let mut static_left = 0u64;
+
+    for it in items {
+        let downloading = it.status == RowState::Downloading;
+        let extracting = it.extract == Extract::Extracting;
+        let in_active_list = it.list == Some(List::Active);
+        if downloading || extracting {
+            active_ids.insert(it.id.as_str());
+            active_items.push(ActiveItemBasis {
+                id: it.id.clone(),
+                extracting,
+                in_active_list,
+            });
+            if downloading && !it.host.is_empty() && host_seen.insert(it.host.as_str()) {
+                active_hosts.push(it.host.clone());
+            }
+        } else if in_active_list {
+            static_left = static_left.saturating_add(it.size.saturating_sub(it.done));
+        }
+    }
+
+    let items_by_id: HashMap<&str, &ItemView> =
+        items.iter().map(|it| (it.id.as_str(), it)).collect();
+    let mut active_archives = Vec::new();
+    for a in archives {
+        let mut active_part_ids = Vec::new();
+        let mut static_done = 0u64;
+        let mut sized = true;
+        for id in &a.ids {
+            let Some(&part) = items_by_id.get(id.as_str()) else {
+                continue;
+            };
+            if part.size == 0 && part.status != RowState::Done {
+                sized = false;
+            }
+            if active_ids.contains(id.as_str()) {
+                active_part_ids.push(id.clone());
+            } else {
+                let d = if part.status == RowState::Done {
+                    part.size
+                } else {
+                    part.done
+                        .min(if part.size > 0 { part.size } else { part.done })
+                };
+                static_done = static_done.saturating_add(d);
+            }
+        }
+        if !active_part_ids.is_empty() {
+            active_archives.push(ActiveArchiveBasis {
+                key: a.key.clone(),
+                first_id: a.ids.first().cloned().unwrap_or_default(),
+                complete: a.complete,
+                size: a.size,
+                sized,
+                tally_done: a.tally.done,
+                part_count: a.ids.len(),
+                static_done,
+                active_part_ids,
+                static_extract_progress: a.extract_progress,
+            });
+        }
+    }
+
+    ProgressBasis {
+        rev,
+        active_items,
+        active_archives,
+        active_hosts,
+        static_left,
+    }
 }
 
 #[derive(Debug, Serialize, ts_rs::TS)]
@@ -443,6 +588,7 @@ impl Engine {
 
     pub fn snapshot(&self) -> Snapshot {
         let st = self.lock();
+        let rev = *self.0.version.borrow();
         let cfg = self.cfg();
         let reconnect = self.reconnect_view_in(&st);
         let services = self.services_view_in(&st);
@@ -919,7 +1065,12 @@ impl Engine {
             }
         }
         let counts = views::counts(&items, &wrappers, &wrapper_cards, paused, oldest_pass_wait);
+        let basis = build_progress_basis(rev, &items, &archives);
+        if *self.0.version.borrow() == rev {
+            *crate::lock::held(&self.0.progress_basis) = Some(basis);
+        }
         Snapshot {
+            rev,
             speed: items.iter().map(|i| i.speed).sum(),
             items,
             archives,
@@ -954,29 +1105,109 @@ impl Engine {
     }
 
     /// Lightweight telemetry snapshot of only actively downloading/extracting
-    /// items and visible pass-queue wait time, avoiding a full [`Snapshot`]
-    /// rebuild on 1-second progress ticks.
+    /// items, their affected archives and hosts, remaining bytes, and visible
+    /// pass-queue wait time, avoiding a full [`Snapshot`] rebuild and O(N)
+    /// queue scan on 1-second progress ticks.
     pub fn progress_tick(&self) -> ProgressTick {
-        let st = self.lock();
-        let unpacked = self.unpack_progress();
-        let mut items = Vec::new();
-        let mut speed = 0.0;
-        for it in st.items.values() {
-            if it.wrapper {
-                continue;
+        let mut basis = loop {
+            let rev = *self.0.version.borrow();
+            let cached = crate::lock::held(&self.0.progress_basis)
+                .as_ref()
+                .filter(|b| b.rev == rev)
+                .cloned();
+            if let Some(b) = cached {
+                break b;
             }
-            let downloading = it.status == Status::Downloading;
-            let extracting = it.extract == Extract::Extracting;
-            if downloading || extracting {
-                speed += it.speed;
-                items.push(ItemProgress {
-                    id: it.id.clone(),
-                    done: it.done,
-                    speed: it.speed,
-                    extract_progress: unpacked.filter(|_| extracting),
+            let snap = self.snapshot();
+            let b = build_progress_basis(snap.rev, &snap.items, &snap.archives);
+            if *self.0.version.borrow() == snap.rev {
+                break b;
+            }
+        };
+
+        let st = loop {
+            let st = self.lock();
+            let rev = *self.0.version.borrow();
+            if rev == basis.rev {
+                break st;
+            }
+            drop(st);
+            let snap = self.snapshot();
+            basis = build_progress_basis(snap.rev, &snap.items, &snap.archives);
+        };
+        let rev = basis.rev;
+        let seq = self.0.progress_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let unpacked = self.unpack_progress();
+        let mut items = Vec::with_capacity(basis.active_items.len());
+        let mut speed = 0.0;
+        let mut left = basis.static_left;
+        for ab in &basis.active_items {
+            let Some(it) = st.items.get(&ab.id) else {
+                continue;
+            };
+            speed += it.speed;
+            if ab.in_active_list {
+                left = left.saturating_add(it.size.saturating_sub(it.done));
+            }
+            items.push(ItemProgress {
+                id: it.id.clone(),
+                done: it.done,
+                speed: it.speed,
+                extract_progress: unpacked
+                    .filter(|_| ab.extracting && it.extract == Extract::Extracting),
+            });
+        }
+
+        let mut archives = Vec::with_capacity(basis.active_archives.len());
+        for arc in &basis.active_archives {
+            let mut done = arc.static_done;
+            let mut arc_speed = 0.0;
+            for pid in &arc.active_part_ids {
+                let Some(it) = st.items.get(pid) else {
+                    continue;
+                };
+                arc_speed += it.speed;
+                let part_done = if it.status == Status::Done {
+                    it.size
+                } else {
+                    it.done.min(if it.size > 0 { it.size } else { it.done })
+                };
+                done = done.saturating_add(part_done);
+            }
+            let share = if arc.sized && arc.size > 0 {
+                done as f64 / arc.size as f64
+            } else if arc.part_count > 0 {
+                arc.tally_done as f64 / arc.part_count as f64
+            } else {
+                0.0
+            };
+            let extract_progress = if arc.complete {
+                st.items
+                    .get(&arc.first_id)
+                    .and_then(|it| unpacked.filter(|_| it.extract == Extract::Extracting))
+            } else {
+                arc.static_extract_progress
+            };
+            archives.push(ArchiveProgress {
+                key: arc.key.clone(),
+                done,
+                speed: arc_speed,
+                share,
+                extract_progress,
+            });
+        }
+
+        let mut hosts = Vec::with_capacity(basis.active_hosts.len());
+        for name in &basis.active_hosts {
+            if let Some(h) = st.hosts.get(name) {
+                hosts.push(HostProgress {
+                    name: name.clone(),
+                    speed: h.ema,
+                    bytes: h.bytes,
                 });
             }
         }
+
         let looking_up = |it: &Item| {
             self.look_up_page(&st, it).is_some()
                 || unplaced(it)
@@ -997,9 +1228,14 @@ impl Engine {
             .max()
             .unwrap_or(0);
         ProgressTick {
+            rev,
+            seq,
             speed,
+            left,
             oldest_pass_wait_secs,
             items,
+            archives,
+            hosts,
         }
     }
 }
@@ -1105,4 +1341,124 @@ fn being_read(it: &Item) -> bool {
             .mirrors
             .first()
             .is_some_and(|url| hosts::is_web_page(url) && !hosts::is_download_link(url))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Config, Options};
+
+    #[tokio::test]
+    async fn progress_tick_shares_rev_computes_archives_hosts_left_and_scales() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::start(Options {
+            data_dir: dir.path().join("data"),
+            download_dir: Some(dir.path().join("dl")),
+            config: Some(Config::default()),
+            recycle_bin: Some(dir.path().join("bin")),
+        })
+        .await
+        .unwrap();
+        engine.set_paused(true);
+
+        // Seed two parts of a multi-part archive plus 1,000 queued items.
+        {
+            let mut st = engine.lock();
+            let mut p1 = Item::new(
+                ["https://host.example/archive.part1.rar"],
+                Some("archive.part1.rar".into()),
+                String::new(),
+            );
+            p1.id = "p1".into();
+            p1.size = 1000;
+            p1.done = 200;
+            p1.speed = 50.0;
+            p1.host = "host.example".into();
+            p1.status = Status::Downloading;
+
+            let mut p2 = Item::new(
+                ["https://host.example/archive.part2.rar"],
+                Some("archive.part2.rar".into()),
+                String::new(),
+            );
+            p2.id = "p2".into();
+            p2.size = 1000;
+            p2.done = 0;
+            p2.status = Status::Queued;
+
+            st.items.insert("p1".into(), p1);
+            st.items.insert("p2".into(), p2);
+
+            for i in 0..1000 {
+                let id = format!("q-{i}");
+                let mut q = Item::new(
+                    [format!("https://other.example/file-{i}.bin")],
+                    Some(format!("file-{i}.bin")),
+                    String::new(),
+                );
+                q.id = id.clone();
+                q.size = 100;
+                q.status = Status::Queued;
+                st.items.insert(id, q);
+            }
+
+            let h = st.host("host.example");
+            h.bytes = 200;
+            h.ema = 50.0;
+            engine.touch(&mut st);
+        }
+
+        let snap = engine.snapshot();
+        assert_eq!(snap.archives.len(), 1);
+        assert_eq!(snap.counts.left, 1800 + 100_000);
+
+        // Advance active transfer and host stats without bumping structural rev.
+        {
+            let mut st = engine.lock();
+            let p1 = st.items.get_mut("p1").unwrap();
+            p1.done = 600;
+            p1.speed = 120.0;
+            let h = st.host("host.example");
+            h.bytes = 600;
+            h.ema = 120.0;
+        }
+
+        let t1 = engine.progress_tick();
+        assert_eq!(t1.rev, snap.rev);
+        assert!(t1.seq >= 1);
+        assert_eq!(t1.items.len(), 1);
+        assert_eq!(t1.items[0].id, "p1");
+        assert_eq!(t1.items[0].done, 600);
+        assert_eq!(t1.items[0].speed, 120.0);
+        assert_eq!(t1.archives.len(), 1);
+        assert_eq!(t1.archives[0].done, 600);
+        assert_eq!(t1.archives[0].speed, 120.0);
+        assert!((t1.archives[0].share - 0.3).abs() < 1e-9);
+        assert_eq!(t1.hosts.len(), 1);
+        assert_eq!(t1.hosts[0].name, "host.example");
+        assert_eq!(t1.hosts[0].bytes, 600);
+        assert_eq!(t1.hosts[0].speed, 120.0);
+        assert_eq!(t1.left, 1400 + 100_000);
+
+        // Next tick has strictly higher seq.
+        let t2 = engine.progress_tick();
+        assert_eq!(t2.rev, snap.rev);
+        assert!(t2.seq > t1.seq);
+
+        // Structural transition (completing p1) advances rev so old ticks are rejected.
+        {
+            let mut st = engine.lock();
+            let p1 = st.items.get_mut("p1").unwrap();
+            p1.status = Status::Done;
+            p1.done = 1000;
+            p1.speed = 0.0;
+            engine.touch(&mut st);
+        }
+        let snap2 = engine.snapshot();
+        assert!(snap2.rev > snap.rev);
+        assert!(snap2.rev > t2.rev);
+        assert_eq!(snap2.counts.left, 1000 + 100_000);
+
+        engine.shutdown().await;
+    }
 }

@@ -11,10 +11,19 @@ use std::{
 use super::{Engine, State, pages::takes_clearance};
 use crate::item::Status;
 
+/// One page currently passed out of sight by the desktop app, with its
+/// registered site so a draining pass whose row left holds only its own site
+/// and slot without blocking unrelated sites.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivePass {
+    pub id: String,
+    pub site: String,
+}
+
 /// What the desktop app's browser is doing, for [`Engine::plan_passes`].
 pub struct Browsing<'a> {
-    /// Rows whose page it passes out of sight now.
-    pub out_of_sight: &'a [String],
+    /// Rows whose page it passes out of sight now, with each pass's site.
+    pub out_of_sight: &'a [ActivePass],
     /// Whether a person has row `id`'s page open in Haul's window.
     pub with_person: &'a dyn Fn(&str) -> bool,
     /// Whether it has row `id`'s page, out of sight or before a person.
@@ -106,29 +115,37 @@ impl Engine {
         let abandon = b
             .out_of_sight
             .iter()
-            .filter(|id| !waiting.iter().any(|w| w.turn && w.id == **id))
-            .cloned()
+            .filter(|p| !waiting.iter().any(|w| w.turn && w.id == p.id))
+            .map(|p| p.id.clone())
             .collect();
         // A few pages at a time out of sight, never two of one site: two at
         // once on one site made Cloudflare ask for a person on pages that
-        // pass one by one, and a site's pages share its browser profile. A
-        // walk takes a minute or two, so links on different sites are not
-        // made to wait for each other. A pass still running whose row went
-        // counts for every site, since its browser holds a profile until it
-        // closes; one shown to the person holds up no other.
+        // pass one by one. A walk takes a minute or two, so links on different
+        // sites are not made to wait for each other. With isolated browser
+        // contexts, a draining pass whose row went keeps only its own site and
+        // concurrency slot busy until it finishes closing, letting unrelated
+        // sites proceed immediately; one shown to the person holds up no other.
         let running: Vec<&Waiting> = waiting
             .iter()
             .filter(|w| w.turn && st.tried.contains(&key(w)) && (b.has_page)(&w.id))
             .collect();
-        let rowless = b
-            .out_of_sight
-            .iter()
-            .any(|id| !running.iter().any(|w| w.id == *id));
-        let sites: HashSet<String> = running
+        let mut sites: HashSet<String> = running
             .iter()
             .map(|w| crate::hosts::site_of(&w.page))
             .collect();
-        let busy = rowless || running.len().max(b.out_of_sight.len()) >= passes_at_once();
+        let mut occupied: HashSet<&str> = running.iter().map(|w| w.id.as_str()).collect();
+        let mut unknown_site_draining = false;
+        for active in b.out_of_sight {
+            occupied.insert(active.id.as_str());
+            if !running.iter().any(|w| w.id == active.id) {
+                if active.site.is_empty() {
+                    unknown_site_draining = true;
+                } else {
+                    sites.insert(active.site.clone());
+                }
+            }
+        }
+        let busy = unknown_site_draining || occupied.len() >= passes_at_once();
         // A page opened only to look a file up waits for its host's turn
         // (plan LOOK-01).
         let due = |w: &Waiting| !w.lookup || st.budgets.ready(&crate::hosts::host_of(&w.page), now);
@@ -165,9 +182,11 @@ impl Engine {
             .filter(|w| w.turn && !st.tried.contains(&key(w)))
             .filter(|w| !with_person.contains(&w.id.as_str()))
             .collect();
-        tell_queue(&mut st.pass_queue, &queued, start.as_ref(), now);
+        let queue_changed = tell_queue(&mut st.pass_queue, &queued, start.as_ref(), now);
         if changed {
             self.touch(&mut st);
+        } else if queue_changed {
+            self.notify_views();
         }
         let has_waiting = !waiting.is_empty();
         let recheck_after = if has_waiting {
@@ -356,7 +375,7 @@ fn tell_queue(
     queued: &[&Waiting],
     start: Option<&(String, String)>,
     now: Instant,
-) {
+) -> bool {
     use serde_json::json;
 
     let of = queued.len();
@@ -402,5 +421,11 @@ fn tell_queue(
             );
         }
     }
+    let changed = queue.len() != next.len()
+        || queue
+            .iter()
+            .zip(&next)
+            .any(|((a_id, a_url, _), (b_id, b_url, _))| a_id != b_id || a_url != b_url);
     *queue = next;
+    changed
 }

@@ -2205,6 +2205,7 @@ name = "haul-cdp"
 version = "0.12.12"
 dependencies = [
  "futures-util",
+ "lol_html",
  "serde",
  "serde_json",
  "tempfile",

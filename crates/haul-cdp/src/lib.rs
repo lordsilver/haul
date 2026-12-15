@@ -24,12 +24,18 @@ pub mod listing;
 pub mod probe;
 pub mod walk;
 
-pub use client::{CdpClient, CdpEvent, CdpSession, FetchAction};
-pub use cookies::{CookieJar, StoredCookie};
-pub use daemon::{
-    BrowserDaemon, DaemonConfig, DaemonPool, EngineKind, FallbackCache, PassContext, block_on,
-    discover_obscura, obscura_fallback, pass_clearance, shared_pool,
+pub use client::{
+    CdpClient, CdpEvent, CdpSession, DownloadWillBegin, EventInterest, FetchAction, TargetInfo,
+    context_pages_from_value, parse_download_will_begin,
 };
-pub use listing::{ListingOutcome, PageLinks, pass_listing};
+pub use cookies::{CookieJar, StoredCookie, session_clearance_lines, session_cookie_header_for};
+pub use daemon::{
+    BrowserDaemon, CancelSignal, DaemonConfig, DaemonPool, EngineKind, FallbackCache, OpenError,
+    PassContext, block_on, discover_obscura, obscura_fallback, pass_clearance,
+    pass_clearance_cancellable, shared_pool,
+};
+pub use listing::{ListingOutcome, PageLinks, pass_listing, pass_listing_cancellable};
 pub use probe::{CheckOutcome, CheckboxGateState, Rect};
-pub use walk::{StepCandidate, WalkConfig, WalkOutcome, pass_walk};
+pub use walk::{
+    StepCandidate, WalkConfig, WalkEventTracker, WalkOutcome, pass_walk, pass_walk_cancellable,
+};

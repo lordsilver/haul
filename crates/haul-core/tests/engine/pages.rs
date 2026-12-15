@@ -679,7 +679,7 @@ async fn a_hosts_rate_limit_holds_its_pages_passes() {
 /// stopped waiting.
 #[tokio::test]
 async fn a_page_is_passed_once_per_wait() {
-    use haul_core::Browsing;
+    use haul_core::{ActivePass, Browsing};
 
     let t = Setup::new().await;
     let engine = t.engine().await;
@@ -691,7 +691,7 @@ async fn a_page_is_passed_once_per_wait() {
     })
     .await;
     let id = s.items[0].id.clone();
-    fn idle(out: &[String]) -> Browsing<'_> {
+    fn idle(out: &[ActivePass]) -> Browsing<'_> {
         Browsing {
             out_of_sight: out,
             with_person: &|_| false,
@@ -701,7 +701,10 @@ async fn a_page_is_passed_once_per_wait() {
     let plan = engine.plan_passes(&idle(&[]));
     assert_eq!(plan.start, Some((id.clone(), page.clone())));
     assert_eq!(engine.plan_passes(&idle(&[])).start, None, "once per wait");
-    let running = [id.clone()];
+    let running = [ActivePass {
+        id: id.clone(),
+        site: haul_core::hosts::site_of(&page),
+    }];
     assert!(
         engine.plan_passes(&idle(&running)).abandon.is_empty(),
         "its row still waits"
@@ -709,7 +712,7 @@ async fn a_page_is_passed_once_per_wait() {
     assert!(engine.item_action(&id, ItemAction::Pause));
     assert_eq!(
         engine.plan_passes(&idle(&running)).abandon,
-        running,
+        vec![id.clone()],
         "paused: its pass stops"
     );
 }
@@ -718,7 +721,7 @@ async fn a_page_is_passed_once_per_wait() {
 /// two holds up no other site's; a site's own pages still go one at a time.
 #[tokio::test]
 async fn pages_of_different_sites_pass_at_once() {
-    use haul_core::Browsing;
+    use haul_core::{ActivePass, Browsing};
 
     let t = Setup::new().await;
     let engine = t.engine().await;
@@ -736,17 +739,21 @@ async fn pages_of_different_sites_pass_at_once() {
         s.items.len() == 3 && s.items.iter().all(|i| i.status.as_str() == "passing")
     })
     .await;
-    let plan = |running: &[String]| {
+    let plan = |running: &[ActivePass]| {
         engine
             .plan_passes(&Browsing {
                 out_of_sight: running,
                 with_person: &|_| false,
-                has_page: &|id| running.iter().any(|r| r == id),
+                has_page: &|id| running.iter().any(|r| r.id == id),
             })
             .start
     };
     let first = plan(&[]).expect("a page to pass");
-    let second = plan(std::slice::from_ref(&first.0)).expect("another site's page, at once");
+    let first_pass = ActivePass {
+        id: first.0.clone(),
+        site: haul_core::hosts::site_of(&first.1),
+    };
+    let second = plan(std::slice::from_ref(&first_pass)).expect("another site's page, at once");
     assert_ne!(
         first.1.contains("localhost"),
         second.1.contains("localhost"),
@@ -754,11 +761,98 @@ async fn pages_of_different_sites_pass_at_once() {
         first.1,
         second.1
     );
+    let second_pass = ActivePass {
+        id: second.0.clone(),
+        site: haul_core::hosts::site_of(&second.1),
+    };
     assert_eq!(
-        plan(&[first.0, second.0]),
+        plan(&[first_pass, second_pass]),
         None,
         "the third is of a site whose page is being passed"
     );
+}
+
+/// A draining pass whose queue row was removed/paused holds only its own site
+/// and slot until it closes; unrelated sites start immediately (Gen 3 isolated
+/// contexts), and pass-queue changes notify view watchers.
+#[tokio::test]
+async fn draining_pass_blocks_only_its_own_site_and_notifies_queue_changes() {
+    use haul_core::{ActivePass, Browsing};
+
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.set_pages_pass(true);
+    let other = t.ip.replace("127.0.0.1", "localhost");
+    assert_ne!(other, t.ip);
+    engine.add_text(
+        &format!(
+            "{0}/blog/guarded {0}/blog/guarded-b {other}/blog/guarded",
+            t.ip
+        ),
+        "",
+    );
+    wait_for(&engine, "three pages waiting", |s| {
+        s.items.len() == 3 && s.items.iter().all(|i| i.status.as_str() == "passing")
+    })
+    .await;
+
+    let mut watcher = engine.watch();
+    let rev_before = *watcher.borrow_and_update();
+
+    // Start one pass on site A, leaving two items queued; pass_queue changes
+    // must notify view watchers.
+    let plan1 = engine.plan_passes(&Browsing {
+        out_of_sight: &[],
+        with_person: &|_| false,
+        has_page: &|_| false,
+    });
+    let (id1, page1) = plan1.start.expect("first pass starts");
+    let site1 = haul_core::hosts::site_of(&page1);
+    assert!(
+        *watcher.borrow() > rev_before,
+        "pass_queue update must notify watchers"
+    );
+
+    // Pause row 1 so its pass is now draining (rowless), while still occupying
+    // its site and slot in `out_of_sight`.
+    assert!(engine.item_action(&id1, ItemAction::Pause));
+    let draining = [ActivePass {
+        id: id1.clone(),
+        site: site1.clone(),
+    }];
+    let plan2 = engine.plan_passes(&Browsing {
+        out_of_sight: &draining,
+        with_person: &|_| false,
+        has_page: &|id| id == id1,
+    });
+    assert_eq!(plan2.abandon, vec![id1.clone()]);
+    let (id2, page2) = plan2
+        .start
+        .expect("unrelated site must start while site1's pass is draining");
+    assert_ne!(
+        haul_core::hosts::site_of(&page2),
+        site1,
+        "started pass must be on the unrelated site, not the draining site"
+    );
+
+    // While site1 is still draining and site2 is running, the remaining item
+    // on site1 must still wait for site1's draining pass to finish closing.
+    let active = [
+        ActivePass {
+            id: id1.clone(),
+            site: site1,
+        },
+        ActivePass {
+            id: id2.clone(),
+            site: haul_core::hosts::site_of(&page2),
+        },
+    ];
+    let plan3 = engine.plan_passes(&Browsing {
+        out_of_sight: &active,
+        with_person: &|_| false,
+        has_page: &|id| active.iter().any(|a| a.id == id),
+    });
+    assert_eq!(plan3.start, None, "draining pass's own site stays blocked");
 }
 
 /// A row with another page to pass goes on to that one while the limit holds:

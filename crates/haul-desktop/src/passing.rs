@@ -12,6 +12,7 @@ use crate::browser::Browser;
 
 pub fn spawn(engine: Engine, browser: Arc<Browser>) {
     let mut changes = engine.watch();
+    let pass_ended = browser.pass_ended();
     tauri::async_runtime::spawn(async move {
         loop {
             let out_of_sight = browser.passing_out_of_sight();
@@ -34,28 +35,52 @@ pub fn spawn(engine: Engine, browser: Arc<Browser>) {
                 // another free site's slot without waiting for a change.
                 continue;
             }
-            // A closed window or a lookup budget becoming ready changes
-            // nothing in the engine. Recheck only while work is active or
-            // waiting; when idle, park until the engine changes.
-            if plan.waiting_on_budget {
+            // Wake immediately when a background pass or interactive window
+            // finishes closing (`pass_ended`) so newly freed slots or sites
+            // start without waiting on a fallback poll timeout.
+            let immediate = if plan.waiting_on_budget {
                 tokio::select! {
-                    changed = changes.changed() => if changed.is_err() { return },
-                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    biased;
+                    () = pass_ended.notified() => true,
+                    changed = changes.changed() => {
+                        if changed.is_err() { return; }
+                        false
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(250)) => true,
                 }
             } else if !out_of_sight.is_empty() || plan.has_waiting {
                 tokio::select! {
-                    changed = changes.changed() => if changed.is_err() { return },
-                    () = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    biased;
+                    () = pass_ended.notified() => true,
+                    changed = changes.changed() => {
+                        if changed.is_err() { return; }
+                        false
+                    }
+                    () = tokio::time::sleep(Duration::from_secs(5)) => true,
                 }
             } else if let Some(wait) = plan.recheck_after {
                 tokio::select! {
-                    changed = changes.changed() => if changed.is_err() { return },
-                    () = tokio::time::sleep(wait.max(Duration::from_millis(50))) => {}
+                    biased;
+                    () = pass_ended.notified() => true,
+                    changed = changes.changed() => {
+                        if changed.is_err() { return; }
+                        false
+                    }
+                    () = tokio::time::sleep(wait.max(Duration::from_millis(50))) => true,
                 }
-            } else if changes.changed().await.is_err() {
-                return;
+            } else {
+                tokio::select! {
+                    biased;
+                    () = pass_ended.notified() => true,
+                    changed = changes.changed() => {
+                        if changed.is_err() { return; }
+                        false
+                    }
+                }
+            };
+            if !immediate {
+                tokio::time::sleep(Duration::from_millis(75)).await;
             }
-            tokio::time::sleep(Duration::from_millis(75)).await;
         }
     });
 }

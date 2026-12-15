@@ -2,21 +2,26 @@
 //!
 //! Replaces heavy per-site Chromium `--user-data-dir` profile folders with
 //! small JSON files loaded via `Network.setCookies` and saved via
-//! `Network.getCookies` on each isolated `Target.createBrowserContext`.
+//! `Storage.getCookies` (falling back to `Network.getAllCookies` /
+//! `Network.getCookies`) on each isolated `Target.createBrowserContext`.
 
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Short timeout for teardown cookie capture so a wedged browser cannot stall
+/// pass cleanup for tens of seconds.
+const COOKIE_CAPTURE_TIMEOUT: Duration = Duration::from_secs(3);
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
-use crate::client::CdpSession;
+use crate::client::{CdpClient, CdpSession};
 
 /// A single cookie persisted for a site.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -48,7 +53,7 @@ impl StoredCookie {
         self.expires > 0.0 && self.expires <= now_unix
     }
 
-    fn from_cdp(v: &Value) -> Option<Self> {
+    pub(crate) fn from_cdp(v: &Value) -> Option<Self> {
         let name = v.get("name")?.as_str()?.to_string();
         if name.is_empty() {
             return None;
@@ -175,7 +180,8 @@ impl CookieJar {
             .collect()
     }
 
-    /// Atomically writes non-expired cookies for `site`.
+    /// Atomically writes non-expired cookies for `site` (including empty slices,
+    /// so deleted or revoked cookies are not restored on the next pass).
     pub fn save(&self, site: &str, cookies: &[StoredCookie]) -> std::io::Result<()> {
         let now = unix_now();
         let live: Vec<&StoredCookie> = cookies
@@ -211,26 +217,190 @@ impl CookieJar {
         Ok(cookies.len())
     }
 
-    /// Captures all cookies currently held by `session` and saves them for `site`.
+    /// Captures all cookies currently held by `session`'s browser context,
+    /// reconciles them for `site`, and persists the resulting state (including
+    /// successful empty captures so deleted cookies stay deleted).
+    ///
+    /// Returns `Err` without overwriting the saved file if the browser capture
+    /// itself fails (disconnect, timeout, malformed reply).
     pub async fn capture_from(
         &self,
         session: &CdpSession,
         site: &str,
     ) -> Result<Vec<StoredCookie>, String> {
-        let reply = session.call("Network.getCookies", json!({})).await?;
-        let cookies: Vec<StoredCookie> = reply
+        self.capture_from_context(
+            session.client(),
+            session,
+            session.browser_context_id(),
+            site,
+        )
+        .await
+    }
+
+    /// Captures complete cookie state for `browser_context_id` via
+    /// `Storage.getCookies` (falling back to `Network.getAllCookies` then
+    /// `Network.getCookies` for engines without `Storage.getCookies`),
+    /// reconciles by `site`, persists even when empty, and returns all captured
+    /// context cookies for immediate handoff.
+    pub async fn capture_from_context(
+        &self,
+        client: &CdpClient,
+        session: &CdpSession,
+        browser_context_id: Option<&str>,
+        site: &str,
+    ) -> Result<Vec<StoredCookie>, String> {
+        let reply = fetch_context_cookies(client, session, browser_context_id).await?;
+        let raw_list = reply
             .get("cookies")
             .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(StoredCookie::from_cdp)
-            .collect();
-        if !cookies.is_empty() {
-            self.save(site, &cookies)
-                .map_err(|e| format!("saving cookies for {site}: {e}"))?;
-        }
-        Ok(cookies)
+            .ok_or_else(|| "cookie capture returned no cookies array".to_string())?;
+        let captured: Vec<StoredCookie> =
+            raw_list.iter().filter_map(StoredCookie::from_cdp).collect();
+        let for_site = reconcile_for_site(site, &captured);
+        self.save(site, &for_site)
+            .map_err(|e| format!("saving cookies for {site}: {e}"))?;
+        Ok(captured)
     }
+}
+
+/// Fetches the complete cookie store for an isolated browser context, trying
+/// `Storage.getCookies` first (complete multi-hop context scope) and falling
+/// back to `Network.getAllCookies` and `Network.getCookies` on engines that
+/// do not implement `Storage.getCookies`.
+async fn fetch_context_cookies(
+    client: &CdpClient,
+    session: &CdpSession,
+    browser_context_id: Option<&str>,
+) -> Result<Value, String> {
+    let mut last_err = None;
+    if let Some(bcid) = browser_context_id.filter(|s| !s.is_empty()) {
+        match client
+            .call_in(
+                None,
+                "Storage.getCookies",
+                json!({ "browserContextId": bcid }),
+                COOKIE_CAPTURE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(v) if v.get("cookies").and_then(Value::as_array).is_some() => return Ok(v),
+            Ok(_) => {}
+            Err(e) => {
+                if !client.is_connected() {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    for method in [
+        "Storage.getCookies",
+        "Network.getAllCookies",
+        "Network.getCookies",
+    ] {
+        match session
+            .call_timeout(method, json!({}), COOKIE_CAPTURE_TIMEOUT)
+            .await
+        {
+            Ok(v) if v.get("cookies").and_then(Value::as_array).is_some() => return Ok(v),
+            Ok(_) => {}
+            Err(e) => {
+                if !client.is_connected() {
+                    return Err(e);
+                }
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "cookie capture returned no cookies array".into()))
+}
+
+/// Filters captured context cookies to those belonging to `site` (including
+/// subdomains and loopback test fixtures), preventing third-party ad/tracker
+/// cookies from polluting `<site>.json`.
+pub(crate) fn reconcile_for_site(site: &str, captured: &[StoredCookie]) -> Vec<StoredCookie> {
+    let site_norm = site.trim().trim_start_matches('.').to_ascii_lowercase();
+    if site_norm.is_empty() {
+        return captured.to_vec();
+    }
+    captured
+        .iter()
+        .filter(|c| cookie_belongs_to_site(&c.domain, &site_norm))
+        .cloned()
+        .collect()
+}
+
+fn cookie_belongs_to_site(cookie_domain: &str, site: &str) -> bool {
+    let dom = cookie_domain
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if dom.is_empty() {
+        return false;
+    }
+    if is_loopback_domain(&dom) {
+        return true;
+    }
+    dom == site
+        || (dom.len() > site.len()
+            && dom.ends_with(site)
+            && dom.as_bytes()[dom.len() - site.len() - 1] == b'.')
+        || (site.len() > dom.len()
+            && site.ends_with(&dom)
+            && site.as_bytes()[site.len() - dom.len() - 1] == b'.')
+}
+
+fn is_loopback_domain(dom: &str) -> bool {
+    dom == "localhost"
+        || dom.ends_with(".localhost")
+        || dom == "127.0.0.1"
+        || dom == "::1"
+        || dom == "[::1]"
+}
+
+/// Reads the browser's cookies for `url` via `Network.getCookies` and formats
+/// them as an HTTP `Cookie` request header.
+pub async fn session_cookie_header_for(session: &CdpSession, url: &str) -> Option<String> {
+    let got = session
+        .call("Network.getCookies", json!({ "urls": [url] }))
+        .await
+        .ok()?;
+    let pairs: Vec<String> = got
+        .get("cookies")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|c| Some(format!("{}={}", c["name"].as_str()?, c["value"].as_str()?)))
+        .collect();
+    (!pairs.is_empty()).then(|| pairs.join("; "))
+}
+
+/// Reads Cloudflare / AWS WAF clearance cookies for `url` as `Set-Cookie` lines.
+pub async fn session_clearance_lines(session: &CdpSession, url: &str) -> Option<Vec<String>> {
+    let got = session
+        .call("Network.getCookies", json!({ "urls": [url] }))
+        .await
+        .ok()?;
+    let cookies: Vec<StoredCookie> = got
+        .get("cookies")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(StoredCookie::from_cdp)
+        .filter(|c| {
+            c.name.starts_with("cf_") || c.name.starts_with("__cf") || c.name == "aws-waf-token"
+        })
+        .collect();
+    if !cookies
+        .iter()
+        .any(|c| c.name == "cf_clearance" || c.name == "aws-waf-token")
+    {
+        return None;
+    }
+    Some(
+        cookies
+            .iter()
+            .map(StoredCookie::to_set_cookie_line)
+            .collect(),
+    )
 }
 
 /// Formats a `Cookie` HTTP header value for `target_url` from `cookies`.
@@ -343,6 +513,53 @@ mod tests {
             "secure cookie not sent over http"
         );
         assert!(hdr_http.contains("session=abc"), "{hdr_http}");
+    }
+
+    #[test]
+    fn save_empty_clears_previously_persisted_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = CookieJar::new(dir.path());
+        jar.save(
+            "host.example",
+            &[StoredCookie {
+                name: "sid".into(),
+                value: "abc123".into(),
+                domain: "host.example".into(),
+                path: "/".into(),
+                expires: -1.0,
+                http_only: false,
+                secure: false,
+                same_site: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(jar.load("host.example").len(), 1);
+
+        jar.save("host.example", &[]).unwrap();
+        assert!(jar.load("host.example").is_empty());
+    }
+
+    #[test]
+    fn reconcile_keeps_site_and_loopback_and_drops_unrelated_third_party() {
+        let make = |name: &str, domain: &str| StoredCookie {
+            name: name.into(),
+            value: "v".into(),
+            domain: domain.into(),
+            path: "/".into(),
+            expires: -1.0,
+            http_only: false,
+            secure: false,
+            same_site: None,
+        };
+        let captured = vec![
+            make("own", ".host.example"),
+            make("sub", "dl.host.example"),
+            make("ad", "ads.example"),
+            make("local", "127.0.0.1"),
+        ];
+        let kept = reconcile_for_site("host.example", &captured);
+        let names: Vec<&str> = kept.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["own", "sub", "local"]);
     }
 
     #[test]

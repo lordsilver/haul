@@ -31,7 +31,7 @@ use std::{
 };
 
 use haul_core::{
-    Engine,
+    ActivePass, Engine,
     bridge::Bridge,
     hosts,
     pass_ends::{Closed, Next, Tries},
@@ -48,13 +48,21 @@ use tauri::{
 
 use crate::{chromium, notify};
 
+struct PassSlot {
+    site: String,
+    handle: chromium::Handle,
+}
+
 pub struct Browser {
     app: AppHandle,
     engine: Engine,
     /// The local bridge to the proxy, started the first time a page needs it.
     bridge: Mutex<Option<Bridge>>,
-    /// Pages being passed in a full browser, by item.
-    passes: Arc<Mutex<HashMap<String, chromium::Handle>>>,
+    /// Pages being passed in a full browser, by item, with each pass's site.
+    passes: Arc<Mutex<HashMap<String, PassSlot>>>,
+    /// Wakes the pass scheduler immediately when a background pass or interactive
+    /// page window closes instead of waiting for a fallback poll timeout.
+    pass_ended: Arc<tokio::sync::Notify>,
 }
 
 impl Browser {
@@ -64,33 +72,47 @@ impl Browser {
             engine,
             bridge: Mutex::new(None),
             passes: Arc::default(),
+            pass_ended: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
-    /// The items whose page a full browser is passing out of sight.
-    pub fn passing_out_of_sight(&self) -> Vec<String> {
-        passes(&self.passes).keys().cloned().collect()
+    /// Notification triggered whenever a background pass or interactive browser
+    /// window finishes closing.
+    pub fn pass_ended(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.pass_ended)
+    }
+
+    /// The items whose page a full browser is passing out of sight, paired with
+    /// each pass's registered site.
+    pub fn passing_out_of_sight(&self) -> Vec<ActivePass> {
+        passes(&self.passes)
+            .iter()
+            .map(|(id, slot)| ActivePass {
+                id: id.clone(),
+                site: slot.site.clone(),
+            })
+            .collect()
     }
 
     /// Stops passing item `id`'s page, its row having gone or stopped
     /// waiting: nobody is asked about it.
     pub fn abandon(&self, id: &str) {
-        if let Some(handle) = passes(&self.passes).get(id) {
+        if let Some(slot) = passes(&self.passes).get(id) {
             tracing::info!(item = %id, "no longer waiting: its page's pass stops");
-            handle
+            slot.handle
                 .abandoned
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            handle.request_stop();
+            slot.handle.request_stop();
         }
     }
 
     /// Stops every pass running out of sight (on app exit or update).
     pub fn stop_all_passes(&self) {
-        for handle in passes(&self.passes).values() {
-            handle
+        for slot in passes(&self.passes).values() {
+            slot.handle
                 .abandoned
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            handle.request_stop();
+            slot.handle.request_stop();
         }
     }
 
@@ -194,20 +216,30 @@ impl Browser {
     /// itself ([`haul_core::pass_ends`]).
     fn pass_in(&self, browsers: Vec<chromium::Found>, id: &str, url: &str) -> Result<(), String> {
         let host = hosts::host_of(url);
+        let site = hosts::site_of(url);
         let proxy = self.bridge_for(&host)?;
         let handle = chromium::Handle::default();
-        passes(&self.passes).insert(id.to_string(), handle.clone());
+        passes(&self.passes).insert(
+            id.to_string(),
+            PassSlot {
+                site: site.clone(),
+                handle: handle.clone(),
+            },
+        );
         struct PassEntry {
-            all: Arc<Mutex<HashMap<String, chromium::Handle>>>,
+            all: Arc<Mutex<HashMap<String, PassSlot>>>,
+            ended: Arc<tokio::sync::Notify>,
             id: String,
         }
         impl Drop for PassEntry {
             fn drop(&mut self) {
                 passes(&self.all).remove(&self.id);
+                self.ended.notify_one();
             }
         }
         let entry = PassEntry {
             all: self.passes.clone(),
+            ended: self.pass_ended.clone(),
             id: id.to_string(),
         };
         let abandoned = handle.abandoned.clone();
@@ -216,7 +248,6 @@ impl Browser {
         // One profile per site, kept: a check passed on one of its pages
         // (Cloudflare's clearance cookie) holds for the next. The other
         // browser keeps one of its own.
-        let site = hosts::site_of(&url);
         let shot = paths::wants_person_shot(engine.data_dir(), &site);
         let profile_root = paths::pass_profiles(engine.data_dir());
         tauri::async_runtime::spawn(async move {
@@ -589,9 +620,11 @@ impl Browser {
             let _ = on_menu.navigate(to);
         });
         let closed = id.to_string();
+        let pass_ended = self.pass_ended.clone();
         window.on_window_event(move |event| {
             if matches!(event, WindowEvent::Destroyed) {
                 haul_core::debug::emit("page", json!({ "event": "closed", "id": closed }));
+                pass_ended.notify_one();
             }
         });
         Ok(())
@@ -738,7 +771,8 @@ impl Desktop for Browser {
     fn debug_inspect(&self) -> serde_json::Value {
         let passes: serde_json::Map<String, serde_json::Value> = passes(&self.passes)
             .iter()
-            .map(|(id, h)| {
+            .map(|(id, slot)| {
+                let h = &slot.handle;
                 let mut info = haul_core::lock::held(&h.info).clone();
                 if let serde_json::Value::Object(o) = &mut info {
                     o.insert(
@@ -772,7 +806,7 @@ impl Desktop for Browser {
     fn debug_page(&self, id: &str, ask: &serde_json::Value) -> Result<serde_json::Value, String> {
         let handle = passes(&self.passes)
             .get(id)
-            .cloned()
+            .map(|slot| slot.handle.clone())
             .ok_or("no page of that item is being passed out of sight")?;
         let what = if let Some(script) = ask["eval"].as_str() {
             chromium::PageAsk::Eval(script.to_string())
@@ -789,8 +823,8 @@ impl Desktop for Browser {
     fn browse(&self, id: &str, url: &str, user_agent: Option<String>) -> Result<(), String> {
         // Being passed out of sight: that pass stops (its browser never
         // comes on screen), and the page opens here.
-        if let Some(handle) = passes(&self.passes).get(id) {
-            handle.request_stop();
+        if let Some(slot) = passes(&self.passes).get(id) {
+            slot.handle.request_stop();
         }
         if let Some(window) = self.app.get_webview_window(&format!("browse-{id}")) {
             bring_forward(&window);
@@ -1113,9 +1147,7 @@ fn hand_over(
     }
 }
 
-fn passes(
-    all: &Mutex<HashMap<String, chromium::Handle>>,
-) -> MutexGuard<'_, HashMap<String, chromium::Handle>> {
+fn passes(all: &Mutex<HashMap<String, PassSlot>>) -> MutexGuard<'_, HashMap<String, PassSlot>> {
     haul_core::lock::held(all)
 }
 

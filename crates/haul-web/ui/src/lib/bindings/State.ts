@@ -13,7 +13,12 @@ import type { UpdateView } from "./UpdateView";
 import type { WrapperCard } from "./WrapperCard";
 import type { WrapperView } from "./WrapperView";
 
-export type State = { desktop: boolean, version: string, items: Array<ItemView>, 
+export type State = { desktop: boolean, version: string, 
+/**
+ * Monotonically increasing structural state revision shared with SSE
+ * `progress` ticks so views discard stale deltas.
+ */
+rev: number, items: Array<ItemView>, 
 /**
  * The archives in parts among the items.
  */

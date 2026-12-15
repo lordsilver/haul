@@ -72,15 +72,38 @@ pub trait Desktop: Send + Sync + 'static {
 }
 
 #[derive(Clone)]
+struct StateFrame {
+    rev: u64,
+    json: Arc<str>,
+}
+
+#[derive(Clone)]
+struct ProgressFrame {
+    rev: u64,
+    seq: u64,
+    json: Arc<str>,
+}
+
+fn progress_content_eq(a: &haul_core::ProgressTick, b: &haul_core::ProgressTick) -> bool {
+    a.rev == b.rev
+        && a.speed == b.speed
+        && a.left == b.left
+        && a.oldest_pass_wait_secs == b.oldest_pass_wait_secs
+        && a.items == b.items
+        && a.archives == b.archives
+        && a.hosts == b.hosts
+}
+
+#[derive(Clone)]
 struct App {
     engine: Engine,
     desktop: Option<Arc<dyn Desktop>>,
     port: u16,
     /// The state as the stream sends it ([`App::states`]).
-    states: Arc<OnceLock<watch::Sender<Arc<str>>>>,
+    states: Arc<OnceLock<watch::Sender<StateFrame>>>,
     /// Lightweight 1-second `progress` deltas streamed while only active
     /// transfers, extractions, or pass-queue waits are ticking.
-    progress: Arc<OnceLock<broadcast::Sender<Arc<str>>>>,
+    progress: Arc<OnceLock<broadcast::Sender<ProgressFrame>>>,
     /// Wakes the state broadcaster when an SSE client connects after 0 clients.
     clients_awake: Arc<tokio::sync::Notify>,
     /// What the engine has to tell, as the stream sends it ([`App::notices`]).
@@ -98,9 +121,9 @@ struct View {
 }
 
 struct StateChannels {
-    tx: watch::Sender<Arc<str>>,
-    rx: watch::Receiver<Arc<str>>,
-    progress: broadcast::Receiver<Arc<str>>,
+    tx: watch::Sender<StateFrame>,
+    rx: watch::Receiver<StateFrame>,
+    progress: broadcast::Receiver<ProgressFrame>,
 }
 
 impl App {
@@ -127,7 +150,9 @@ impl App {
         let tx = self
             .states
             .get_or_init(|| {
-                let (tx, _rx) = watch::channel(self.view_json());
+                let initial = self.view_frame();
+                let mut last_snapshot_rev = initial.rev;
+                let (tx, _rx) = watch::channel(initial);
                 let out = tx.clone();
                 let progress_out = progress_tx.clone();
                 let app = self.clone();
@@ -135,7 +160,7 @@ impl App {
                     const THROTTLE: Duration = Duration::from_millis(150);
                     let mut changes = app.engine.watch();
                     let mut last_sent = tokio::time::Instant::now() - THROTTLE;
-                    let mut last_progress: Option<Arc<str>> = None;
+                    let mut last_progress: Option<haul_core::ProgressTick> = None;
                     loop {
                         // Park with zero wakeups while no view is connected.
                         if out.receiver_count() == 0 {
@@ -160,14 +185,24 @@ impl App {
                         if !structural
                             && app.engine.live_tick_kind() == haul_core::LiveTick::Progress
                         {
-                            let next: Arc<str> = serde_json::to_string(&app.engine.progress_tick())
-                                .unwrap_or_default()
-                                .into();
-                            if last_progress.as_deref() != Some(&*next) {
-                                last_progress = Some(next.clone());
-                                let _ = progress_out.send(next);
+                            let tick = app.engine.progress_tick();
+                            if tick.rev == last_snapshot_rev {
+                                if !last_progress
+                                    .as_ref()
+                                    .is_some_and(|prev| progress_content_eq(prev, &tick))
+                                {
+                                    let json: Arc<str> =
+                                        serde_json::to_string(&tick).unwrap_or_default().into();
+                                    let frame = ProgressFrame {
+                                        rev: tick.rev,
+                                        seq: tick.seq,
+                                        json,
+                                    };
+                                    last_progress = Some(tick);
+                                    let _ = progress_out.send(frame);
+                                }
+                                continue;
                             }
-                            continue;
                         }
                         // Leading-edge immediate when quiet; coalesce rapid
                         // bursts over `THROTTLE` without delaying the first
@@ -177,11 +212,12 @@ impl App {
                             tokio::time::sleep(THROTTLE - elapsed).await;
                         }
                         changes.borrow_and_update();
-                        let next = app.view_json();
+                        let next = app.view_frame();
                         last_sent = tokio::time::Instant::now();
+                        last_snapshot_rev = next.rev;
                         last_progress = None;
                         out.send_if_modified(|shown| {
-                            let changed = **shown != *next;
+                            let changed = shown.rev != next.rev || *shown.json != *next.json;
                             if changed {
                                 *shown = next;
                             }
@@ -227,10 +263,11 @@ impl App {
             .subscribe()
     }
 
-    fn view_json(&self) -> Arc<str> {
-        serde_json::to_string(&self.view())
-            .unwrap_or_default()
-            .into()
+    fn view_frame(&self) -> StateFrame {
+        let view = self.view();
+        let rev = view.snapshot.rev;
+        let json: Arc<str> = serde_json::to_string(&view).unwrap_or_default().into();
+        StateFrame { rev, json }
     }
 
     /// The desktop app's insides, for debug mode and the report; `null`
@@ -588,44 +625,87 @@ async fn state(State(app): State<App>) -> Json<View> {
     Json(app.view())
 }
 
-/// The full state as `state` events: right away, then as [`App::states`]
-/// makes it.
+/// The full state as `state` events and revision-ordered `progress` deltas:
+/// right away, then as [`App::states`] makes them. Obsolete progress ticks
+/// from an earlier revision are dropped before reaching the wire, and lagged
+/// consumers resynchronize with the latest full `state` snapshot.
 async fn events(State(app): State<App>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let StateChannels {
         tx,
         mut rx,
         progress: prx,
     } = app.states();
-    let now = app.view_json();
+    let now = app.view_frame();
     tx.send_if_modified(|shown| {
-        let changed = **shown != *now;
+        let changed = shown.rev != now.rev || *shown.json != *now.json;
         if changed {
             *shown = now.clone();
         }
         changed
     });
     rx.borrow_and_update();
-    let stream = futures_util::stream::unfold((rx, Some(now)), |(mut rx, now)| async move {
-        let data = match now {
-            Some(data) => data,
-            None => {
-                rx.changed().await.ok()?;
-                rx.borrow_and_update().clone()
+    let state_and_progress = futures_util::stream::unfold(
+        (rx, prx, Some(now), 0u64, 0u64),
+        |(mut rx, mut prx, mut initial, mut last_rev, mut last_seq)| async move {
+            if let Some(frame) = initial.take() {
+                last_rev = frame.rev;
+                last_seq = 0;
+                return Some((
+                    Ok(Event::default().event("state").data(&*frame.json)),
+                    (rx, prx, None, last_rev, last_seq),
+                ));
             }
-        };
-        Some((Ok(Event::default().event("state").data(&*data)), (rx, None)))
-    });
-    let progress = futures_util::stream::unfold(prx, |mut rx| async move {
-        loop {
-            match rx.recv().await {
-                Ok(data) => {
-                    return Some((Ok(Event::default().event("progress").data(&*data)), rx));
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = rx.changed() => {
+                        changed.ok()?;
+                        let frame = rx.borrow_and_update().clone();
+                        if frame.rev >= last_rev {
+                            last_rev = frame.rev;
+                            last_seq = 0;
+                            return Some((
+                                Ok(Event::default().event("state").data(&*frame.json)),
+                                (rx, prx, None, last_rev, last_seq),
+                            ));
+                        }
+                    }
+                    msg = prx.recv() => match msg {
+                        Ok(tick) => {
+                            if tick.rev == last_rev && tick.seq > last_seq {
+                                last_seq = tick.seq;
+                                return Some((
+                                    Ok(Event::default().event("progress").data(&*tick.json)),
+                                    (rx, prx, None, last_rev, last_seq),
+                                ));
+                            }
+                            if tick.rev > last_rev {
+                                let frame = rx.borrow_and_update().clone();
+                                if frame.rev > last_rev {
+                                    last_rev = frame.rev;
+                                    last_seq = 0;
+                                    return Some((
+                                        Ok(Event::default().event("state").data(&*frame.json)),
+                                        (rx, prx, None, last_rev, last_seq),
+                                    ));
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let frame = rx.borrow_and_update().clone();
+                            last_rev = frame.rev;
+                            last_seq = 0;
+                            return Some((
+                                Ok(Event::default().event("state").data(&*frame.json)),
+                                (rx, prx, None, last_rev, last_seq),
+                            ));
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return None,
             }
-        }
-    });
+        },
+    );
     let notices = futures_util::stream::unfold(app.notices(), |mut rx| async move {
         loop {
             match rx.recv().await {
@@ -637,8 +717,8 @@ async fn events(State(app): State<App>) -> Sse<impl Stream<Item = Result<Event, 
             }
         }
     });
-    let combined = futures_util::stream::select(stream, progress);
-    Sse::new(futures_util::stream::select(combined, notices)).keep_alive(KeepAlive::default())
+    Sse::new(futures_util::stream::select(state_and_progress, notices))
+        .keep_alive(KeepAlive::default())
 }
 
 #[derive(Deserialize)]

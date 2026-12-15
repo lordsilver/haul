@@ -32,10 +32,11 @@ pub mod walker;
 
 pub use config::{Config, Route, Theme};
 pub use engine::{
-    Activity, Added, Ask, Batch, BatchFailure, Browsing, Burst, Command, Engine, Event, Friction,
-    HostView, ItemAction, ItemProgress, ItemView, LiveTick, Options, PassPlan, ProgressTick,
-    RowState, SettingError, SettingsView, Snapshot, StartError, Telling, Told, WrapperAction,
-    WrapperState, WrapperView, gather, summarize, summarize_burst,
+    ActivePass, Activity, Added, ArchiveProgress, Ask, Batch, BatchFailure, Browsing, Burst,
+    Command, Engine, Event, Friction, HostProgress, HostView, ItemAction, ItemProgress, ItemView,
+    LiveTick, Options, PassPlan, ProgressTick, RowState, SettingError, SettingsView, Snapshot,
+    StartError, Telling, Told, WrapperAction, WrapperState, WrapperView, gather, summarize,
+    summarize_burst,
 };
 pub use item::{Extract, Found, Verifying};
 

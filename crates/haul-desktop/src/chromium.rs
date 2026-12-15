@@ -20,7 +20,8 @@ use std::{
 };
 
 use haul_cdp::{
-    CdpEvent, CdpSession, CheckboxGateState, DaemonConfig, FetchAction, PassContext, probe,
+    CancelSignal, CdpEvent, CdpSession, CheckboxGateState, DaemonConfig, EventInterest,
+    FetchAction, OpenError, PassContext, probe,
 };
 use haul_core::{
     hosts,
@@ -149,10 +150,17 @@ pub enum PageAsk {
 }
 
 impl Handle {
-    /// Signals the running pass to stop immediately and wakes its event loop.
+    /// Signals the running pass to stop immediately and wakes every stage
+    /// awaiting cancellation.
     pub fn request_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        self.stop_notify.notify_one();
+        self.stop.store(true, Ordering::Release);
+        self.stop_notify.notify_waiters();
+    }
+
+    /// Cooperative cancellation signal shared with `haul-cdp` open/navigation
+    /// and pass teardown stages.
+    pub fn cancel_signal(&self) -> CancelSignal {
+        CancelSignal::from_parts(Arc::clone(&self.stop), Arc::clone(&self.stop_notify))
     }
 
     /// Asks the pass ([`PageAsk`]), waking it immediately to answer.
@@ -342,15 +350,23 @@ async fn try_obscura(
     let mut cfg = DaemonConfig::obscura(obscura_exe, cookies_dir);
     cfg.proxy = p.proxy;
     let daemon = haul_cdp::shared_pool().get_or_create(cfg).await;
+    let cancel = p.handle.cancel_signal();
 
     if p.hand_clearance {
-        let cleared =
-            haul_cdp::pass_clearance(&daemon, site, p.url, None, p.show_after, &p.handle.stop)
-                .await;
+        let cleared = haul_cdp::pass_clearance_cancellable(
+            &daemon,
+            site,
+            p.url,
+            None,
+            p.show_after,
+            &p.handle.stop,
+            Some(&cancel),
+        )
+        .await;
         if let Ok(Some((cookies, agent))) = cleared {
             return Some(Ok(Outcome::Cleared { cookies, agent }));
         }
-        if p.handle.stop.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             return Some(Ok(Outcome::Closed(Closed::Stopped)));
         }
     } else if p.ends_settled
@@ -372,13 +388,14 @@ async fn try_obscura(
                 title: found.title.clone(),
             })
         };
-        let listed = haul_cdp::pass_listing(
+        let listed = haul_cdp::pass_listing_cancellable(
             &daemon,
             site,
             p.url,
             None,
             p.show_after,
             &p.handle.stop,
+            Some(&cancel),
             allow_nav,
             &on_links,
         )
@@ -414,13 +431,14 @@ async fn try_obscura(
             }
         };
         let is_target = |u: &str| hosts::walk_ends_at(&hosts::real(u));
-        let walked = haul_cdp::pass_walk(
+        let walked = haul_cdp::pass_walk_cancellable(
             &daemon,
             site,
             p.url,
             None,
             haul_cdp::WalkConfig::default(),
             &p.handle.stop,
+            Some(&cancel),
             allow_nav,
             &is_target,
         )
@@ -487,11 +505,16 @@ pub async fn pass_async(p: Pass<'_>) -> Result<Outcome, String> {
     cfg.max_concurrency = MAX_CONCURRENT_PASSES;
 
     let daemon = haul_cdp::shared_pool().get_or_create(cfg).await;
+    let cancel = p.handle.cancel_signal();
     let warm_hit = daemon.is_running();
-    let mut pass_ctx = match daemon.open_pass(&site, p.proxy).await {
+    let mut pass_ctx = match daemon
+        .open_pass_cancellable(&site, p.proxy, Some(&cancel))
+        .await
+    {
         Ok(ctx) => ctx,
-        Err(e) => {
-            if p.handle.stop.load(Ordering::Relaxed) {
+        Err(OpenError::Cancelled) => return Ok(Outcome::Closed(Closed::Stopped)),
+        Err(OpenError::Failed(e)) => {
+            if cancel.is_cancelled() {
                 return Ok(Outcome::Closed(Closed::Stopped));
             }
             return Err(e);
@@ -522,9 +545,19 @@ pub async fn pass_async(p: Pass<'_>) -> Result<Outcome, String> {
         }),
     );
 
-    let result = drive_pass(&mut pass_ctx, &p, &daemon, warm_hit, started).await;
+    let result = match cancel
+        .race(drive_pass(&mut pass_ctx, &p, &daemon, warm_hit, started))
+        .await
+    {
+        Some(res) => res,
+        None => Ok(Outcome::Closed(Closed::Stopped)),
+    };
     let closing = Instant::now();
-    let _ = pass_ctx.finish().await;
+    if cancel.is_cancelled() {
+        pass_ctx.dispose().await;
+    } else {
+        let _ = pass_ctx.finish().await;
+    }
 
     emit_end(&p, &result, warm_hit, started, closing);
     result
@@ -640,6 +673,11 @@ async fn drive_pass(
     let connected = Instant::now();
 
     pass_ctx.session().set_auto_dismiss_dialogs(true);
+    pass_ctx.session().set_event_interest(if p.hand_clearance {
+        EventInterest::NavigationAndDownloads
+    } else {
+        EventInterest::NavigationNetworkAndDownloads
+    });
 
     // Drop well-known ad, pop-under, and tracker networks directly inside
     // Chromium's network stack (zero DevTools round-trips).
@@ -727,26 +765,7 @@ async fn drive_pass(
     }
 
     // Have the browser report downloads for this BrowserContext instead of saving them.
-    if pass_ctx
-        .client()
-        .call(
-            "Browser.setDownloadBehavior",
-            json!({
-                "behavior": "deny",
-                "eventsEnabled": true,
-                "browserContextId": bcid,
-            }),
-        )
-        .await
-        .is_err()
-        && let Err(e) = pass_ctx
-            .client()
-            .call(
-                "Browser.setDownloadBehavior",
-                json!({ "behavior": "deny", "eventsEnabled": true }),
-            )
-            .await
-    {
+    if let Err(e) = pass_ctx.enable_download_events().await {
         tracing::warn!("the browser will not report downloads: {e}");
     }
 
@@ -996,19 +1015,29 @@ async fn drive_loop(
     let mut refused = haul_core::lock::held(fetch_state).refused;
     let mut pending_download: Option<Download> = None;
     let mut doc_generation = 0u64;
+    let mut last_turn_gen = 0u64;
+    let mut idle_turns = 0u32;
 
-    let mut tick = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_millis(200),
-        Duration::from_millis(200),
-    );
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    const MAX_EVENTS_PER_TURN: usize = 64;
+    const TARGET_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 
     loop {
         if p.handle.stop.load(Ordering::Relaxed) {
             return Ok(Outcome::Closed(Closed::Stopped));
         }
 
-        // Wait reactively for CDP events, stop notifications, debug asks, or the next tick.
+        // Adaptive polling interval: fast (200 ms) right after navigation or
+        // interaction, backing off gently to 450 ms while waiting on an
+        // unchanged page (countdowns, interstitials).
+        let poll_delay = if p.walk || idle_turns < 4 {
+            Duration::from_millis(200)
+        } else if idle_turns < 10 {
+            Duration::from_millis(300)
+        } else {
+            Duration::from_millis(450)
+        };
+
+        // Wait reactively for CDP events, stop notifications, debug asks, or the next poll.
         let mut run_turn = false;
         tokio::select! {
             biased;
@@ -1033,7 +1062,13 @@ async fn drive_loop(
                     &mut doc_generation,
                 )
                 .await;
-                while let Some(more) = pass_ctx.session_mut().try_recv_event() {
+                for _ in 0..MAX_EVENTS_PER_TURN {
+                    if p.handle.stop.load(Ordering::Relaxed) {
+                        return Ok(Outcome::Closed(Closed::Stopped));
+                    }
+                    let Some(more) = pass_ctx.session_mut().try_recv_event() else {
+                        break;
+                    };
                     run_turn |= process_event(
                         more,
                         pass_ctx.session_mut(),
@@ -1045,8 +1080,14 @@ async fn drive_loop(
                     .await;
                 }
             }
-            _ = tick.tick() => {
-                while let Some(more) = pass_ctx.session_mut().try_recv_event() {
+            () = tokio::time::sleep(poll_delay) => {
+                for _ in 0..MAX_EVENTS_PER_TURN {
+                    if p.handle.stop.load(Ordering::Relaxed) {
+                        return Ok(Outcome::Closed(Closed::Stopped));
+                    }
+                    let Some(more) = pass_ctx.session_mut().try_recv_event() else {
+                        break;
+                    };
                     let _ = process_event(
                         more,
                         pass_ctx.session_mut(),
@@ -1068,6 +1109,13 @@ async fn drive_loop(
             return Ok(Outcome::Closed(Closed::Stopped));
         }
 
+        if doc_generation != last_turn_gen {
+            last_turn_gen = doc_generation;
+            idle_turns = 0;
+        } else {
+            idle_turns = idle_turns.saturating_add(1);
+        }
+
         // Answer any queued debug asks before running the turn.
         answer_asks(pass_ctx.session_mut(), &p.handle).await;
 
@@ -1083,7 +1131,8 @@ async fn drive_loop(
                 remember_winning_button(p.url, button);
             }
             let agent = probe::user_agent(pass_ctx.session()).await;
-            let cookie = cookies_for(pass_ctx.session(), &download.url).await;
+            let cookie =
+                haul_cdp::session_cookie_header_for(pass_ctx.session(), &download.url).await;
             return Ok(Outcome::Files {
                 files: vec![File {
                     url: download.url,
@@ -1096,22 +1145,30 @@ async fn drive_loop(
             });
         }
 
-        // Close popup tabs opened inside THIS pass's BrowserContext only; never
-        // touch targets belonging to other concurrent passes.
-        let Ok(targets) = pass_ctx.client().call("Target.getTargets", json!({})).await else {
+        // Close popup tabs opened inside THIS pass's BrowserContext only; uses
+        // the daemon-wide target registry (zero per-pass Target.getTargets
+        // polling) with periodic single-flight reconciliation.
+        let Ok((own_pages, at)) = pass_ctx
+            .client()
+            .context_pages_fresh(bcid, target_id, TARGET_RECONCILE_INTERVAL)
+            .await
+        else {
             return Ok(Outcome::Closed(Closed::NoDevTools(daemon_process(daemon))));
         };
-        let (own_pages, at) = context_pages(&targets, bcid, target_id);
         if !own_pages.iter().any(|t| t == target_id) {
             return Ok(Outcome::Closed(Closed::PageGone(daemon_process(daemon))));
         }
         let mut popped = false;
         for other in own_pages.iter().filter(|t| t.as_str() != target_id) {
             popped = true;
+            pass_ctx.client().unregister_target(other);
             let _ = pass_ctx
                 .client()
                 .call("Target.closeTarget", json!({ "targetId": other }))
                 .await;
+        }
+        if popped || cur_refused != refused {
+            idle_turns = 0;
         }
         if (popped || cur_refused != refused)
             && let Some(ad) = presser.left(Instant::now())
@@ -1211,6 +1268,7 @@ async fn drive_loop(
             && !cut.waits()
             && let Some(text) = press_download(pass_ctx.session_mut(), p.url, &mut presser).await
         {
+            idle_turns = 0;
             last_pressed = Some(text.clone());
             haul_core::debug::emit(
                 "pass",
@@ -1311,7 +1369,7 @@ async fn drive_loop(
                     .filter(|n| !n.is_empty())
                     .map(str::to_string),
                 size: f["size"].as_u64(),
-                cookie: cookies_for(pass_ctx.session(), url).await,
+                cookie: haul_cdp::session_cookie_header_for(pass_ctx.session(), url).await,
             });
         }
         if !files.is_empty() {
@@ -1360,51 +1418,6 @@ async fn answer_asks(session: &mut CdpSession, handle: &Handle) {
     }
 }
 
-/// Returns the page target IDs belonging to `browser_context_id` and the
-/// current URL of `target_id`. Never returns targets from other passes'
-/// browser contexts.
-fn context_pages(
-    targets: &Value,
-    browser_context_id: &str,
-    target_id: &str,
-) -> (Vec<String>, Option<String>) {
-    let mut ids = Vec::new();
-    let mut current_url = None;
-    for t in targets["targetInfos"].as_array().into_iter().flatten() {
-        if t["type"] != "page" {
-            continue;
-        }
-        let ctx_matches = match t.get("browserContextId").and_then(Value::as_str) {
-            Some(ctx) => ctx == browser_context_id,
-            None => t["targetId"].as_str() == Some(target_id),
-        };
-        if !ctx_matches {
-            continue;
-        }
-        if let Some(id) = t["targetId"].as_str() {
-            if id == target_id {
-                current_url = t["url"].as_str().map(str::to_string);
-            }
-            ids.push(id.to_string());
-        }
-    }
-    (ids, current_url)
-}
-
-/// The browser's cookies for `url`, as a `Cookie` header.
-async fn cookies_for(session: &CdpSession, url: &str) -> Option<String> {
-    let got = session
-        .call("Network.getCookies", json!({ "urls": [url] }))
-        .await
-        .ok()?;
-    let pairs: Vec<String> = got["cookies"]
-        .as_array()?
-        .iter()
-        .filter_map(|c| Some(format!("{}={}", c["name"].as_str()?, c["value"].as_str()?)))
-        .collect();
-    (!pairs.is_empty()).then(|| pairs.join("; "))
-}
-
 /// Whether the page is on its site past Cloudflare's check: loaded, and
 /// not the check's own page, which answers 403 (or 503) and reloads the
 /// page once it passes.
@@ -1418,25 +1431,7 @@ const PAST_CHECK: &str = r#"(() => {
 /// Cloudflare or AWS WAF set for it, as `Set-Cookie` lines; `None` while
 /// the check is still on.
 async fn clearance(session: &CdpSession, url: &str) -> Option<Vec<String>> {
-    let got = session
-        .call("Network.getCookies", json!({ "urls": [url] }))
-        .await
-        .ok()?;
-    let theirs: Vec<&Value> = got["cookies"]
-        .as_array()?
-        .iter()
-        .filter(|c| {
-            c["name"].as_str().is_some_and(|n| {
-                n.starts_with("cf_") || n.starts_with("__cf") || n == "aws-waf-token"
-            })
-        })
-        .collect();
-    if !theirs
-        .iter()
-        .any(|c| c["name"] == "cf_clearance" || c["name"] == "aws-waf-token")
-    {
-        return None;
-    }
+    let lines = haul_cdp::session_clearance_lines(session, url).await?;
     let past = session
         .call(
             "Runtime.evaluate",
@@ -1447,37 +1442,15 @@ async fn clearance(session: &CdpSession, url: &str) -> Option<Vec<String>> {
     if past["result"]["value"].as_bool() != Some(true) {
         return None;
     }
-    let lines = theirs
-        .iter()
-        .filter_map(|c| {
-            let mut line = format!(
-                "{}={}; Domain={}; Path={}",
-                c["name"].as_str()?,
-                c["value"].as_str()?,
-                c["domain"].as_str()?,
-                c["path"].as_str().unwrap_or("/"),
-            );
-            if c["secure"].as_bool() == Some(true) {
-                line.push_str("; Secure");
-            }
-            if c["httpOnly"].as_bool() == Some(true) {
-                line.push_str("; HttpOnly");
-            }
-            Some(line)
-        })
-        .collect();
     Some(lines)
 }
 
 /// The file `Browser.downloadWillBegin` params tell of.
 fn download_in_params(params: &Value) -> Option<Download> {
-    let url = params["url"].as_str()?;
+    let dl = haul_cdp::parse_download_will_begin(params)?;
     Some(Download {
-        url: url.starts_with("http").then(|| url.to_string())?,
-        name: params["suggestedFilename"]
-            .as_str()
-            .filter(|n| !n.is_empty())
-            .map(str::to_string),
+        url: dl.url,
+        name: dl.suggested_filename,
     })
 }
 
@@ -2206,7 +2179,7 @@ mod download_tests {
                 { "type": "page", "targetId": "POPUP1", "browserContextId": "ctx-1", "url": "https://ads.example/pop" },
             ]
         });
-        let (own, at) = context_pages(&targets, "ctx-1", "TAB1");
+        let (own, at) = haul_cdp::context_pages_from_value(&targets, "ctx-1", "TAB1");
         assert_eq!(own, vec!["TAB1".to_string(), "POPUP1".to_string()]);
         assert_eq!(at.as_deref(), Some("https://site.example/p"));
     }
