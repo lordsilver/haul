@@ -35,8 +35,7 @@ jobs:
             [tools]
             rust = { version = "stable", profile = "minimal", components = "rustfmt" }
             cargo-deny = "0.22.3"
-            # Maintained fork: rhysd/actionlint stalled at 1.7.12, without parallel steps.
-            "github:kjanat/actionlint" = "1.17.1"
+            jactionlint = "2.7.2"
       - parallel:
           - name: Format
             run: cargo fmt --all --check
@@ -45,7 +44,18 @@ jobs:
           - name: Check the crates
             run: cargo deny --locked check advisories bans sources
           - name: Lint workflows
-            run: actionlint
+            run: jactionlint
+
+  # Every action a workflow uses matches the commit actions.lock records.
+  actions-lock:
+    name: Actions lockfile
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1
 
   ui:
     name: Web UI

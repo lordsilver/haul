@@ -7,10 +7,21 @@ name: Release
 # release; given an existing tag, it builds that tag's source with this
 # workflow and replaces the tag's release, so older releases can follow the
 # current file names and notes.
+#
+# Pull requests and pushes to main that change what the release builds from
+# run the same build without a release, so a change that would break the
+# next release fails before it is tagged.
 
 on:
   push:
     tags: ["v*"]
+    branches: [main]
+    paths: &release-inputs
+      - .github/workflows/release.yml
+      - crates/haul-desktop/**
+      - Cargo.lock
+  pull_request:
+    paths: *release-inputs
   workflow_dispatch:
     inputs:
       tag:
@@ -23,12 +34,12 @@ permissions:
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
   # The tag being released; empty for a build without a release.
-  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag }}
 
 jobs:
   version:
@@ -52,7 +63,8 @@ jobs:
   desktop:
     name: Windows installers
     needs: version
-    if: ${{ !failure() && !cancelled() }}
+    # A version bump on main is built by its tag's run instead.
+    if: ${{ !failure() && !cancelled() && !(github.ref_type == 'branch' && startsWith(github.event.head_commit.message, 'Bump version to ')) }}
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -155,7 +167,7 @@ jobs:
   server:
     name: haul ${{ matrix.target }}
     needs: version
-    if: ${{ !failure() && !cancelled() }}
+    if: ${{ !failure() && !cancelled() && !(github.ref_type == 'branch' && startsWith(github.event.head_commit.message, 'Bump version to ')) }}
     strategy:
       fail-fast: false
       matrix:

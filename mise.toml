@@ -11,6 +11,31 @@ arg "[slot]" help="Baseline browser slot (default: bundled_ungoogled_chromium)" 
 '''
 run = 'node scripts/bench/compare.mjs docs/benchmarks/baseline.json "${usage_run_json:?}" "${usage_slot}"'
 
+# CI's Linux checks, in the order of what fails most: run before pushing (the
+# pre-push hook runs it). The desktop crate needs WebKitGTK or Windows, so
+# its own code is left to CI.
+[tasks.check]
+description = "Run CI's Linux checks locally: format, clippy with warnings denied, crates, workflows, and the web UI"
+env = { CARGO_BUILD_WARNINGS = "deny" }
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+cargo fmt --all --check
+jactionlint
+cargo deny --locked check advisories bans sources
+cargo clippy --locked --all-targets
+cd crates/haul-web/ui
+pnpm install --frozen-lockfile --silent
+pnpm check
+pnpm test --silent
+pnpm build --logLevel warn
+if [ -n "$(git status --porcelain -- dist)" ]; then
+  git status --short -- dist
+  echo "ui/dist is out of date: commit the rebuilt dist" >&2
+  exit 1
+fi
+'''
+
 [tasks.bump]
 description = "Bump workspace version in Cargo.toml and refresh Cargo.lock offline"
 usage = 'arg "<version>" help="New version without leading v, e.g. 0.12.12"'
@@ -25,4 +50,33 @@ fi
 sed -i "0,/^version = \".*\"$/s//version = \"$ver\"/" Cargo.toml
 cargo update --workspace --offline
 git diff --stat Cargo.toml Cargo.lock
+'''
+
+# Releases what main holds once its CI passed: bumps the version, pushes the
+# bump and an annotated tag whose message is the release notes. The tag's run
+# of release.yml builds and publishes; the bump commit needs no CI of its own.
+[tasks.release]
+description = "Bump to a version, then push it and its tag with the release notes from a file"
+usage = '''
+arg "<version>" help="New version without leading v, e.g. 0.13.1"
+arg "<notes>" help="Release notes file: first line 'Haul vX.Y.Z', a blank line, then Markdown"
+'''
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+ver="${usage_version:?}"
+notes="${usage_notes:?}"
+[ "$(head -n 1 "$notes")" = "Haul v$ver" ] || { echo "$notes must start with 'Haul v$ver'" >&2; exit 1; }
+[ "$(git branch --show-current)" = main ] || { echo "release from main" >&2; exit 1; }
+[ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "commit or stash changes first" >&2; exit 1; }
+git fetch -q origin main
+[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" ] || { echo "main differs from origin/main" >&2; exit 1; }
+run=$(gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
+[ -n "$run" ] || { echo "no CI run for $(git rev-parse --short HEAD)" >&2; exit 1; }
+gh run watch "$run" --exit-status --interval 20 > /dev/null || { echo "CI failed on $(git rev-parse --short HEAD): gh run view $run" >&2; exit 1; }
+mise run bump "$ver"
+git commit -q -m "Bump version to $ver" Cargo.toml Cargo.lock
+git tag -a --no-sign --cleanup=verbatim -F "$notes" "v$ver"
+git push -q --atomic origin main "v$ver"
+echo "Pushed v$ver: gh run list --workflow release.yml --branch v$ver"
 '''
