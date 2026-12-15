@@ -771,6 +771,10 @@ async fn drive_pass(
     }
 
     let start = Instant::now();
+    let is_headless = !p.force_offscreen && headless();
+    if !is_headless && let Some(pid) = daemon.pid() {
+        taskbar::hide(pid);
+    }
     haul_core::debug::emit(
         "pass",
         json!({
@@ -849,10 +853,9 @@ fn handle_fetch_paused(params: &Value, state_lock: &Mutex<FetchState>) -> FetchA
             if keep_last.is_none() {
                 walk.set_out(now);
             }
-            if !walk.may_leave(now) {
-                true
-            } else if site.as_deref().is_some_and(|s| !walk.may_visit(s))
-                && !hosts::walk_ends_at(&real)
+            if !walk.may_leave(now)
+                || (site.as_deref().is_some_and(|s| !walk.may_visit(s))
+                    && !hosts::walk_ends_at(&real))
             {
                 true
             } else if hosts::walk_ends_at(&real) && !hosts::names_a_file(url) {
@@ -994,7 +997,10 @@ async fn drive_loop(
     let mut pending_download: Option<Download> = None;
     let mut doc_generation = 0u64;
 
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(200),
+        Duration::from_millis(200),
+    );
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {

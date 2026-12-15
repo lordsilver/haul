@@ -289,16 +289,14 @@ impl BrowserDaemon {
             .ok_or_else(|| "Target.createBrowserContext returned no browserContextId".to_string())?
             .to_string();
 
-        let target = match client
-            .call(
-                "Target.createTarget",
-                json!({
-                    "url": "about:blank",
-                    "browserContextId": browser_context_id,
-                }),
-            )
-            .await
-        {
+        let mut target_params = json!({
+            "url": "about:blank",
+            "browserContextId": browser_context_id,
+        });
+        if self.config.kind == EngineKind::Chromium {
+            target_params["background"] = Value::Bool(true);
+        }
+        let target = match client.call("Target.createTarget", target_params).await {
             Ok(t) => t,
             Err(e) => {
                 let _ = client
@@ -824,6 +822,11 @@ async fn spawn_chromium(cfg: &DaemonConfig) -> Result<RunningDaemon, String> {
 
 /// Lightweight loopback HTTP/1.1 `GET /json/version` without pulling in an
 /// extra HTTP client dependency. Returns `(webSocketDebuggerUrl, Browser)`.
+///
+/// Chromium's DevTools HTTP server ignores `Connection: close` and keeps the
+/// socket open after sending `Content-Length` bytes, so reading until EOF
+/// would block until timeout. Read headers first, respect `Content-Length`
+/// when present, and fall back to EOF otherwise.
 async fn fetch_version_info(
     host: &str,
     port: u16,
@@ -841,14 +844,49 @@ async fn fetch_version_info(
             .await
             .map_err(|e| format!("write /json/version: {e}"))?;
         let mut buf = Vec::with_capacity(1024);
-        stream
-            .read_to_end(&mut buf)
-            .await
-            .map_err(|e| format!("read /json/version: {e}"))?;
-        let text = String::from_utf8_lossy(&buf);
-        let (_, body) = text
-            .split_once("\r\n\r\n")
-            .ok_or_else(|| "malformed HTTP response from /json/version".to_string())?;
+        let mut tmp = [0u8; 1024];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: Option<usize> = None;
+        loop {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("read /json/version: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none()
+                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            {
+                let end = pos + 4;
+                header_end = Some(end);
+                let headers = String::from_utf8_lossy(&buf[..pos]);
+                for line in headers.lines().skip(1) {
+                    if let Some((name, val)) = line.split_once(':')
+                        && name.trim().eq_ignore_ascii_case("content-length")
+                        && let Ok(len) = val.trim().parse::<usize>()
+                    {
+                        content_len = Some(len);
+                    }
+                }
+            }
+            if let (Some(end), Some(len)) = (header_end, content_len)
+                && buf.len() >= end + len
+            {
+                break;
+            }
+            if buf.len() > 64 * 1024 {
+                return Err("oversized HTTP response from /json/version".to_string());
+            }
+        }
+        let end =
+            header_end.ok_or_else(|| "malformed HTTP response from /json/version".to_string())?;
+        let body_bytes = match content_len {
+            Some(len) => &buf[end..(end + len).min(buf.len())],
+            None => &buf[end..],
+        };
+        let body = String::from_utf8_lossy(body_bytes);
         let v: Value = serde_json::from_str(body.trim())
             .map_err(|e| format!("parse /json/version JSON: {e}"))?;
         let ws = v
@@ -912,5 +950,39 @@ impl Drop for WinJob {
     fn drop(&mut self) {
         // SAFETY: `self.0` is owned exclusively by this `WinJob` and closed once.
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn fetch_version_info_handles_keep_alive_content_length() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = r#"{"Browser":"Chrome/159.0.0.0","webSocketDebuggerUrl":"ws://127.0.0.1:9222/devtools/browser/abc123"}"#;
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = sock.read(&mut req_buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length:{}\r\nContent-Type:application/json\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            // Intentionally keep socket open (Chromium DevTools ignores Connection: close).
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let (ws, browser) = fetch_version_info("127.0.0.1", port, Duration::from_millis(500))
+            .await
+            .expect("must not time out on keep-alive response");
+        assert_eq!(ws, "ws://127.0.0.1:9222/devtools/browser/abc123");
+        assert_eq!(browser.as_deref(), Some("Chrome/159.0.0.0"));
+        server.abort();
     }
 }

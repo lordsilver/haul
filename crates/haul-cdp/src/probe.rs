@@ -93,13 +93,17 @@ pub async fn query_selector(session: &CdpSession, selector: &str) -> Result<Opti
     query_selector_in(session, root, selector).await
 }
 
-/// Finds all nodes matching `selector` without executing page JS.
-pub async fn query_selector_all(session: &CdpSession, selector: &str) -> Result<Vec<i64>, String> {
-    let root = document_root(session).await?;
+/// Finds all nodes matching `selector` inside `root_node_id` without executing
+/// page JS.
+pub async fn query_selector_all_in(
+    session: &CdpSession,
+    root_node_id: i64,
+    selector: &str,
+) -> Result<Vec<i64>, String> {
     let reply = session
         .call(
             "DOM.querySelectorAll",
-            json!({ "nodeId": root, "selector": selector }),
+            json!({ "nodeId": root_node_id, "selector": selector }),
         )
         .await?;
     Ok(reply
@@ -110,6 +114,12 @@ pub async fn query_selector_all(session: &CdpSession, selector: &str) -> Result<
         .filter_map(Value::as_i64)
         .filter(|&id| id > 0)
         .collect())
+}
+
+/// Finds all nodes matching `selector` without executing page JS.
+pub async fn query_selector_all(session: &CdpSession, selector: &str) -> Result<Vec<i64>, String> {
+    let root = document_root(session).await?;
+    query_selector_all_in(session, root, selector).await
 }
 
 /// Reads a node's HTML attributes via `DOM.getAttributes` (zero JS).
@@ -315,9 +325,14 @@ pub enum CheckboxGateState {
 
 /// Probes for a checkbox reCAPTCHA or hCaptcha gate purely via CDP `DOM.*`
 /// (zero `document.querySelector` calls in page JS).
+///
+/// Calls `DOM.getDocument` once and reuses `root` for every query so Chromium
+/// does not invalidate `widget_id` before querying its inner checkbox node.
 pub async fn checkbox_gate_probe(session: &CdpSession) -> Result<CheckboxGateState, String> {
-    let Some(field_id) = query_selector(
+    let root = document_root(session).await?;
+    let Some(field_id) = query_selector_in(
         session,
+        root,
         "[name=g-recaptcha-response], [name=h-captcha-response]",
     )
     .await?
@@ -327,11 +342,12 @@ pub async fn checkbox_gate_probe(session: &CdpSession) -> Result<CheckboxGateSta
     if !live_value(session, field_id).await?.is_empty() {
         return Ok(CheckboxGateState::NoneOrAnswered);
     }
-    let widget_id = match query_selector(session, ".g-recaptcha, .h-captcha").await? {
+    let widget_id = match query_selector_in(session, root, ".g-recaptcha, .h-captcha").await? {
         Some(id) => id,
         None => {
-            match query_selector(
+            match query_selector_in(
                 session,
+                root,
                 r#"iframe[src*="recaptcha"], iframe[src*="hcaptcha"]"#,
             )
             .await?
@@ -348,8 +364,9 @@ pub async fn checkbox_gate_probe(session: &CdpSession) -> Result<CheckboxGateSta
     if rect.width > 400.0 || rect.height > 400.0 {
         return Ok(CheckboxGateState::Puzzle);
     }
-    let iframes = query_selector_all(
+    let iframes = query_selector_all_in(
         session,
+        root,
         r#"iframe[src*="recaptcha"], iframe[src*="hcaptcha"]"#,
     )
     .await
