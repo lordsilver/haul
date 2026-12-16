@@ -8,6 +8,48 @@
 //! failing, with its reason. A pass Haul stopped (its row went or stopped
 //! waiting, or a person opened the page) is not tried again.
 
+/// Evidence at the final read. No variant implies a host limit or a puzzle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageEnd {
+    Unknown,
+    Waiting,
+    Requested,
+    Rejected,
+    Response,
+    Malformed,
+    Empty,
+    Nested,
+    EventGap,
+}
+
+impl PageEnd {
+    pub fn folder(stage: Option<&str>) -> Self {
+        match stage {
+            Some("waiting") => Self::Waiting,
+            Some("requested") => Self::Requested,
+            Some("rejected") => Self::Rejected,
+            Some("response") => Self::Response,
+            Some("malformed") => Self::Malformed,
+            Some("empty") => Self::Empty,
+            Some("nested") => Self::Nested,
+            _ => Self::Unknown,
+        }
+    }
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Waiting => "No folder request observed",
+            Self::Requested => "Folder request pending",
+            Self::Rejected => "Folder request failed",
+            Self::Response => "Folder response pending decode",
+            Self::Malformed => "Invalid folder response",
+            Self::Empty => "Empty folder listing",
+            Self::Nested => "Folder listing contains only subfolders",
+            Self::Unknown => "Page did not finish loading",
+            Self::EventGap => "Browser event history incomplete",
+        }
+    }
+}
+
 /// How many times a pass that closed by itself is tried again at once in the
 /// same browser, before the other one.
 pub const AGAIN: u32 = 3;

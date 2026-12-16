@@ -249,18 +249,34 @@ impl CookieJar {
         browser_context_id: Option<&str>,
         site: &str,
     ) -> Result<Vec<StoredCookie>, String> {
-        let reply = fetch_context_cookies(client, session, browser_context_id).await?;
+        let (reply, complete) = fetch_context_cookies(client, session, browser_context_id).await?;
         let raw_list = reply
             .get("cookies")
             .and_then(Value::as_array)
             .ok_or_else(|| "cookie capture returned no cookies array".to_string())?;
-        let captured: Vec<StoredCookie> =
-            raw_list.iter().filter_map(StoredCookie::from_cdp).collect();
+        let captured = decode_capture(raw_list)?;
+        // URL-scoped cookies are useful to the current pass, but cannot
+        // establish deletion or replace a complete site snapshot.
+        if !complete {
+            return Ok(captured);
+        }
         let for_site = reconcile_for_site(site, &captured);
         self.save(site, &for_site)
             .map_err(|e| format!("saving cookies for {site}: {e}"))?;
         Ok(captured)
     }
+}
+
+fn decode_capture(raw: &[Value]) -> Result<Vec<StoredCookie>, String> {
+    raw.iter()
+        .map(|cookie| {
+            cookie
+                .get("value")
+                .and_then(Value::as_str)
+                .and_then(|_| StoredCookie::from_cdp(cookie))
+                .ok_or_else(|| "incomplete cookie record".to_string())
+        })
+        .collect()
 }
 
 /// Fetches the complete cookie store for an isolated browser context, trying
@@ -271,7 +287,7 @@ async fn fetch_context_cookies(
     client: &CdpClient,
     session: &CdpSession,
     browser_context_id: Option<&str>,
-) -> Result<Value, String> {
+) -> Result<(Value, bool), String> {
     let mut last_err = None;
     if let Some(bcid) = browser_context_id.filter(|s| !s.is_empty()) {
         match client
@@ -283,7 +299,7 @@ async fn fetch_context_cookies(
             )
             .await
         {
-            Ok(v) if v.get("cookies").and_then(Value::as_array).is_some() => return Ok(v),
+            Ok(v) if v.get("cookies").and_then(Value::as_array).is_some() => return Ok((v, true)),
             Ok(_) => {}
             Err(e) => {
                 if !client.is_connected() {
@@ -302,7 +318,9 @@ async fn fetch_context_cookies(
             .call_timeout(method, json!({}), COOKIE_CAPTURE_TIMEOUT)
             .await
         {
-            Ok(v) if v.get("cookies").and_then(Value::as_array).is_some() => return Ok(v),
+            Ok(v) if v.get("cookies").and_then(Value::as_array).is_some() => {
+                return Ok((v, method != "Network.getCookies"));
+            }
             Ok(_) => {}
             Err(e) => {
                 if !client.is_connected() {
@@ -456,6 +474,15 @@ fn unix_now() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_snapshot_is_not_a_deletion() {
+        assert!(super::decode_capture(&[]).unwrap().is_empty());
+        assert!(
+            super::decode_capture(&[serde_json::json!({"name":"example","domain":"site.example"})])
+                .is_err()
+        );
+    }
 
     #[test]
     fn jar_roundtrips_and_drops_expired_cookies() {

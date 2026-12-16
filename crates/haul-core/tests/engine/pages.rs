@@ -1759,3 +1759,71 @@ async fn a_handed_link_that_fails_immediately_does_not_repass_in_a_loop() {
         "must not immediately launch another pass on the same mirror"
     );
 }
+
+#[tokio::test]
+async fn incomplete_folder_is_local_and_ignores_stale_mirrors() {
+    use haul_core::pass_ends::PageEnd;
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.set_pages_pass(true);
+    engine.set_disabled("gofile.io", false).unwrap();
+    engine.add_text("https://fileguard.cc/vault/held", "");
+    let wrapper = wrapper_settled(&engine, "done").await.wrappers[0]
+        .id
+        .clone();
+    engine.start_wrapper(&wrapper);
+    let s = wait_for(&engine, "folder pass", |s| {
+        s.items
+            .first()
+            .is_some_and(|it| it.status.as_str() == "passing")
+    })
+    .await;
+    let id = &s.items[0].id;
+    engine.page_incomplete(id, "https://gofile.io/d/other", PageEnd::Requested);
+    assert_eq!(engine.snapshot().items[0].status.as_str(), "passing");
+    engine.page_incomplete(id, "https://gofile.io/d/held", PageEnd::Requested);
+    let s = engine.snapshot();
+    assert_eq!(s.items[0].status.as_str(), "waiting");
+    assert!(s.items[0].wait > 0);
+    assert_eq!(s.items[0].error, PageEnd::Requested.reason());
+    assert_eq!(s.counts.need_you, 0);
+    assert!(engine.page_passes("https://gofile.io/d/other"));
+}
+
+#[tokio::test]
+async fn incomplete_lookup_stays_paused_and_does_not_hold_siblings() {
+    use haul_core::{Browsing, pass_ends::PageEnd};
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.set_pages_pass(true);
+    engine.set_disabled("gofile.io", false).unwrap();
+    engine.add_text("https://fileguard.cc/vault/loose-gofile", "");
+    wrapper_settled(&engine, "done").await;
+    wait_for(&engine, "three folder lookups", |s| {
+        s.items.iter().filter(|it| it.looking_up).count() == 3
+    })
+    .await;
+    let idle = Browsing {
+        out_of_sight: &[],
+        with_person: &|_| false,
+        has_page: &|_| false,
+    };
+    let (id, page) = engine.plan_passes(&idle).start.unwrap();
+    assert!(!engine.page_incomplete(&id, &page, PageEnd::Rejected));
+    assert!(!engine.page_incomplete(&id, &page, PageEnd::Requested));
+    let plan = engine.plan_passes(&idle);
+    assert_ne!(plan.start.unwrap().0, id);
+    let delay = plan.recheck_after.unwrap().as_secs();
+    assert!((890..=900).contains(&delay), "retry after {delay}");
+    let s = engine.snapshot();
+    assert_eq!(
+        s.items
+            .iter()
+            .find(|it| it.id == id)
+            .unwrap()
+            .status
+            .as_str(),
+        "paused"
+    );
+    assert_eq!(s.counts.need_you, 0);
+}

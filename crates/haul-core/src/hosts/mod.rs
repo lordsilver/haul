@@ -50,6 +50,7 @@ pub use stand_in::{reach, real, set_stand_in, stand_in};
 pub(crate) use generic::{gate_message, gated_page};
 pub use generic::{is_paste, is_paste_host, keep_shown_text, pasted_links, short_title};
 pub use gofile::{PageAnswer, page_answer};
+pub use headers::page_retry_after;
 pub(crate) use onefichier::look_batch as check_onefichier;
 pub(crate) use vikingfile::{
     BATCH_LIMIT as VIKINGFILE_BATCH_LIMIT, look_batch as check_vikingfile,

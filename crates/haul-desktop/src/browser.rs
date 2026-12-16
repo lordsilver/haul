@@ -180,10 +180,18 @@ impl Browser {
         let app = self.app.clone();
         let host = hosts::host_of(url);
         let wait = SHOW_AFTER + hosts::page_takes(url);
+        let page = url.to_string();
         let (engine, id) = (self.engine.clone(), id.to_string());
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(wait).await;
             if let Some(window) = app.get_webview_window(&label) {
+                if hosts::site_of(&page) == "gofile.io" {
+                    if off_screen(&window) {
+                        engine.page_incomplete(&id, &page, haul_core::pass_ends::PageEnd::Unknown);
+                        let _ = window.close();
+                    }
+                    return;
+                }
                 tracing::info!("{host} wants a person for its check");
                 if engine.page_wants_person(&id) {
                     if chromium::headless() {
@@ -230,14 +238,30 @@ impl Browser {
             all: Arc<Mutex<HashMap<String, PassSlot>>>,
             ended: Arc<tokio::sync::Notify>,
             id: String,
+            owner: chromium::Handle,
+        }
+        impl PassEntry {
+            fn current(&self) -> bool {
+                passes(&self.all)
+                    .get(&self.id)
+                    .is_some_and(|s| Arc::ptr_eq(&s.handle.stop, &self.owner.stop))
+            }
         }
         impl Drop for PassEntry {
             fn drop(&mut self) {
-                passes(&self.all).remove(&self.id);
+                let mut all = passes(&self.all);
+                if all
+                    .get(&self.id)
+                    .is_some_and(|s| Arc::ptr_eq(&s.handle.stop, &self.owner.stop))
+                {
+                    all.remove(&self.id);
+                }
+                drop(all);
                 self.ended.notify_one();
             }
         }
         let entry = PassEntry {
+            owner: handle.clone(),
             all: self.passes.clone(),
             ended: self.pass_ended.clone(),
             id: id.to_string(),
@@ -256,7 +280,10 @@ impl Browser {
             // keeps those to hosts it knows, which ends the pass.
             let lists = engine.page_lists(&id, &url);
             let take = |s: &chromium::Shown| {
-                engine.page_listed(&id, &s.links, &s.text, &s.downloads, s.title.as_deref()) > 0
+                entry.current()
+                    && !handle.stop.load(std::sync::atomic::Ordering::Relaxed)
+                    && engine.page_listed(&id, &s.links, &s.text, &s.downloads, s.title.as_deref())
+                        > 0
             };
             let names: Vec<&'static str> = browsers.iter().map(|b| b.name).collect();
             // The engine knows the page by its link; the browser goes to
@@ -324,7 +351,14 @@ impl Browser {
                 }
                 break outcome;
             };
-            drop(entry);
+            if !entry.current() || abandoned.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if handle.stop.load(std::sync::atomic::Ordering::Relaxed)
+                && !matches!(outcome, Ended::Stopped)
+            {
+                return;
+            }
             match outcome {
                 Ended::Page(chromium::Outcome::Files { files, agent, page }) => {
                     let said = PageSaid::Files {
@@ -339,6 +373,19 @@ impl Browser {
                     tell_engine(&app, &engine, &id, &url, PageSaid::Gone(reason));
                 }
                 Ended::Page(chromium::Outcome::Failed(reason)) => engine.page_failed(&id, &reason),
+                Ended::Page(chromium::Outcome::Incomplete(end)) => {
+                    if engine.page_incomplete(&id, &url, end) && first_ask_in_a_while(&host) {
+                        crate::notify_waiting(
+                            &app,
+                            std::slice::from_ref(&id),
+                            &format!("{host} did not finish loading"),
+                            "Open the page in Haul to continue.",
+                        );
+                    }
+                }
+                Ended::Page(chromium::Outcome::NoDirectFiles(end)) => {
+                    engine.page_later(&id, &url, end.reason(), None)
+                }
                 Ended::Page(chromium::Outcome::Later { reason, seconds }) => {
                     tell_engine(
                         &app,
@@ -1076,7 +1123,10 @@ fn said(url: &Url, nonce: Option<&str>) -> Option<Said> {
                 hosts::PageAnswer::Gone(reason) => Said::Gone(reason),
                 hosts::PageAnswer::Later { reason, seconds } => Said::Later {
                     reason,
-                    seconds: Some(seconds),
+                    seconds: Some(hosts::page_retry_after(
+                        pair("retryAfter").as_deref(),
+                        seconds,
+                    )),
                 },
                 // Failed for now: the page is tried again later.
                 hosts::PageAnswer::Failed(reason) => Said::Later {

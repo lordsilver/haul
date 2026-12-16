@@ -180,10 +180,20 @@ pub enum FetchAction {
 }
 
 struct SessionEntry {
+    dropped: Arc<AtomicU64>,
     tx: mpsc::Sender<CdpEvent>,
     interest: EventInterest,
 }
 
+struct PendingCall<'a>(&'a Mutex<PendingMap>, u64);
+impl Drop for PendingCall<'_> {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.1);
+    }
+}
 type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
 type SessionMap = HashMap<String, SessionEntry>;
 type FetchHandler = Arc<dyn Fn(&Value) -> FetchAction + Send + Sync>;
@@ -529,29 +539,18 @@ impl CdpClient {
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, tx);
 
+        let _pending = PendingCall(&self.inner.pending, id);
         if self.inner.tx.send(msg.to_string()).is_err() {
-            self.inner
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
             return Err("CDP writer closed".into());
         }
 
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err("CDP connection closed".into()),
-            Err(_) => {
-                self.inner
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&id);
-                Err(format!(
-                    "CDP timeout after {}s on {method}",
-                    timeout.as_secs()
-                ))
-            }
+            Err(_) => Err(format!(
+                "CDP timeout after {}s on {method}",
+                timeout.as_secs()
+            )),
         }
     }
 
@@ -582,6 +581,7 @@ impl CdpClient {
             .ok_or_else(|| "Target.attachToTarget returned no sessionId".to_string())?
             .to_string();
         let (tx, rx) = mpsc::channel(SESSION_EVENT_CAPACITY);
+        let dropped = Arc::new(AtomicU64::new(0));
         self.inner
             .sessions
             .lock()
@@ -589,6 +589,7 @@ impl CdpClient {
             .insert(
                 session_id.clone(),
                 SessionEntry {
+                    dropped: dropped.clone(),
                     tx,
                     interest: EventInterest::All,
                 },
@@ -617,6 +618,7 @@ impl CdpClient {
             browser_context_id: browser_context_id.map(str::to_string),
             isolated_world: None,
             events: rx,
+            dropped,
         })
     }
 
@@ -856,15 +858,17 @@ fn handle_incoming_message(inner: &Inner, value: Value) {
         sessions
             .get(&sid)
             .filter(|entry| entry.interest.accepts(method))
-            .map(|entry| entry.tx.clone())
+            .map(|entry| (entry.tx.clone(), entry.dropped.clone()))
     };
-    if let Some(tx) = target {
+    if let Some((tx, dropped)) = target {
         let event = CdpEvent {
             method: method.to_string(),
             params,
             session_id,
         };
-        let _ = tx.try_send(event);
+        if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(event) {
+            dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -1042,6 +1046,7 @@ pub struct CdpSession {
     browser_context_id: Option<String>,
     isolated_world: Option<i64>,
     events: mpsc::Receiver<CdpEvent>,
+    dropped: Arc<AtomicU64>,
 }
 
 impl CdpSession {
@@ -1189,7 +1194,8 @@ impl CdpSession {
                 )
                 .await
             {
-                Ok(answer) => return Ok(answer["result"]["value"].clone()),
+                Ok(answer) if answer.get("exceptionDetails").is_some()=>return Err("isolated evaluation threw an exception".into()),
+Ok(answer) => return answer["result"].get("value").cloned().ok_or_else(||"isolated evaluation returned no value".into()),
                 Err(e) => {
                     self.isolated_world = None;
                     failed = e;
@@ -1202,6 +1208,11 @@ impl CdpSession {
     /// Invalidates any cached isolated execution world (e.g. on main-frame navigation).
     pub fn reset_isolated_world(&mut self) {
         self.isolated_world = None;
+    }
+
+    /// A gap invalidates conclusions based on absence of events.
+    pub fn dropped_events(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Non-blocking poll for the next buffered event on this session.
@@ -1285,6 +1296,15 @@ mod tests {
         });
 
         let client = CdpClient::connect(&format!("ws://{addr}")).await.unwrap();
+        {
+            let mut call = Box::pin(client.call("Test.neverReplies", serde_json::json!({})));
+            assert!(matches!(
+                futures_util::poll!(&mut call),
+                std::task::Poll::Pending
+            ));
+            assert_eq!(client.inner.pending.lock().unwrap().len(), 1);
+        }
+        assert!(client.inner.pending.lock().unwrap().is_empty());
         let weak = Arc::downgrade(&client.inner);
         assert_eq!(
             weak.strong_count(),

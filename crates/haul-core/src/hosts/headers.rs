@@ -133,6 +133,11 @@ pub(crate) async fn read_text_bounded(
 /// at 24h.
 pub(crate) fn retry_after(headers: &HeaderMap, default: u64) -> u64 {
     let raw = headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok());
+    page_retry_after(raw, default)
+}
+
+/// Parse a browser-observed Retry-After with the same cap as HTTP requests.
+pub fn page_retry_after(raw: Option<&str>, default: u64) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
         .or_else(|| raw.and_then(http_date_seconds))
         .unwrap_or(default)

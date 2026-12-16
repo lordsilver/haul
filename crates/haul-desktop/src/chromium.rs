@@ -191,6 +191,8 @@ pub struct File {
 
 #[derive(Debug)]
 pub enum Outcome {
+    Incomplete(haul_core::pass_ends::PageEnd),
+    NoDirectFiles(haul_core::pass_ends::PageEnd),
     Files {
         files: Vec<File>,
         agent: Option<String>,
@@ -327,7 +329,15 @@ fn daemon_profile_dir(root: &Path, exe: &Path, is_headless: bool) -> PathBuf {
         .unwrap_or("chromium");
     let safe_stem = haul_core::paths::safe(stem).to_ascii_lowercase();
     let mode = if is_headless { "headless" } else { "offscreen" };
-    root.join(format!("daemon-{safe_stem}-{mode}"))
+    // Stable path discriminator even when two installations share a stem.
+    let identity = exe
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x100000001b3)
+        });
+    root.join(format!("daemon-{safe_stem}-{identity:016x}-{mode}"))
 }
 
 /// Tries passing `p` via the shared Obscura stealth daemon when supported and
@@ -574,6 +584,8 @@ fn emit_end(
         Ok(Outcome::Files { files, .. }) => {
             json!({ "files": files.iter().map(|f| &f.url).collect::<Vec<_>>() })
         }
+        Ok(Outcome::Incomplete(end)) => json!({"incomplete":end.reason()}),
+        Ok(Outcome::NoDirectFiles(end)) => json!({"no_direct_files":end.reason()}),
         Ok(Outcome::Gone(why)) => json!({ "gone": why }),
         Ok(Outcome::Failed(why)) => json!({ "failed": why }),
         Ok(Outcome::Later { reason, seconds }) => {
@@ -760,15 +772,24 @@ async fn drive_pass(
         tracing::warn!("the browser will not report downloads: {e}");
     }
 
-    if let Err(e) = pass_ctx
+    let navigation = pass_ctx
         .session()
         .call_timeout(
             "Page.navigate",
             json!({ "url": p.url }),
             Duration::from_secs(30),
         )
-        .await
-    {
+        .await;
+    if let Err(e) = navigation.and_then(|reply| {
+        if reply["isDownload"].as_bool() != Some(true)
+            && let Some(reason) = reply["errorText"]
+                .as_str()
+                .filter(|s| !s.is_empty() && *s != "net::ERR_ABORTED")
+        {
+            return Err(format!("Page.navigate: {reason}"));
+        }
+        Ok(())
+    }) {
         let error = if e.contains("CDP timeout") {
             "DevTools: no answer to Page.navigate".to_string()
         } else {
@@ -858,9 +879,8 @@ fn handle_fetch_paused(params: &Value, state_lock: &Mutex<FetchState>) -> FetchA
             if keep_last.is_none() {
                 walk.set_out(now);
             }
-            if !walk.may_leave(now)
-                || (site.as_deref().is_some_and(|s| !walk.may_visit(s))
-                    && !hosts::walk_ends_at(&real))
+            if (site.as_deref().is_some_and(|s| !walk.may_visit(s)) && !hosts::walk_ends_at(&real))
+                || !walk.may_leave(now)
             {
                 true
             } else if hosts::walk_ends_at(&real) && !hosts::names_a_file(url) {
@@ -1004,6 +1024,7 @@ async fn drive_loop(
     let mut doc_generation = 0u64;
     let mut last_turn_gen = 0u64;
     let mut idle_turns = 0u32;
+    let mut next_poll = start + Duration::from_millis(200);
 
     const MAX_EVENTS_PER_TURN: usize = 64;
     const TARGET_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
@@ -1025,6 +1046,13 @@ async fn drive_loop(
         };
 
         // Wait reactively for CDP events, stop notifications, debug asks, or the next poll.
+        let limit = if p.walk {
+            Walker::LONGEST
+        } else {
+            p.show_after + cut.takes()
+        };
+        let deadline = start + limit;
+        let wake = next_poll.min(deadline);
         let mut run_turn = false;
         tokio::select! {
             biased;
@@ -1067,7 +1095,7 @@ async fn drive_loop(
                     .await;
                 }
             }
-            () = tokio::time::sleep(poll_delay) => {
+            () = tokio::time::sleep_until(wake.into()) => {
                 for _ in 0..MAX_EVENTS_PER_TURN {
                     if p.handle.stop.load(Ordering::Relaxed) {
                         return Ok(Outcome::Closed(Closed::Stopped));
@@ -1089,13 +1117,14 @@ async fn drive_loop(
             }
         }
 
-        if !run_turn {
+        if !run_turn && Instant::now() < wake {
             continue;
         }
         if p.handle.stop.load(Ordering::Relaxed) {
             return Ok(Outcome::Closed(Closed::Stopped));
         }
 
+        next_poll = Instant::now() + poll_delay;
         if doc_generation != last_turn_gen {
             last_turn_gen = doc_generation;
             idle_turns = 0;
@@ -1132,155 +1161,177 @@ async fn drive_loop(
             });
         }
 
-        // Close popup tabs opened inside THIS pass's BrowserContext only; uses
-        // the daemon-wide target registry (zero per-pass Target.getTargets
-        // polling) with periodic single-flight reconciliation.
-        let Ok((own_pages, at)) = pass_ctx
-            .client()
-            .context_pages_fresh(bcid, target_id, TARGET_RECONCILE_INTERVAL)
-            .await
-        else {
-            return Ok(Outcome::Closed(Closed::NoDevTools(daemon_process(daemon))));
-        };
-        if !own_pages.iter().any(|t| t == target_id) {
-            return Ok(Outcome::Closed(Closed::PageGone(daemon_process(daemon))));
-        }
-        let mut popped = false;
-        for other in own_pages.iter().filter(|t| t.as_str() != target_id) {
-            popped = true;
-            pass_ctx.client().unregister_target(other);
-            let _ = pass_ctx
+        let gap = pass_ctx.session().dropped_events();
+        if gap == 0 && Instant::now() < deadline {
+            // Close popup tabs opened inside THIS pass's BrowserContext only; uses
+            // the daemon-wide target registry (zero per-pass Target.getTargets
+            // polling) with periodic single-flight reconciliation.
+            let Ok((own_pages, at)) = pass_ctx
                 .client()
-                .call("Target.closeTarget", json!({ "targetId": other }))
-                .await;
-        }
-        if popped || cur_refused != refused {
-            idle_turns = 0;
-        }
-        if (popped || cur_refused != refused)
-            && let Some(ad) = presser.left(Instant::now())
-        {
-            haul_core::debug::emit(
-                "pass",
-                json!({ "event": "ad_button", "id": p.item, "url": p.url, "button": ad }),
-            );
-        }
-        refused = cur_refused;
-
-        if p.hand_clearance
-            && let Some(cookies) = clearance(pass_ctx.session(), p.url).await
-        {
-            let agent = probe::user_agent(pass_ctx.session()).await;
-            return Ok(Outcome::Cleared { cookies, agent });
-        }
-
-        // Off-site redirect recovery on non-walk passes.
-        if !p.walk {
-            let home = {
-                let st = haul_core::lock::held(fetch_state);
-                st.keep
-                    .as_ref()
-                    .map(|k| k.site.clone().unwrap_or_else(|| hosts::site_of(p.url)))
+                .context_pages_fresh(bcid, target_id, TARGET_RECONCILE_INTERVAL)
+                .await
+            else {
+                return Ok(Outcome::Closed(Closed::NoDevTools(daemon_process(daemon))));
             };
-            if let Some(home) = home {
-                let href = match at {
-                    Some(u) => Some(u),
-                    None => probe::current_url(pass_ctx.session()).await.ok(),
+            if !own_pages.iter().any(|t| t == target_id) {
+                return Ok(Outcome::Closed(Closed::PageGone(daemon_process(daemon))));
+            }
+            let mut popped = false;
+            for other in own_pages.iter().filter(|t| t.as_str() != target_id) {
+                popped = true;
+                pass_ctx.client().unregister_target(other);
+                let _ = pass_ctx
+                    .client()
+                    .call("Target.closeTarget", json!({ "targetId": other }))
+                    .await;
+            }
+            if popped || cur_refused != refused {
+                idle_turns = 0;
+            }
+            if (popped || cur_refused != refused)
+                && let Some(ad) = presser.left(Instant::now())
+            {
+                haul_core::debug::emit(
+                    "pass",
+                    json!({ "event": "ad_button", "id": p.item, "url": p.url, "button": ad }),
+                );
+            }
+            refused = cur_refused;
+
+            if p.hand_clearance
+                && let Some(cookies) = clearance(pass_ctx.session(), p.url).await
+            {
+                let agent = probe::user_agent(pass_ctx.session()).await;
+                return Ok(Outcome::Cleared { cookies, agent });
+            }
+
+            // Off-site redirect recovery on non-walk passes.
+            if !p.walk {
+                let home = {
+                    let st = haul_core::lock::held(fetch_state);
+                    st.keep
+                        .as_ref()
+                        .map(|k| k.site.clone().unwrap_or_else(|| hosts::site_of(p.url)))
                 };
-                if let Some(href) = href
-                    && href.starts_with("http")
-                    && hosts::site_of(&href) != home
-                    && !hosts::names_a_file(&href)
-                {
-                    sent_back += 1;
-                    haul_core::debug::emit(
-                        "pass",
-                        json!({ "event": "sent back", "id": p.item, "url": href, "times": sent_back }),
-                    );
-                    if sent_back <= SEND_BACK_AT_MOST {
-                        let _ = pass_ctx
-                            .session()
-                            .call("Page.navigate", json!({ "url": p.url }))
-                            .await;
-                        continue;
+                if let Some(home) = home {
+                    let href = match at {
+                        Some(u) => Some(u),
+                        None => probe::current_url(pass_ctx.session()).await.ok(),
+                    };
+                    if let Some(href) = href
+                        && href.starts_with("http")
+                        && hosts::site_of(&href) != home
+                        && !hosts::names_a_file(&href)
+                    {
+                        sent_back += 1;
+                        haul_core::debug::emit(
+                            "pass",
+                            json!({ "event": "sent back", "id": p.item, "url": href, "times": sent_back }),
+                        );
+                        if sent_back <= SEND_BACK_AT_MOST {
+                            let _ = pass_ctx
+                                .session()
+                                .call("Page.navigate", json!({ "url": p.url }))
+                                .await;
+                            continue;
+                        }
                     }
                 }
             }
-        }
 
-        // Check-quiet: while an interstitial browser check ("Just a moment...")
-        // is active, avoid probing DOM steps or widgets.
-        let interstitial = probe::is_interstitial_check(pass_ctx.session())
-            .await
-            .unwrap_or(false);
+            // Check-quiet: while an interstitial browser check ("Just a moment...")
+            // is active, avoid probing DOM steps or widgets.
+            let interstitial = probe::is_interstitial_check(pass_ctx.session())
+                .await
+                .unwrap_or(false);
 
-        if !interstitial
-            && checkbox_gate(pass_ctx.session(), p, &mut gate, doc_generation).await
-                == GateStep::Puzzle
-        {
-            let mut seen = look(pass_ctx.session_mut()).await;
-            seen.puzzle = true;
-            return Ok(Outcome::WantsPerson(seen));
-        }
-
-        if !interstitial && let Some(did) = cut.step(pass_ctx.session(), &heard).await {
-            let mut signal =
-                json!({ "event": "gate", "id": p.item, "url": p.url, "gate": "CutCaptcha" });
-            if let (Value::Object(signal), Value::Object(did)) = (&mut signal, did) {
-                signal.extend(did);
+            if Instant::now() < deadline
+                && !interstitial
+                && checkbox_gate(pass_ctx.session(), p, &mut gate, doc_generation).await
+                    == GateStep::Puzzle
+            {
+                let mut seen = look(pass_ctx.session_mut()).await;
+                seen.puzzle = true;
+                return Ok(Outcome::WantsPerson(seen));
             }
-            haul_core::debug::emit("pass", signal);
-        }
 
-        let limit = if p.walk {
-            Walker::LONGEST
-        } else {
-            p.show_after + cut.takes()
-        };
-        if start.elapsed() >= limit {
-            return Ok(Outcome::WantsPerson(look(pass_ctx.session_mut()).await));
-        }
+            if Instant::now() < deadline
+                && !interstitial
+                && let Some(did) = cut.step(pass_ctx.session(), &heard).await
+            {
+                let mut signal =
+                    json!({ "event": "gate", "id": p.item, "url": p.url, "gate": "CutCaptcha" });
+                if let (Value::Object(signal), Value::Object(did)) = (&mut signal, did) {
+                    signal.extend(did);
+                }
+                haul_core::debug::emit("pass", signal);
+            }
 
-        if !interstitial
-            && p.walk
-            && !cut.waits()
-            && let Some(over) = walk(pass_ctx.session_mut(), fetch_state, &mut walk_phase, p).await
-        {
-            return Ok(over);
-        }
+            if Instant::now() < deadline
+                && !interstitial
+                && p.walk
+                && !cut.waits()
+                && let Some(over) =
+                    walk(pass_ctx.session_mut(), fetch_state, &mut walk_phase, p).await
+            {
+                return Ok(over);
+            }
 
-        if !interstitial
-            && let Some(after) = p.press_download_after
-            && start.elapsed() >= after
-            && !cut.waits()
-            && let Some(text) = press_download(pass_ctx.session_mut(), p.url, &mut presser).await
-        {
-            idle_turns = 0;
-            last_pressed = Some(text.clone());
-            haul_core::debug::emit(
-                "pass",
-                json!({ "event": "press", "id": p.item, "url": p.url, "button": text }),
+            if Instant::now() < deadline
+                && !interstitial
+                && let Some(after) = p.press_download_after
+                && start.elapsed() >= after
+                && !cut.waits()
+                && let Some(text) =
+                    press_download(pass_ctx.session_mut(), p.url, &mut presser).await
+            {
+                idle_turns = 0;
+                last_pressed = Some(text.clone());
+                haul_core::debug::emit(
+                    "pass",
+                    json!({ "event": "press", "id": p.item, "url": p.url, "button": text }),
+                );
+            }
+        }
+        let final_read = gap > 0 || Instant::now() >= deadline;
+        let expression =
+            "JSON.stringify(window.__haulHandoff || {folderStage:window.__haulFolderStage})";
+        let answer = pass_ctx
+            .session()
+            .call_timeout(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true }),
+                Duration::from_secs(1),
+            )
+            .await;
+        if p.handle.stop.load(Ordering::Relaxed) {
+            return Ok(Outcome::Closed(Closed::Stopped));
+        }
+        let sent = answer
+            .ok()
+            .and_then(|a| serde_json::from_str::<Value>(a["result"]["value"].as_str()?).ok())
+            .unwrap_or_default();
+        if final_read {
+            tracing::debug!(
+                generation = doc_generation,
+                observed = !sent.is_null(),
+                "final handoff read"
             );
         }
-
-        let answer = match pass_ctx
-            .session()
-            .call(
-                "Runtime.evaluate",
-                json!({ "expression": "JSON.stringify(window.__haulHandoff || null)", "returnByValue": true }),
-            )
-            .await
+        if sent.is_null()
+            || sent
+                .as_object()
+                .is_some_and(|o| o.is_empty() || o.contains_key("folderStage"))
         {
-            Ok(answer) => answer,
-            Err(_) => continue,
-        };
-        let Some(sent) = answer["result"]["value"]
-            .as_str()
-            .and_then(|v| serde_json::from_str::<Value>(v).ok())
-            .filter(|v| !v.is_null())
-        else {
-            continue;
-        };
+            if !final_read {
+                continue;
+            }
+            return Ok(expired_pass(
+                p.url,
+                &sent,
+                pass_ctx.session().dropped_events(),
+            ));
+        }
         if haul_core::lock::held(&p.handle.info)["page_said"] != sent {
             p.handle.note("page_said", sent.clone());
             haul_core::debug::emit(
@@ -1295,7 +1346,10 @@ async fn drive_loop(
                 hosts::PageAnswer::Gone(reason) => Outcome::Gone(reason),
                 hosts::PageAnswer::Later { reason, seconds } => Outcome::Later {
                     reason,
-                    seconds: Some(seconds),
+                    seconds: Some(hosts::page_retry_after(
+                        sent["answered"]["retryAfter"].as_str(),
+                        seconds,
+                    )),
                 },
                 hosts::PageAnswer::Failed(reason) => Outcome::Failed(reason),
             });
@@ -1333,7 +1387,10 @@ async fn drive_loop(
                     return Ok(Outcome::Listed);
                 }
             }
-            if p.ends_settled && sent["settled"].as_bool() == Some(true) {
+            if pass_ctx.session().dropped_events() == 0
+                && p.ends_settled
+                && sent["settled"].as_bool() == Some(true)
+            {
                 if hosts::is_paste(p.url)
                     && let Some(text) = sent["text"].as_str()
                 {
@@ -1341,6 +1398,13 @@ async fn drive_loop(
                     hosts::keep_shown_text(&hosts::real(p.url), text, length);
                 }
                 return Ok(Outcome::Settled);
+            }
+            if final_read {
+                return Ok(expired_pass(
+                    p.url,
+                    &sent,
+                    pass_ctx.session().dropped_events(),
+                ));
             }
             continue;
         }
@@ -1370,6 +1434,30 @@ async fn drive_loop(
                 .map(str::to_string);
             return Ok(Outcome::Files { files, agent, page });
         }
+        if final_read {
+            return Ok(expired_pass(
+                p.url,
+                &sent,
+                pass_ctx.session().dropped_events(),
+            ));
+        }
+    }
+}
+
+fn expired_pass(url: &str, sent: &Value, gap: u64) -> Outcome {
+    use haul_core::pass_ends::PageEnd;
+    if gap > 0 {
+        tracing::warn!(gap, "browser event history incomplete");
+        return Outcome::Incomplete(PageEnd::EventGap);
+    }
+    let end = if hosts::site_of(&hosts::real(url)) == "gofile.io" {
+        PageEnd::folder(sent["folderStage"].as_str())
+    } else {
+        PageEnd::Unknown
+    };
+    match end {
+        PageEnd::Empty | PageEnd::Nested => Outcome::NoDirectFiles(end),
+        _ => Outcome::Incomplete(end),
     }
 }
 
@@ -1997,7 +2085,7 @@ async fn walk(
     let (phase, decision) = {
         let mut st = haul_core::lock::held(fetch_state);
         let walker = st.walk.as_mut()?;
-        let next = walker.next(&address, &steps, waits, Instant::now());
+        let next = walker.propose(&address, &steps, waits, Instant::now());
         let phase = match next {
             Next::Wait if waits => "captcha",
             Next::Wait if steps.is_empty() => "no_step",
@@ -2061,9 +2149,6 @@ async fn walk(
                     json!({ "said": at["blocked"], "button": answer["text"] }),
                 );
                 let _ = probe::click_at(session, x, y).await;
-                if let Some(ref mut w) = haul_core::lock::held(fetch_state).walk {
-                    w.not_pressed(&step);
-                }
                 return None;
             }
             if at["blocked"].is_string() {
@@ -2071,12 +2156,28 @@ async fn walk(
                 return None;
             }
             let (Some(x), Some(y)) = (at["x"].as_f64(), at["y"].as_f64()) else {
-                if let Some(ref mut w) = haul_core::lock::held(fetch_state).walk {
-                    w.not_pressed(&step);
-                }
                 return None;
             };
-            probe::click_at(session, x, y).await.ok()?;
+            let ack = probe::click_at_checked(session, x, y, || {
+                if p.handle.stop.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let mut state = haul_core::lock::held(fetch_state);
+                state
+                    .walk
+                    .as_mut()
+                    .is_some_and(|w| w.begin_dispatch(&step, Instant::now()))
+            })
+            .await
+            .is_ok();
+            if !haul_core::lock::held(fetch_state)
+                .walk
+                .as_mut()?
+                .finish_dispatch(&step, ack)
+            {
+                emit("delivery_unknown", json!({}));
+                return None;
+            }
             emit("press", json!({ "button": step.text, "leads": step.leads }));
             None
         }
@@ -2121,6 +2222,36 @@ async fn look(session: &mut CdpSession) -> Look {
 #[cfg(test)]
 mod download_tests {
     use super::*;
+
+    #[test]
+    fn separate_installations_do_not_share_profiles() {
+        let profile = |exe: &str| {
+            super::daemon_profile_dir(
+                std::path::Path::new("root"),
+                std::path::Path::new(exe),
+                true,
+            )
+        };
+        assert_ne!(profile("one/browser.exe"), profile("two/browser.exe"));
+    }
+    #[test]
+    fn incomplete_history_cannot_confirm_an_empty_folder() {
+        use haul_core::pass_ends::PageEnd;
+        let url = "https://gofile.io/d/abc123";
+        let sent = serde_json::json!({"folderStage":"empty"});
+        assert!(matches!(
+            super::expired_pass(url, &sent, 1),
+            super::Outcome::Incomplete(PageEnd::EventGap)
+        ));
+        assert!(matches!(
+            super::expired_pass(url, &sent, 0),
+            super::Outcome::NoDirectFiles(PageEnd::Empty)
+        ));
+        assert!(matches!(
+            super::expired_pass(url, &serde_json::Value::Null, 0),
+            super::Outcome::Incomplete(PageEnd::Unknown)
+        ));
+    }
 
     #[test]
     fn a_file_the_browser_reports_is_read_from_its_event() {

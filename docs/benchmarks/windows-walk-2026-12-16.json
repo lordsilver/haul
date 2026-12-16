@@ -1,0 +1,236 @@
+{
+  "base_s": 0.5,
+  "browser": "Edge",
+  "elapsed_s": 28,
+  "partial": false,
+  "passed": 31,
+  "scenarios": [
+    {
+      "id": "walk-001",
+      "name": "a listing delivered in batches beside a sponsored file address",
+      "over_s": 0,
+      "took_s": 1.5,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-002",
+      "name": "a listing delivered in batches with a stale busy flag",
+      "over_s": 2.5999999046325684,
+      "took_s": 3.0999999046325684,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-003",
+      "name": "four successive buttons on the same page",
+      "over_s": 1.600000023841858,
+      "took_s": 2.0999999046325684,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-004",
+      "name": "two sites, a press each",
+      "over_s": 0.20000000298023224,
+      "took_s": 0.699999988079071,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-005",
+      "name": "an ad's layer over the button, and a pop-under on every click",
+      "over_s": 0.30000001192092896,
+      "took_s": 0.800000011920929,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-006",
+      "name": "a cookie dialog that swallows clicks outside it",
+      "over_s": 0,
+      "took_s": 0.5,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-007",
+      "name": "countdowns, and a step at the foot of a long page",
+      "over_s": 1.7000000476837158,
+      "took_s": 10.199999809265137,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-008",
+      "name": "a countdown that ends with a link scrolling down to Get Link",
+      "over_s": 4.099999904632568,
+      "took_s": 9.600000381469727,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-009",
+      "name": "a step whose script loads late, in a link around a block",
+      "over_s": 1.100000023841858,
+      "took_s": 6.5,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-010",
+      "name": "a captcha on a separate form leaves the download available",
+      "over_s": 0,
+      "took_s": 0.10000000149011612,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-011",
+      "name": "a captcha on a separate form cannot free the protected download",
+      "over_s": 0,
+      "took_s": 2.200000047683716,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-012",
+      "name": "a published link stays readable beside an unrelated captcha",
+      "over_s": 0,
+      "took_s": 0.20000000298023224,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-013",
+      "name": "a page-wide captcha still waits before downloading a file",
+      "over_s": 0,
+      "took_s": 2.299999952316284,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-014",
+      "name": "a checkbox widget pressed once frees the download",
+      "over_s": 0,
+      "took_s": 1.2000000476837158,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-015",
+      "name": "a checkbox that opens a puzzle stops for a person",
+      "over_s": 0,
+      "took_s": 0.30000001192092896,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-016",
+      "name": "a press that lands on an advertiser's article stops there",
+      "over_s": 12.199999809265137,
+      "took_s": 13.600000381469727,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-017",
+      "name": "a captcha that answers itself, needed by the next page",
+      "over_s": 0,
+      "took_s": 3.200000047683716,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-018",
+      "name": "a captcha that stalls until its page is loaded again",
+      "over_s": 19.899999618530273,
+      "took_s": 21.399999618530273,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-019",
+      "name": "an ad that sends the tab away during a countdown",
+      "over_s": 0,
+      "took_s": 21.200000762939453,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-020",
+      "name": "an article's own links that read like steps",
+      "over_s": 0,
+      "took_s": 6.099999904632568,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-021",
+      "name": "an advert's dialog that freezes the page",
+      "over_s": 0,
+      "took_s": 0.10000000149011612,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-022",
+      "name": "steps in other languages",
+      "over_s": 0.800000011920929,
+      "took_s": 1.2000000476837158,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-023",
+      "name": "a mirror index whose list opens in a new tab, from a release",
+      "over_s": 0,
+      "took_s": 0.20000000298023224,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-024",
+      "name": "a mirror index whose list opens in a new tab, added on its own",
+      "over_s": 0,
+      "took_s": 0.4000000059604645,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-025",
+      "name": "a last page that links where it leads",
+      "over_s": 0,
+      "took_s": 0.10000000149011612,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-026",
+      "name": "a file's page on a host Haul has no code for",
+      "over_s": 0,
+      "took_s": 3.200000047683716,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-027",
+      "name": "a checkbox under an advert's frame, then a jigsaw",
+      "over_s": 8,
+      "took_s": 14.399999618530273,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-028",
+      "name": "a step that is only a picture",
+      "over_s": 0,
+      "took_s": 0.10000000149011612,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-029",
+      "name": "a picture ad beside a download opening a new tab",
+      "over_s": 0,
+      "took_s": 0.10000000149011612,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-030",
+      "name": "a download section populated after page load",
+      "over_s": 0.30000001192092896,
+      "took_s": 0.699999988079071,
+      "verdict": "ok"
+    },
+    {
+      "id": "walk-031",
+      "name": "a check page that starts over when its fields are looked up",
+      "over_s": 0,
+      "took_s": 3.0999999046325684,
+      "verdict": "ok"
+    }
+  ],
+  "total": 31,
+  "walk_overhead_s": 52.70000076293945,
+  "base_sha": "9ff3ccf1455cdb5c16d529a074a05fc853749b54",
+  "candidate": "uncommitted working tree",
+  "platform": "Windows x86_64",
+  "profile": "debug",
+  "browser_version": "159.0.4402.55",
+  "browser_exe_sha256": "16A60FD58DC3AF1437ACD28130F0B14E5BDEFFB270AB2BEBF2BE5B40CDF7FF43",
+  "fixture_manifest": "scripts/bench/walk-manifest.json",
+  "runs": 1
+}

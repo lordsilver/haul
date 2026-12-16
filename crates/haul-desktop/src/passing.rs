@@ -56,7 +56,7 @@ pub fn spawn(engine: Engine, browser: Arc<Browser>) {
                         if changed.is_err() { return; }
                         false
                     }
-                    () = tokio::time::sleep(Duration::from_secs(5)) => true,
+                    () = tokio::time::sleep(plan.recheck_after.unwrap_or(Duration::from_secs(5)).min(Duration::from_secs(5))) => true,
                 }
             } else if let Some(wait) = plan.recheck_after {
                 tokio::select! {

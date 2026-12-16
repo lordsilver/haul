@@ -478,23 +478,28 @@ impl BrowserDaemon {
         {
             ctx_params["proxyServer"] = Value::String(format!("socks5://{proxy}"));
         }
-        let created = race_cancel(
-            cancel,
-            client.call("Target.createBrowserContext", ctx_params),
-        )
-        .await?
-        .map_err(OpenError::Failed)?;
-        let browser_context_id = created
-            .get("browserContextId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                OpenError::Failed("Target.createBrowserContext returned no browserContextId".into())
-            })?
-            .to_string();
-
-        // Establish cleanup guard immediately so any error or cancellation
-        // below disposes the browser context (and target if created).
-        let mut guard = ContextGuard::new(client.clone(), browser_context_id.clone());
+        // Dropping the join handle detaches the owner. A late successful
+        // reply then drops its armed guard and releases the permit.
+        let owner = client.clone();
+        let creation = tokio::spawn(async move {
+            let created = owner
+                .call("Target.createBrowserContext", ctx_params)
+                .await
+                .map_err(OpenError::Failed)?;
+            let id = created["browserContextId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| {
+                    OpenError::Failed(
+                        "Target.createBrowserContext returned no browserContextId".into(),
+                    )
+                })?;
+            Ok::<_, OpenError>((ContextGuard::new(owner, id.to_owned()), permit))
+        });
+        let (mut guard, permit) = race_cancel(cancel, creation)
+            .await?
+            .map_err(|e| OpenError::Failed(e.to_string()))??;
+        let browser_context_id = guard.browser_context_id.clone();
 
         let mut target_params = json!({
             "url": "about:blank",
@@ -582,13 +587,15 @@ fn discover_obscura_in(dir: &Path) -> Option<PathBuf> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DaemonKey {
+    cookies_dir: PathBuf,
+    shared_profile_dir: Option<PathBuf>,
     kind: EngineKind,
     exe: PathBuf,
     proxy: Option<SocketAddr>,
     headless: bool,
 }
 
-/// Shared registry of long-lived [`BrowserDaemon`]s keyed by `(EngineKind, exe, proxy, headless)`.
+/// Shared registry of long-lived [`BrowserDaemon`]s keyed by engine, executable, data roots, proxy and mode.
 pub struct DaemonPool {
     daemons: std::sync::Mutex<HashMap<DaemonKey, Arc<BrowserDaemon>>>,
 }
@@ -603,6 +610,8 @@ impl DaemonPool {
     /// Returns an existing daemon matching `config` or registers a new one.
     pub async fn get_or_create(&self, config: DaemonConfig) -> Arc<BrowserDaemon> {
         let key = DaemonKey {
+            cookies_dir: config.cookies_dir.clone(),
+            shared_profile_dir: config.shared_profile_dir.clone(),
             kind: config.kind,
             exe: config.exe.clone(),
             proxy: config.proxy,
@@ -1308,6 +1317,20 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[tokio::test]
+    async fn pool_respects_profile_and_cookie_roots() {
+        let pool = super::DaemonPool::new();
+        let get = |root: &str, profile: &str| {
+            let mut config = super::DaemonConfig::obscura("browser", root);
+            config.shared_profile_dir = Some(profile.into());
+            pool.get_or_create(config)
+        };
+        let one = get("one", "profile").await;
+        assert!(std::sync::Arc::ptr_eq(&one, &get("one", "profile").await));
+        assert!(!std::sync::Arc::ptr_eq(&one, &get("two", "profile").await));
+        assert!(!std::sync::Arc::ptr_eq(&one, &get("one", "other").await));
+    }
 
     #[tokio::test]
     async fn fetch_version_info_handles_keep_alive_content_length() {

@@ -14,8 +14,24 @@ const readJson = (p) => JSON.parse(readFileSync(p, "utf8").replace(/^\uFEFF/, ""
 const baseline = readJson(baselinePath);
 const run = readJson(runPath);
 const failures = [];
+const duration = (n) => Number.isFinite(n) && n >= 0;
+const label = (s) => typeof s === "string" && s.trim().length > 0;
+function requireReport(ok, reason) {
+	if (!ok) {
+		console.error("Invalid benchmark report: " + reason);
+		process.exit(2);
+	}
+}
+requireReport(run && typeof run === "object" && !run.partial, "missing or partial run");
 
 if ("isolated_ok" in run) {
+	requireReport(
+		label(run.version) &&
+			duration(run.launch_ms) &&
+			duration(run.warm_median_ms) &&
+			duration(run.cold_total_ms),
+		"browser version and timings required",
+	);
 	const ref = baseline.browser_cdp?.[slot];
 	if (!ref) {
 		console.error(`Unknown baseline slot: ${slot}`);
@@ -43,8 +59,32 @@ if ("isolated_ok" in run) {
 		`Browser CDP (${run.version}): cold=${run.cold_total_ms}ms (base ${ref.cold_total_ms}ms), warm=${run.warm_median_ms}ms (base ${ref.warm_median_ms}ms), isolated=${run.isolated_ok}, download=${run.download_ok}`,
 	);
 } else if ("passed" in run && "total" in run) {
+	const manifest = readJson(new URL("./walk-manifest.json", import.meta.url));
+	const ids = new Map(manifest.map((s) => [s.id, s.name]));
+	requireReport(
+		label(run.browser) && [run.base_s, run.walk_overhead_s, run.elapsed_s].every(duration),
+		"walk browser and timings required",
+	);
+	requireReport(
+		Array.isArray(run.scenarios) && run.total === run.scenarios.length && run.total === ids.size,
+		"scenario count",
+	);
+	let passed = 0;
+	for (const s of run.scenarios) {
+		requireReport(
+			s && ids.has(s.id) && label(s.name) && duration(s.took_s) && duration(s.over_s),
+			"missing, duplicate or invalid scenario",
+		);
+		requireReport(["ok", "gap", "FAILED", "SLOW", "GAP CLOSED"].includes(s.verdict), "unknown verdict");
+		if (["ok", "gap"].includes(s.verdict)) passed++;
+		else if (s.verdict === "GAP CLOSED") console.warn(s.name + ": gap closed, update fixture");
+		else failures.push(s.name + ": " + s.verdict);
+		ids.delete(s.id);
+	}
+	requireReport(passed === run.passed, "passed count");
 	const ref = baseline.walk_suite ?? {};
-	const passRate = run.total > 0 ? run.passed / run.total : 0;
+	const passRate =
+		run.total > 0 ? (passed + run.scenarios.filter((s) => s.verdict === "GAP CLOSED").length) / run.total : 0;
 	const expected = ref.expected_pass_rate ?? 1.0;
 	if (passRate < expected) {
 		failures.push(`walk_suite pass rate ${run.passed}/${run.total} < ${expected}`);
@@ -54,10 +94,11 @@ if ("isolated_ok" in run) {
 	}
 	// A walk's own time (beyond its pages' and the browser's) may grow by
 	// half, plus three seconds for a machine's noise, before it counts.
-	const known = new Map((ref.scenarios ?? []).map((s) => [s.name, s]));
+	const known = new Map((ref.scenarios ?? []).map((s) => [s.id ?? s.name, s]));
 	const lines = [];
 	for (const s of run.scenarios ?? []) {
-		const was = known.get(s.name);
+		const original = known.has(s.id) ? s.id : manifest.find((entry) => entry.id === s.id).name;
+		const was = known.get(original);
 		if (!was) {
 			lines.push(`  new       ${s.verdict.padEnd(6)} ${s.over_s.toFixed(1).padStart(5)} s  ${s.name}`);
 			continue;
@@ -65,21 +106,22 @@ if ("isolated_ok" in run) {
 		const fine = (v) => v === "ok" || v === "gap";
 		const limit = was.over_s * 1.5 + 3;
 		let mark = "same";
-		if (fine(was.verdict) && !fine(s.verdict)) {
+		if (was.verdict === "gap" && s.verdict === "GAP CLOSED") {
+			mark = "better";
+		} else if (fine(was.verdict) && !fine(s.verdict)) {
 			mark = "WORSE";
 			failures.push(`${s.name}: ${was.verdict} -> ${s.verdict}`);
-		} else if (s.over_s > limit) {
+		}
+		if (s.over_s > limit) {
 			mark = "SLOWER";
 			failures.push(`${s.name}: walk ${s.over_s}s > ${limit.toFixed(1)}s (baseline ${was.over_s}s)`);
-		} else if (was.verdict === "gap" && s.verdict === "GAP CLOSED") {
-			mark = "better";
-		} else if (s.over_s + 1 < was.over_s * 0.67) {
+		} else if (mark === "same" && s.over_s + 1 < was.over_s * 0.67) {
 			mark = "faster";
 		}
 		lines.push(
 			`  ${mark.padEnd(9)} ${s.verdict.padEnd(6)} ${s.over_s.toFixed(1).padStart(5)} s (was ${was.over_s.toFixed(1)})  ${s.name}`,
 		);
-		known.delete(s.name);
+		known.delete(original);
 	}
 	for (const name of known.keys()) {
 		if (run.scenarios) failures.push(`${name}: in the baseline, not in this run`);

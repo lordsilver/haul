@@ -85,6 +85,66 @@ impl Engine {
             .map(|m| m.as_str())
     }
 
+    /// A partial observation belongs to this mirror alone. A lookup stays paused.
+    pub fn page_incomplete(&self, id: &str, page: &str, end: crate::pass_ends::PageEnd) -> bool {
+        let mut st = self.lock();
+        if let Some(selected) = self.looking_up(&st, id) {
+            if selected != page {
+                return false;
+            }
+            let Some(it) = st.items.get_mut(id) else {
+                return false;
+            };
+            let now = crate::logging::unix_now();
+            if let Fate::ToldNothing { tries, next } =
+                Fate::told_nothing(it.fates.get(page).copied(), now)
+            {
+                it.fates.insert(selected, Fate::Incomplete { tries, next });
+                tracing::info!(?end, tries, next, "incomplete lookup");
+            }
+        } else {
+            let now = Instant::now();
+            let Some(row) = st.items.get(id) else {
+                return false;
+            };
+            if self.next_pass_page(&st, row, now) != Some(page) {
+                return false;
+            }
+            let alternate = row.mirrors.iter().any(|m| {
+                m.as_str() != page
+                    && row.manual_urls.contains(m.as_str())
+                    && !row.page_tried.contains(m.as_str())
+                    && !row.failed.contains(m.as_str())
+                    && !row.page_puzzles.contains(m.as_str())
+                    && st.passes(m)
+                    && !self.cfg().is_disabled(&m.host)
+                    && self.pass_held_for(&st, row, m, now).is_none()
+            });
+            let Some(it) = st.items.get_mut(id) else {
+                return false;
+            };
+            if it.status != Status::Captcha
+                || it.task.is_some()
+                || !it.manual_urls.iter().any(|url| url == page)
+            {
+                return false;
+            }
+            it.set_error(end.reason(), Trouble::Other);
+            if alternate {
+                it.page_tried.insert(page.to_string());
+                self.publish(st);
+                return false;
+            }
+            if !it.incomplete_pages.insert(page.to_string()) {
+                return self.offer_assistance(st, id);
+            }
+            it.status = Status::Waiting;
+            it.not_before = Some(Instant::now() + PAGE_LATER);
+        }
+        self.publish(st);
+        false
+    }
+
     /// Row `id`'s page being looked up, when its pass is for that.
     fn looking_up(&self, st: &State, id: &str) -> Option<String> {
         self.look_up_page(st, st.items.get(id)?).map(str::to_string)
@@ -258,7 +318,10 @@ impl Engine {
         if self.looked_up_nothing(id) || self.drop_tentative(id, "wants a person") {
             return false;
         }
-        let mut st = self.lock();
+        self.offer_assistance(self.lock(), id)
+    }
+
+    fn offer_assistance(&self, mut st: std::sync::MutexGuard<'_, State>, id: &str) -> bool {
         let now = Instant::now();
         if let Some(page) = st
             .items

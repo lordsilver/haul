@@ -298,6 +298,63 @@ const SOLVE_WAIT_SECONDS: u64 = 8;
 static SOLVE_SLOTS: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
+/// Capacity follows the blocking job even when its async caller disappears.
+#[cfg(any(feature = "cf-solver", test))]
+async fn run_worker<T: Send + 'static>(
+    slots: &'static tokio::sync::Semaphore,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let slot = slots.acquire().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        work()
+    })
+    .await
+    .ok()
+}
+
+#[tokio::test]
+async fn cancelled_callers_leave_capacity_with_their_workers() {
+    use std::sync::{Arc, Barrier};
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let gate = Arc::new(Barrier::new(5));
+    let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
+    let (finished, mut done) = tokio::sync::mpsc::unbounded_channel();
+    let mut callers = Vec::new();
+    for _ in 0..32 {
+        let gate = gate.clone();
+        let started = started.clone();
+        let finished = finished.clone();
+        callers.push(tokio::spawn(run_worker(&SLOTS, move || {
+            started.send(()).unwrap();
+            gate.wait();
+            finished.send(()).unwrap();
+        })));
+    }
+    for _ in 0..4 {
+        running.recv().await.unwrap();
+    }
+    for caller in &callers {
+        caller.abort();
+    }
+    for caller in callers {
+        let _ = caller.await;
+    }
+    let available = SLOTS.available_permits();
+    gate.wait();
+    for _ in 0..4 {
+        done.recv().await.unwrap();
+    }
+    let all = tokio::time::timeout(std::time::Duration::from_secs(5), SLOTS.acquire_many(4))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(available, 0);
+    assert!(running.try_recv().is_err());
+    drop(all);
+    assert_eq!(run_worker(&SLOTS, || 42).await, Some(42));
+}
+
 /// The machine's last turn before a person's: the challenge solver, a
 /// headless browser's worth of JavaScript in the process (the vendored
 /// `cf-solver`). What it collects past a site's check is its cookies and
@@ -307,10 +364,6 @@ static SOLVE_SLOTS: LazyLock<tokio::sync::Semaphore> =
 /// caller's escalation takes the page on.
 #[cfg(feature = "cf-solver")]
 async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)> {
-    // A slot for the whole solve, held off the runtime's threads below.
-    let Ok(_slot) = SOLVE_SLOTS.acquire().await else {
-        return None;
-    };
     // Where the solver sends its own requests: the stand-in's in stand-in
     // mode, else the real site — the URL as it is, for an address or a
     // non-HTTP scheme.
@@ -318,7 +371,7 @@ async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)
     let proxy = cx.http.proxy.clone();
     // The solver blocks, running V8 on a thread of its own: off the
     // runtime's threads, as any blocking work goes.
-    let solved = tokio::task::spawn_blocking(move || {
+    let solved = run_worker(&SOLVE_SLOTS, move || {
         let mut options = research_cf::Options::new(target)
             .with_wait(std::time::Duration::from_secs(SOLVE_WAIT_SECONDS))
             .with_stall_limit(std::time::Duration::from_secs(5));
@@ -327,8 +380,7 @@ async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)
         }
         research_cf::solve(&options)
     })
-    .await
-    .ok()?
+    .await?
     .ok()?;
     if !solved.cleared {
         return None;

@@ -100,16 +100,25 @@ pub(crate) enum PageTurn {
 pub(crate) enum Fate {
     /// Its page told nothing: asked again after 15 minutes, doubling, a day
     /// at most.
-    ToldNothing { tries: u32, next: u64 },
+    ToldNothing {
+        tries: u32,
+        next: u64,
+    },
+    Incomplete {
+        tries: u32,
+        next: u64,
+    },
     /// Its host asked this address to wait.
-    Limited { until: u64 },
+    Limited {
+        until: u64,
+    },
 }
 
 impl Fate {
     /// Whether the link may be asked again at `now`.
     pub fn due(self, now: u64) -> bool {
         match self {
-            Fate::ToldNothing { next, .. } => now >= next,
+            Fate::Incomplete { next, .. } | Fate::ToldNothing { next, .. } => now >= next,
             Fate::Limited { until } => now >= until,
         }
     }
@@ -117,7 +126,9 @@ impl Fate {
     /// The fate of a link that told nothing again, at `now`.
     pub fn told_nothing(before: Option<Fate>, now: u64) -> Fate {
         let tries = match before {
-            Some(Fate::ToldNothing { tries, .. }) => tries + 1,
+            Some(Fate::Incomplete { tries, .. } | Fate::ToldNothing { tries, .. }) => {
+                tries.saturating_add(1)
+            }
             _ => 1,
         };
         let wait = ((15 * 60u64) << (tries - 1).min(10)).min(24 * 3600);
@@ -280,6 +291,9 @@ pub(crate) struct Item {
     /// a person during this round, so other passable mirrors still get a turn.
     #[serde(skip)]
     pub page_tried: BTreeSet<String>,
+    /// Pages that already had their short retry this round.
+    #[serde(skip)]
+    pub incomplete_pages: BTreeSet<String>,
     /// Pages the desktop app opened out of sight only to learn what this
     /// file, not started, is ([`crate::Engine::looks_up`]), which told
     /// nothing: not opened for that again until a restart.
@@ -626,6 +640,7 @@ impl Item {
 
     /// Starts its retry counts over and forgets what went wrong.
     pub(crate) fn reset_retries(&mut self) {
+        self.incomplete_pages.clear();
         self.clear_error();
         self.retries = 0;
         self.auto_retries = 0;

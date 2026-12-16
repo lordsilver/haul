@@ -42,6 +42,7 @@ enum Expect {
 }
 
 struct Scenario {
+    id: &'static str,
     name: &'static str,
     /// Where the walk starts: `<site>/<path>`, on this machine.
     start: &'static str,
@@ -60,6 +61,7 @@ struct Scenario {
 
 const SCENARIOS: &[Scenario] = &[
     Scenario {
+        id: "walk-001",
         name: "a listing delivered in batches beside a sponsored file address",
         start: "index.localhost/batches",
         lists: true,
@@ -73,6 +75,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-002",
         name: "a listing delivered in batches with a stale busy flag",
         start: "index.localhost/stale",
         lists: true,
@@ -82,6 +85,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-003",
         name: "four successive buttons on the same page",
         start: "short.localhost/successive",
         lists: true,
@@ -91,6 +95,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-004",
         name: "two sites, a press each",
         start: "short.localhost/plain",
         lists: true,
@@ -100,6 +105,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-005",
         name: "an ad's layer over the button, and a pop-under on every click",
         start: "short.localhost/adlayer",
         lists: true,
@@ -109,6 +115,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-006",
         name: "a cookie dialog that swallows clicks outside it",
         start: "articles.localhost/consent",
         lists: true,
@@ -118,6 +125,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-007",
         name: "countdowns, and a step at the foot of a long page",
         start: "short.localhost/countdown",
         lists: true,
@@ -127,6 +135,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-008",
         name: "a countdown that ends with a link scrolling down to Get Link",
         start: "short.localhost/scrolldown",
         lists: true,
@@ -136,6 +145,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-009",
         name: "a step whose script loads late, in a link around a block",
         start: "short.localhost/late",
         lists: true,
@@ -145,6 +155,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-010",
         name: "a captcha on a separate form leaves the download available",
         start: "short.localhost/separate",
         lists: false,
@@ -154,6 +165,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-011",
         name: "a captcha on a separate form cannot free the protected download",
         start: "short.localhost/attached",
         lists: false,
@@ -163,6 +175,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-012",
         name: "a published link stays readable beside an unrelated captcha",
         start: "short.localhost/published",
         lists: false,
@@ -172,6 +185,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-013",
         name: "a page-wide captcha still waits before downloading a file",
         start: "files.localhost/page-wide",
         lists: false,
@@ -181,6 +195,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-014",
         name: "a checkbox widget pressed once frees the download",
         start: "files.localhost/checkbox",
         lists: false,
@@ -190,6 +205,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-015",
         name: "a checkbox that opens a puzzle stops for a person",
         start: "files.localhost/puzzle",
         lists: false,
@@ -199,6 +215,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-016",
         name: "a press that lands on an advertiser's article stops there",
         start: "short.localhost/detour",
         lists: false,
@@ -208,6 +225,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-017",
         name: "a captcha that answers itself, needed by the next page",
         start: "short.localhost/captcha",
         lists: true,
@@ -217,6 +235,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-018",
         name: "a captcha that stalls until its page is loaded again",
         start: "short.localhost/stall",
         lists: true,
@@ -226,6 +245,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-019",
         name: "an ad that sends the tab away during a countdown",
         start: "articles.localhost/adredirect",
         lists: true,
@@ -235,6 +255,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-020",
         name: "an article's own links that read like steps",
         start: "articles.localhost/decoys",
         lists: true,
@@ -244,6 +265,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-021",
         name: "an advert's dialog that freezes the page",
         start: "short.localhost/alert",
         lists: true,
@@ -253,6 +275,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-022",
         name: "steps in other languages",
         start: "short.localhost/words",
         lists: true,
@@ -262,6 +285,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-023",
         name: "a mirror index whose list opens in a new tab, from a release",
         start: "index.localhost/mirror",
         lists: false,
@@ -274,6 +298,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-024",
         name: "a mirror index whose list opens in a new tab, added on its own",
         start: "index.localhost/mirror",
         lists: true,
@@ -286,6 +311,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-025",
         name: "a last page that links where it leads",
         start: "short.localhost/anchor",
         lists: false,
@@ -295,6 +321,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-026",
         name: "a file's page on a host Haul has no code for",
         start: "files.localhost/f/abc123",
         lists: false,
@@ -304,6 +331,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-027",
         name: "a checkbox under an advert's frame, then a jigsaw",
         start: "gate.localhost/jigsaw",
         lists: true,
@@ -314,6 +342,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-028",
         name: "a step that is only a picture",
         start: "short.localhost/icon",
         lists: true,
@@ -323,6 +352,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-029",
         name: "a picture ad beside a download opening a new tab",
         start: "short.localhost/icon-popup",
         lists: false,
@@ -332,6 +362,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-030",
         name: "a download section populated after page load",
         start: "index.localhost/late-section",
         lists: true,
@@ -341,6 +372,7 @@ const SCENARIOS: &[Scenario] = &[
         gap: false,
     },
     Scenario {
+        id: "walk-031",
         name: "a check page that starts over when its fields are looked up",
         start: "check.localhost/moment",
         lists: true,
@@ -1152,7 +1184,7 @@ fn walk_one(
         (!fine).then(|| format!("{}: {verdict}", scenario.name)),
         if scenario.gap { 0.0 } else { over },
         serde_json::json!({
-            "name": scenario.name,
+            "id": scenario.id, "name": scenario.name,
             "verdict": verdict,
             "took_s": (took * 10.0).round() / 10.0,
             "over_s": (over * 10.0).round() / 10.0,
@@ -1166,6 +1198,12 @@ fn walk_one(
 #[test]
 fn every_scenario_is_walked_to_where_it_leads() {
     let Some(found) = browsers().into_iter().next() else {
+        if let Ok(path) = std::env::var("HAUL_WALK_JSON")
+            && !path.is_empty()
+        {
+            std::fs::write(path, r#"{"partial":true,"unavailable":true}"#)
+                .expect("write unavailable browser report");
+        }
         eprintln!("the walk suite needs Edge or Chrome (or HAUL_CHROMIUM): skipped");
         return;
     };
@@ -1230,7 +1268,7 @@ fn every_scenario_is_walked_to_where_it_leads() {
     {
         let passed = done.iter().filter(|(_, _, w, ..)| w.is_none()).count();
         let report = serde_json::json!({
-            "browser": found.name,
+            "browser": found.name, "partial": only.is_some(),
             "passed": passed,
             "total": done.len(),
             "base_s": (base * 10.0).round() / 10.0,
@@ -1238,7 +1276,7 @@ fn every_scenario_is_walked_to_where_it_leads() {
             "elapsed_s": started.elapsed().as_secs(),
             "scenarios": done.iter().map(|(.., json)| json).collect::<Vec<_>>(),
         });
-        let _ = std::fs::write(&path, report.to_string());
+        std::fs::write(&path, report.to_string()).expect("write walk report");
     }
     println!(
         "\nwalk suite, in {}, {} s in all; the browser's start and stop {base:.1} s; {over:.1} s the walks' own:\n{}\n",

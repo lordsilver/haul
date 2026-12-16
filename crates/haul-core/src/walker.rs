@@ -45,6 +45,10 @@ pub enum Next<'a> {
 /// One pass's walk.
 #[derive(Debug)]
 pub struct Walker {
+    proposal: Option<(String, bool, bool)>,
+    dispatching: Option<Instant>,
+    navigated: bool,
+    attempted: Option<Instant>,
     /// Presses of each step, by page address and step key.
     pressed: HashMap<(String, String), u32>,
     /// Presses of each step's words, by page address without its fragment:
@@ -130,6 +134,10 @@ impl Walker {
 
     pub fn new(now: Instant) -> Self {
         Self {
+            proposal: None,
+            dispatching: None,
+            navigated: false,
+            attempted: None,
             pressed: HashMap::new(),
             pressed_words: HashMap::new(),
             presses: 0,
@@ -164,7 +172,11 @@ impl Walker {
     /// first page, soon after a press, or along the hops after one. Counts
     /// the hop when it may.
     pub fn may_leave(&mut self, now: Instant) -> bool {
-        let may = now.duration_since(self.moved) <= Self::AFTER_PRESS;
+        let in_flight = self
+            .dispatching
+            .is_some_and(|at| now.duration_since(at) <= Self::AFTER_PRESS);
+        self.navigated |= in_flight;
+        let may = in_flight || now.duration_since(self.moved) <= Self::AFTER_PRESS;
         if may {
             self.moved = now;
             self.busy = now;
@@ -174,13 +186,16 @@ impl Walker {
 
     /// The walk's next move on the page at `address`, which offers `steps`
     /// and whose captcha still `waits` for its answer.
-    pub fn next<'a>(
+    pub fn propose<'a>(
         &mut self,
         address: &str,
         steps: &'a [Step],
         waits: bool,
         now: Instant,
     ) -> Next<'a> {
+        self.proposal = None;
+        self.dispatching = None;
+        self.navigated = false;
         if now.duration_since(self.started) >= Self::LONGEST {
             return Next::Over;
         }
@@ -209,6 +224,7 @@ impl Walker {
                 self.foreign_pages += 1;
                 self.foreign_presses = self.foreign_presses.saturating_sub(1);
             }
+            self.attempted = None;
             self.page = address.to_string();
             self.previous_label = None;
             self.replacement = None;
@@ -301,6 +317,44 @@ impl Walker {
         else {
             return self.idle(now);
         };
+        if let Some(at) = self.attempted {
+            if now.duration_since(self.busy) >= Self::IDLE {
+                return Next::Over;
+            }
+            if now.duration_since(at) < Self::EVERY {
+                return Next::Wait;
+            }
+        }
+        self.attempted = Some(now);
+        self.proposal = Some((step.key.clone(), foreign, steps.len() == 1));
+        Next::Press(step)
+    }
+
+    /// A redirect can reach Fetch before the input acknowledgement.
+    pub fn begin_dispatch(&mut self, step: &Step, now: Instant) -> bool {
+        if self.dispatching.is_some() || !self.proposal.as_ref().is_some_and(|p| p.0 == step.key) {
+            return false;
+        }
+        self.dispatching = Some(now);
+        true
+    }
+
+    /// Charge a proposal once after dispatch. Abandoned proposals only pace retries.
+    pub fn finish_dispatch(&mut self, step: &Step, acknowledged: bool) -> bool {
+        let Some(now) = self.dispatching.take() else {
+            return false;
+        };
+        if !acknowledged && !self.navigated {
+            self.proposal = None;
+            return false;
+        }
+        let Some((key, foreign, single)) = self.proposal.take() else {
+            return false;
+        };
+        if key != step.key {
+            return false;
+        }
+        self.attempted = None;
         if foreign {
             self.foreign_presses += 1;
             self.foreign_press_on = Some(without_fragment(&self.page).to_string());
@@ -315,34 +369,27 @@ impl Walker {
             .or_default() += 1;
         self.presses += 1;
         self.last_press = Some(now);
-        self.previous_label = (steps.len() == 1 && step.leads.is_none()).then(|| step.text.clone());
+        self.previous_label = (single && step.leads.is_none()).then(|| step.text.clone());
         self.replacement = None;
-        self.moved = now;
-        self.busy = now;
-        Next::Press(step)
+        self.moved = self.moved.max(now);
+        self.busy = self.busy.max(now);
+        true
     }
-
-    /// A press did not reach its step (a dialog covered it and was answered
-    /// instead): it does not count against the step.
-    pub fn not_pressed(&mut self, step: &Step) {
-        if let Some(n) = self.pressed.get_mut(&(self.page.clone(), step.key.clone())) {
-            *n = n.saturating_sub(1);
+    #[cfg(test)]
+    fn next<'a>(
+        &mut self,
+        address: &str,
+        steps: &'a [Step],
+        waits: bool,
+        now: Instant,
+    ) -> Next<'a> {
+        let next = self.propose(address, steps, waits, now);
+        if let Next::Press(step) = next {
+            assert!(self.begin_dispatch(step, now));
+            assert!(self.finish_dispatch(step, true));
         }
-        let words = (without_fragment(&self.page).to_string(), step.text.clone());
-        if let Some(n) = self.pressed_words.get_mut(&words) {
-            *n = n.saturating_sub(1);
-        }
-        self.presses = self.presses.saturating_sub(1);
-        let site = crate::hosts::site_of(&self.page);
-        if !site.is_empty()
-            && self.sites.first().is_some_and(|home| home != &site)
-            && !crate::hosts::walk_ends_at(&self.page)
-        {
-            self.foreign_presses = self.foreign_presses.saturating_sub(1);
-            self.foreign_press_on = None;
-        }
+        next
     }
-
     fn idle<'a>(&self, now: Instant) -> Next<'a> {
         if now.duration_since(self.busy) >= Self::IDLE {
             Next::Over
@@ -679,18 +726,43 @@ mod tests {
 
     /// A press a dialog took instead does not count against its step.
     #[test]
+    fn dispatch_and_navigation_are_reconciled_once() {
+        let t = Instant::now();
+        let mut w = Walker::new(t);
+        let page = steps(&["0 Continue"]);
+        let late = t + Duration::from_secs(30);
+        assert!(matches!(
+            w.propose(PAGE, &page, false, late),
+            Next::Press(_)
+        ));
+        assert!(w.begin_dispatch(&page[0], late));
+        assert!(!w.finish_dispatch(&page[0], false));
+        assert!(!w.may_leave(late));
+        let now = late + Walker::EVERY;
+        assert!(matches!(w.propose(PAGE, &page, false, now), Next::Press(_)));
+        assert!(w.begin_dispatch(&page[0], now));
+        assert!(w.may_leave(now));
+        assert!(w.finish_dispatch(&page[0], false));
+        assert!(!w.finish_dispatch(&page[0], true));
+        assert_eq!(w.presses(), 1);
+    }
+
+    #[test]
     fn a_press_a_dialog_took_is_not_counted() {
         let t = Instant::now();
         let mut w = Walker::new(t);
         let page = steps(&["0 Get Link"]);
-        for n in 0..20 {
+        for n in 0..15 {
             let now = t + Walker::EVERY * n;
-            let Next::Press(step) = w.next(PAGE, &page, false, now) else {
+            let Next::Press(_) = w.propose(PAGE, &page, false, now) else {
                 panic!("pressed each time");
             };
-            w.not_pressed(step);
+            if n == 10 {
+                assert!(!w.may_leave(now));
+            }
         }
         assert_eq!(w.presses(), 0);
+        assert_eq!(w.propose(PAGE, &page, false, t + Walker::IDLE), Next::Over);
         assert_eq!(w.next(PAGE, &page, false, t + Walker::LONGEST), Next::Over);
     }
 
@@ -714,10 +786,10 @@ mod tests {
 
         let other = "https://articles.example/story";
         // A dismissed dialog on a foreign site must refund the foreign budget.
-        let Next::Press(step) = w.next(other, &away_steps, false, at(10)) else {
+        let Next::Press(_) = w.propose(other, &away_steps, false, at(10)) else {
             panic!("first foreign press");
         };
-        w.not_pressed(step);
+
         assert_eq!(w.left_site(), Some("articles.example"));
         for i in 0..Walker::MAX_FOREIGN_PRESSES {
             assert!(

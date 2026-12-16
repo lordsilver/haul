@@ -1,0 +1,126 @@
+[
+  {
+    "id": "walk-001",
+    "name": "a listing delivered in batches beside a sponsored file address"
+  },
+  {
+    "id": "walk-002",
+    "name": "a listing delivered in batches with a stale busy flag"
+  },
+  {
+    "id": "walk-003",
+    "name": "four successive buttons on the same page"
+  },
+  {
+    "id": "walk-004",
+    "name": "two sites, a press each"
+  },
+  {
+    "id": "walk-005",
+    "name": "an ad's layer over the button, and a pop-under on every click"
+  },
+  {
+    "id": "walk-006",
+    "name": "a cookie dialog that swallows clicks outside it"
+  },
+  {
+    "id": "walk-007",
+    "name": "countdowns, and a step at the foot of a long page"
+  },
+  {
+    "id": "walk-008",
+    "name": "a countdown that ends with a link scrolling down to Get Link"
+  },
+  {
+    "id": "walk-009",
+    "name": "a step whose script loads late, in a link around a block"
+  },
+  {
+    "id": "walk-010",
+    "name": "a captcha on a separate form leaves the download available"
+  },
+  {
+    "id": "walk-011",
+    "name": "a captcha on a separate form cannot free the protected download"
+  },
+  {
+    "id": "walk-012",
+    "name": "a published link stays readable beside an unrelated captcha"
+  },
+  {
+    "id": "walk-013",
+    "name": "a page-wide captcha still waits before downloading a file"
+  },
+  {
+    "id": "walk-014",
+    "name": "a checkbox widget pressed once frees the download"
+  },
+  {
+    "id": "walk-015",
+    "name": "a checkbox that opens a puzzle stops for a person"
+  },
+  {
+    "id": "walk-016",
+    "name": "a press that lands on an advertiser's article stops there"
+  },
+  {
+    "id": "walk-017",
+    "name": "a captcha that answers itself, needed by the next page"
+  },
+  {
+    "id": "walk-018",
+    "name": "a captcha that stalls until its page is loaded again"
+  },
+  {
+    "id": "walk-019",
+    "name": "an ad that sends the tab away during a countdown"
+  },
+  {
+    "id": "walk-020",
+    "name": "an article's own links that read like steps"
+  },
+  {
+    "id": "walk-021",
+    "name": "an advert's dialog that freezes the page"
+  },
+  {
+    "id": "walk-022",
+    "name": "steps in other languages"
+  },
+  {
+    "id": "walk-023",
+    "name": "a mirror index whose list opens in a new tab, from a release"
+  },
+  {
+    "id": "walk-024",
+    "name": "a mirror index whose list opens in a new tab, added on its own"
+  },
+  {
+    "id": "walk-025",
+    "name": "a last page that links where it leads"
+  },
+  {
+    "id": "walk-026",
+    "name": "a file's page on a host Haul has no code for"
+  },
+  {
+    "id": "walk-027",
+    "name": "a checkbox under an advert's frame, then a jigsaw"
+  },
+  {
+    "id": "walk-028",
+    "name": "a step that is only a picture"
+  },
+  {
+    "id": "walk-029",
+    "name": "a picture ad beside a download opening a new tab"
+  },
+  {
+    "id": "walk-030",
+    "name": "a download section populated after page load"
+  },
+  {
+    "id": "walk-031",
+    "name": "a check page that starts over when its fields are looked up"
+  }
+]

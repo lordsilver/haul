@@ -292,7 +292,20 @@ pub async fn click_node(session: &CdpSession, node_id: i64) -> Result<Rect, Stri
 
 /// Dispatches mouse move, press, and release at viewport coordinates `(x, y)`.
 pub async fn click_at(session: &CdpSession, x: f64, y: f64) -> Result<(), String> {
+    click_at_checked(session, x, y, || true).await
+}
+
+/// Validate ownership after moving, immediately before sending the press.
+pub async fn click_at_checked(
+    session: &CdpSession,
+    x: f64,
+    y: f64,
+    ready: impl Fn() -> bool,
+) -> Result<(), String> {
     for (kind, buttons) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 0)] {
+        if kind == "mousePressed" && !ready() {
+            return Err("stale click".into());
+        }
         session
             .call(
                 "Input.dispatchMouseEvent",

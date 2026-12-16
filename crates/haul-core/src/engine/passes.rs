@@ -189,11 +189,7 @@ impl Engine {
             self.notify_views();
         }
         let has_waiting = !waiting.is_empty();
-        let recheck_after = if has_waiting {
-            None
-        } else {
-            self.next_deferred_pass(&st, now)
-        };
+        let recheck_after = self.next_deferred_pass(&st, now);
         PassPlan {
             abandon,
             start,
@@ -242,7 +238,8 @@ impl Engine {
                         && !fate.due(unix_now)
                     {
                         let due_at = match *fate {
-                            crate::item::Fate::ToldNothing { next, .. } => next,
+                            crate::item::Fate::Incomplete { next, .. }
+                            | crate::item::Fate::ToldNothing { next, .. } => next,
                             crate::item::Fate::Limited { until } => until,
                         };
                         consider(Duration::from_secs(due_at.saturating_sub(unix_now).max(1)));

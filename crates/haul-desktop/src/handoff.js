@@ -79,10 +79,11 @@
 
   // The page's host answered its own request with no files: Rust reads
   // what the answer means (gone, a rate limit, another error).
-  const answered = (http, status) => {
+  const answered = (http, status, retryAfter) => {
     if (handed) return;
     handed = true;
-    send({ answered: { site, http, status } }, "https://haul.invalid/answered?" + new URLSearchParams({ site, http, status }));
+    const answer = { site, http, status, ...(retryAfter ? { retryAfter } : {}) };
+    send({ answered: answer }, "https://haul.invalid/answered?" + new URLSearchParams(answer));
   };
 
   const recipes = [
@@ -125,6 +126,9 @@
         // The site can rate-limit or serve an empty document before any API
         // call. Its plain error or empty document has no folder script to wait for.
         let emptySince = 0;
+        let sequence = 0;
+        window.__haulFolderStage = "waiting";
+        const selected = () => new URL(location.href).pathname.match(/^\/d\/([^/]+)/)?.[1];
         const checkPage = () => {
           if (handed || document.readyState === "loading") return;
           const http = performance.getEntriesByType("navigation")[0]?.responseStatus;
@@ -148,20 +152,44 @@
         setInterval(checkPage, 1000);
         const fetched = window.fetch;
         window.fetch = async function (...args) {
-          const response = await fetched.apply(this, args);
-          const url = String(args[0]?.url ?? args[0] ?? "");
-          if (/^https:\/\/api\.gofile\.io\/contents\/[^/?]+(?:\?|$)/.test(real(url))) {
-            response
-              .clone()
-              .json()
-              .then((answer) => {
-                if (answer?.status !== "ok") return answered(response.status, String(answer?.status ?? ""));
-                const data = answer.data ?? {};
-                const nodes = data.type === "file" ? [data] : Object.values(data.children ?? {});
-                hand(nodes.filter((n) => n.type === "file" && n.link).map((n) => ({ url: n.link, name: n.name, size: n.size })));
-              })
-              .catch(() => answered(response.status, ""));
+          const id = selected();
+          const url = real(String(args[0]?.url ?? args[0] ?? ""));
+          if (!id || url.match(/^https:\/\/api\.gofile\.io\/contents\/([^/?#]+)(?:[?#]|$)/)?.[1] !== id)
+            return fetched.apply(this, args);
+          const request = ++sequence;
+          const current = () => !handed && request === sequence && selected() === id;
+          window.__haulFolderStage = "requested";
+          let response;
+          try {
+            response = await fetched.apply(this, args);
+          } catch (error) {
+            if (current()) window.__haulFolderStage = "rejected";
+            throw error;
           }
+          if (!current()) return response;
+          window.__haulFolderStage = "response";
+          const retryAfter = response.headers?.get?.("Retry-After");
+          if (response.status === 429) {
+            answered(response.status, "", retryAfter);
+            return response;
+          }
+          Promise.resolve().then(() => response.clone().json()).then((answer) => {
+            if (!current()) return;
+            if (typeof answer?.status !== "string" || !answer.status) throw Error();
+            if (answer.status !== "ok") return answered(response.status, answer.status, retryAfter);
+            if (response.status < 200 || response.status >= 300) return answered(response.status, "");
+            const data = answer.data;
+            if (data?.type !== "file" && (!data?.children || typeof data.children !== "object")) throw Error();
+            const nodes = data.type === "file" ? [data] : Object.values(data.children);
+            if (nodes.some(n => !["folder", "file"].includes(n?.type) || (n.type === "file" && !n.link))) throw Error();
+            const files = nodes.filter(n => n.type === "file");
+            if (files.length) hand(files.map(n => ({ url: n.link, name: n.name, size: n.size })));
+            else window.__haulFolderStage = nodes.length ? "nested" : "empty";
+          }).catch(() => {
+            if (!current()) return;
+            if (response.status === 404) return answered(404, "");
+            window.__haulFolderStage = "malformed";
+          });
           return response;
         };
       },
