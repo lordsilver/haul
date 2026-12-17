@@ -1129,7 +1129,7 @@ fn walk_one(
                 .join(" "),
         ),
         (Expect::WantsPerson, Ok(Outcome::WantsPerson(_))) => (true, "wants a person".into()),
-        (Expect::Nowhere, Ok(Outcome::Settled)) => (true, "nowhere".into()),
+        (Expect::Nowhere, Ok(Outcome::WalkEnded(end))) => (true, end.reason.into()),
         (_, Ok(Outcome::WantsPerson(look))) => (false, format!("wants a person: {}", look.page)),
         (_, other) => (false, format!("{other:?}")),
     };

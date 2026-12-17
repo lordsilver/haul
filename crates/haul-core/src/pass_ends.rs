@@ -13,6 +13,7 @@
 pub enum PageEnd {
     Unknown,
     Waiting,
+    ScriptLimited,
     Requested,
     Rejected,
     Response,
@@ -37,6 +38,9 @@ impl PageEnd {
     }
     pub fn reason(self) -> &'static str {
         match self {
+            Self::ScriptLimited => {
+                "Folder script returned HTTP 429 before a folder request was observed"
+            }
             Self::Waiting => "No folder request observed",
             Self::Requested => "Folder request pending",
             Self::Rejected => "Folder request failed",

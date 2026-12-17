@@ -27,7 +27,7 @@ use haul_core::{
     hosts,
     pass_ends::{Closed, Process},
     presser::{Candidate, Presser},
-    walker::{Next, Step, Walker},
+    walker::{Next, Step, WalkEnd, Walker},
 };
 use serde_json::{Value, json};
 use tokio::sync::Notify;
@@ -191,6 +191,7 @@ pub struct File {
 
 #[derive(Debug)]
 pub enum Outcome {
+    WalkEnded(WalkEnd),
     Incomplete(haul_core::pass_ends::PageEnd),
     NoDirectFiles(haul_core::pass_ends::PageEnd),
     Files {
@@ -602,6 +603,7 @@ fn emit_end(
             json!({ "wants_person": serde_json::from_str::<Value>(&look.page).unwrap_or(Value::Null) })
         }
         Ok(Outcome::Settled) => json!("settled"),
+        Ok(Outcome::WalkEnded(end)) => json!({"walk_end":end}),
         Ok(Outcome::Closed(how)) => {
             if *how != Closed::Stopped {
                 tracing::warn!(item = %p.item, "the pass of {} closed: {}", p.url, how.cause());
@@ -632,9 +634,46 @@ fn daemon_process(daemon: &haul_cdp::BrowserDaemon) -> Process {
     }
 }
 
-/// Shared state updated by the reader-task `Fetch.requestPaused` handler and
-/// observed by the async pass loop.
+/// Evidence scoped to the current main document.
+#[derive(Default)]
+struct FolderScripts {
+    loader: String,
+    limited: bool,
+}
+
+impl FolderScripts {
+    fn navigate(&mut self, frame: &Value) {
+        self.limited = false;
+        self.loader.clear();
+        if frame["url"]
+            .as_str()
+            .is_some_and(|url| url.starts_with("https://gofile.io/d/"))
+        {
+            self.loader
+                .push_str(frame["loaderId"].as_str().unwrap_or_default());
+        }
+    }
+
+    fn observe(&mut self, frame_id: &str, params: &Value) {
+        // A script response is evidence about that asset only. It cannot
+        // establish a folder deletion or an address-wide cooldown.
+        if !self.loader.is_empty()
+            && params["frameId"].as_str() == Some(frame_id)
+            && params["loaderId"].as_str() == Some(&self.loader)
+            && params["type"] == "Script"
+            && params["response"]["status"].as_f64() == Some(429.0)
+            && params["response"]["url"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("https://gofile.io/"))
+        {
+            self.limited = true;
+        }
+    }
+}
+
+/// Shared by the Fetch handler and the asynchronous pass loop.
 struct FetchState {
+    folder_scripts: FolderScripts,
     frame_id: String,
     page_url: String,
     keep: Option<Keep>,
@@ -735,6 +774,7 @@ async fn drive_pass(
         }
     });
     let fetch_state = Arc::new(Mutex::new(FetchState {
+        folder_scripts: FolderScripts::default(),
         frame_id: target_id.clone(),
         page_url: p.url.to_string(),
         keep,
@@ -950,6 +990,9 @@ async fn process_event(
         }
         "Page.frameNavigated" if ev.params.pointer("/frame/parentId").is_none() => {
             *doc_generation = doc_generation.wrapping_add(1);
+            haul_core::lock::held(fetch_state)
+                .folder_scripts
+                .navigate(&ev.params["frame"]);
             session.reset_isolated_world();
         }
         "Page.javascriptDialogOpening" => {
@@ -987,6 +1030,18 @@ async fn process_event(
             }
         }
         "Network.responseReceived" | "Network.loadingFinished" => {
+            if ev.method == "Network.responseReceived"
+                && ev.params["type"] == "Script"
+                && ev.params["response"]["status"].as_f64() == Some(429.0)
+            {
+                let mut state = haul_core::lock::held(fetch_state);
+                let FetchState {
+                    folder_scripts,
+                    frame_id,
+                    ..
+                } = &mut *state;
+                folder_scripts.observe(frame_id, &ev.params);
+            }
             if let Some(req_id) = heard.finished_event(&ev)
                 && let Ok(body_resp) = session
                     .call("Network.getResponseBody", json!({ "requestId": req_id }))
@@ -1330,6 +1385,7 @@ async fn drive_loop(
                 p.url,
                 &sent,
                 pass_ctx.session().dropped_events(),
+                haul_core::lock::held(fetch_state).folder_scripts.limited,
             ));
         }
         if haul_core::lock::held(&p.handle.info)["page_said"] != sent {
@@ -1404,6 +1460,7 @@ async fn drive_loop(
                     p.url,
                     &sent,
                     pass_ctx.session().dropped_events(),
+                    haul_core::lock::held(fetch_state).folder_scripts.limited,
                 ));
             }
             continue;
@@ -1439,12 +1496,13 @@ async fn drive_loop(
                 p.url,
                 &sent,
                 pass_ctx.session().dropped_events(),
+                haul_core::lock::held(fetch_state).folder_scripts.limited,
             ));
         }
     }
 }
 
-fn expired_pass(url: &str, sent: &Value, gap: u64) -> Outcome {
+fn expired_pass(url: &str, sent: &Value, gap: u64, script_limited: bool) -> Outcome {
     use haul_core::pass_ends::PageEnd;
     if gap > 0 {
         tracing::warn!(gap, "browser event history incomplete");
@@ -1456,6 +1514,7 @@ fn expired_pass(url: &str, sent: &Value, gap: u64) -> Outcome {
         PageEnd::Unknown
     };
     match end {
+        PageEnd::Waiting if script_limited => Outcome::Incomplete(PageEnd::ScriptLimited),
         PageEnd::Empty | PageEnd::Nested => Outcome::NoDirectFiles(end),
         _ => Outcome::Incomplete(end),
     }
@@ -2011,7 +2070,7 @@ async fn checkbox_gate(
 
 enum WalkDecision {
     Wait,
-    Over(Option<String>),
+    Over(Option<String>, WalkEnd),
     Reload,
     Press(Step),
 }
@@ -2085,7 +2144,8 @@ async fn walk(
     let (phase, decision) = {
         let mut st = haul_core::lock::held(fetch_state);
         let walker = st.walk.as_mut()?;
-        let next = walker.propose(&address, &steps, waits, Instant::now());
+        let now = Instant::now();
+        let next = walker.propose(&address, &steps, waits, now);
         let phase = match next {
             Next::Wait if waits => "captcha",
             Next::Wait if steps.is_empty() => "no_step",
@@ -2096,7 +2156,10 @@ async fn walk(
         };
         let decision = match next {
             Next::Wait => WalkDecision::Wait,
-            Next::Over => WalkDecision::Over(walker.left_site().map(str::to_string)),
+            Next::Over => WalkDecision::Over(
+                walker.left_site().map(str::to_string),
+                walker.end(now, waits, steps.len()),
+            ),
             Next::Reload => WalkDecision::Reload,
             Next::Press(step) => WalkDecision::Press(step.clone()),
         };
@@ -2118,20 +2181,21 @@ async fn walk(
 
     match decision {
         WalkDecision::Wait => None,
-        WalkDecision::Over(left) => {
+        WalkDecision::Over(left, accounting) => {
             let seen = look(session).await;
             emit(
                 "nowhere",
                 json!({
                     "captcha": waits,
                     "left_site": left,
+                    "accounting": accounting,
                     "showed": serde_json::from_str::<Value>(&seen.page).unwrap_or(Value::Null),
                 }),
             );
             Some(if waits {
                 Outcome::WantsPerson(seen)
             } else {
-                Outcome::Settled
+                Outcome::WalkEnded(accounting)
             })
         }
         WalkDecision::Reload => {
@@ -2235,20 +2299,52 @@ mod download_tests {
         assert_ne!(profile("one/browser.exe"), profile("two/browser.exe"));
     }
     #[test]
+    fn script_limit_belongs_to_one_folder_document() {
+        use haul_core::pass_ends::PageEnd;
+        use serde_json::json;
+        let mut scripts = super::FolderScripts::default();
+        let url = "https://gofile.io/d/abc123";
+        scripts.navigate(&json!({"url":url,"loaderId":"current"}));
+        let event = json!({"type":"Script","frameId":"main","loaderId":"current","response":{"status":429,"url":"https://gofile.io/app.js"}});
+        scripts.observe("child", &event);
+        for (key, value) in [("loaderId", "old"), ("type", "Image")] {
+            let mut other = event.clone();
+            other[key] = json!(value);
+            scripts.observe("main", &other);
+        }
+        let mut foreign = event.clone();
+        foreign["response"]["url"] = json!("https://ads.example/ad.js");
+        scripts.observe("main", &foreign);
+        assert!(!scripts.limited);
+        scripts.observe("main", &event);
+        assert!(matches!(
+            super::expired_pass(url, &json!({"folderStage":"waiting"}), 0, scripts.limited),
+            super::Outcome::Incomplete(PageEnd::ScriptLimited)
+        ));
+        assert!(matches!(
+            super::expired_pass(url, &json!({"folderStage":"requested"}), 0, scripts.limited),
+            super::Outcome::Incomplete(PageEnd::Requested)
+        ));
+        scripts.navigate(&json!({"url":url,"loaderId":"next"}));
+        scripts.observe("main", &event);
+        assert!(!scripts.limited);
+    }
+
+    #[test]
     fn incomplete_history_cannot_confirm_an_empty_folder() {
         use haul_core::pass_ends::PageEnd;
         let url = "https://gofile.io/d/abc123";
         let sent = serde_json::json!({"folderStage":"empty"});
         assert!(matches!(
-            super::expired_pass(url, &sent, 1),
+            super::expired_pass(url, &sent, 1, true),
             super::Outcome::Incomplete(PageEnd::EventGap)
         ));
         assert!(matches!(
-            super::expired_pass(url, &sent, 0),
+            super::expired_pass(url, &sent, 0, true),
             super::Outcome::NoDirectFiles(PageEnd::Empty)
         ));
         assert!(matches!(
-            super::expired_pass(url, &serde_json::Value::Null, 0),
+            super::expired_pass(url, &serde_json::Value::Null, 0, false),
             super::Outcome::Incomplete(PageEnd::Unknown)
         ));
     }

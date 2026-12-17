@@ -42,6 +42,16 @@ pub enum Next<'a> {
     Over,
 }
 
+/// A terminal observation without page addresses, labels or browser identifiers.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct WalkEnd {
+    pub reason: &'static str,
+    pub choices: usize,
+    pub presses: u32,
+    pub foreign: u32,
+    pub credits: u32,
+}
+
 /// One pass's walk.
 #[derive(Debug)]
 pub struct Walker {
@@ -398,6 +408,35 @@ impl Walker {
         }
     }
 
+    /// Redacted accounting for a terminal walk observation.
+    pub fn end(&self, now: Instant, waits: bool, choices: usize) -> WalkEnd {
+        let reason = if now.duration_since(self.started) >= Self::LONGEST {
+            "deadline"
+        } else if waits {
+            "check_wait"
+        } else if self.foreign_presses >= Self::MAX_FOREIGN_PRESSES
+            && self.left_site().is_some()
+            && !crate::hosts::walk_ends_at(&self.page)
+        {
+            "foreign_press_limit"
+        } else if self.presses >= Self::IN_ALL {
+            "total_press_limit"
+        } else if self.attempted.is_some() {
+            "undelivered"
+        } else if choices > 0 {
+            "step_press_limit"
+        } else {
+            "no_step"
+        };
+        WalkEnd {
+            reason,
+            choices,
+            presses: self.presses,
+            foreign: self.foreign_presses,
+            credits: self.foreign_pages,
+        }
+    }
+
     /// Presses so far, all steps together.
     pub fn presses(&self) -> u32 {
         self.presses
@@ -487,6 +526,10 @@ mod tests {
             "past the budget the walk is over"
         );
         assert_eq!(w.left_site(), Some("articles.example"), "where it ended");
+        assert_eq!(
+            w.end(at(100), false, away.len()).reason,
+            "foreign_press_limit"
+        );
         // Back home, presses are the walk's own again.
         assert!(matches!(
             w.next(PAGE, &home, false, at(200)),
