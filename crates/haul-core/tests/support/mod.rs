@@ -142,6 +142,18 @@ fn fc_unnamed(host: &str) -> String {
 /// The `.dlc` the test server hands out and the key service's answer for it,
 /// the way JDownloader builds one: two of the server's own files.
 fn dlc_fixture(host: &str) -> (Vec<u8>, String) {
+    dlc_of(
+        "My Package",
+        &[
+            (format!("http://{host}/files/one.bin"), Some("one.bin")),
+            (format!("http://{host}/files/two.bin"), None),
+        ],
+    )
+}
+
+/// A `.dlc` of `package` holding `links`, each with what the container calls
+/// it, and the key service's answer for it.
+pub(super) fn dlc_of(package: &str, links: &[(String, Option<&str>)]) -> (Vec<u8>, String) {
     use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::NoPadding};
     use base64::{Engine as _, engine::general_purpose::STANDARD};
 
@@ -157,12 +169,20 @@ fn dlc_fixture(host: &str) -> (Vec<u8>, String) {
             .to_vec()
     };
     let e = |s: &str| STANDARD.encode(s);
+    let files: String = links
+        .iter()
+        .map(|(url, name)| {
+            let name = name.map(|n| format!("<filename>{}</filename>", e(n)));
+            format!(
+                "<file><url>{}</url>{}</file>",
+                e(url),
+                name.unwrap_or_default()
+            )
+        })
+        .collect();
     let xml = format!(
-        r#"<dlc><header/><content><package name="{}"><file><url>{}</url><filename>{}</filename></file><file><url>{}</url></file></package></content></dlc>"#,
-        e("My Package"),
-        e(&format!("http://{host}/files/one.bin")),
-        e("one.bin"),
-        e(&format!("http://{host}/files/two.bin")),
+        r#"<dlc><header/><content><package name="{}">{files}</package></content></dlc>"#,
+        e(package),
     );
     let file_key = *b"0123456789abcdef";
     let body = STANDARD.encode(encrypt(
@@ -1113,7 +1133,7 @@ pub(super) async fn start_server() -> (Server, u16) {
                     | "mix-named.html" | "real-links.html" => FC_GATE.into_response(),
                     // Another gate than the checkbox, past the check in front
                     // of the site.
-                    "other-gate.html" => "<h2>Security Check</h2><div class=\"other\"></div>".into_response(),
+                    p if p.starts_with("other-gate") => "<h2>Security Check</h2><div class=\"other\"></div>".into_response(),
                     _ => StatusCode::NOT_FOUND.into_response(),
                 }
             })
@@ -1240,6 +1260,13 @@ pub(super) async fn start_server() -> (Server, u16) {
         .route(
             "/DLC/{file}",
             get(|headers: HeaderMap, UrlPath(file): UrlPath<String>| async move {
+                if file == "refused.dlc" {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        [(header::HeaderName::from_static("cf-mitigated"), "challenge")],
+                    )
+                        .into_response();
+                }
                 if file != "abc123.dlc" {
                     return StatusCode::NOT_FOUND.into_response();
                 }
@@ -1671,6 +1698,8 @@ pub(super) async fn wait_for(
     loop {
         let s = engine.snapshot();
         if f(&s) {
+            let wrong = engine.audit();
+            assert!(wrong.is_empty(), "the list looks wrong: {wrong:#?}");
             return s;
         }
         assert!(

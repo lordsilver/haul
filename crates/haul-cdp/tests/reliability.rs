@@ -267,6 +267,32 @@ async fn a_browser_crash_ends_its_passes_and_the_next_one_opens() {
     daemon.shutdown().await;
 }
 
+/// Some pages stop their countdown while they do not have the focus, and a
+/// window gives it to one page at a time.
+#[tokio::test]
+async fn every_open_page_has_the_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(daemon) = chromium(dir.path()) else {
+        return;
+    };
+    let mut passes = Vec::new();
+    for site in ["one.example", "two.example", "three.example"] {
+        passes.push(daemon.open_pass(site, None).await.unwrap());
+    }
+    for pass in &mut passes {
+        let has = pass
+            .session_mut()
+            .evaluate_apart("document.hasFocus() && !document.hidden")
+            .await
+            .unwrap();
+        assert_eq!(has, json!(true));
+    }
+    for pass in passes {
+        pass.finish().await.unwrap();
+    }
+    daemon.shutdown().await;
+}
+
 /// `HAUL_SOAK` sets the number of contexts (30 by default).
 #[tokio::test]
 async fn opening_and_closing_contexts_returns_to_the_baseline() {

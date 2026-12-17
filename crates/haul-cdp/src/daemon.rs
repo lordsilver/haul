@@ -616,6 +616,17 @@ impl BrowserDaemon {
         let _ = race_cancel(cancel, session.call("Page.enable", json!({}))).await?;
         let _ = race_cancel(cancel, session.call("DOM.enable", json!({}))).await?;
         let _ = race_cancel(cancel, session.call("Network.enable", json!({}))).await?;
+        // Several pages are open at once and only one has the focus: a page
+        // that counts down only while it has it would never be done.
+        if self.host.config.kind == EngineKind::Chromium {
+            let focus = session.call(
+                "Emulation.setFocusEmulationEnabled",
+                json!({ "enabled": true }),
+            );
+            if let Err(e) = race_cancel(cancel, focus).await? {
+                tracing::debug!(site, error = %e, "the page may lose the focus");
+            }
+        }
         let capture_order = self.cookies.begin_capture(site);
         if let Err(e) = race_cancel(cancel, self.cookies.restore_into(&session, site)).await? {
             tracing::debug!(site, error = %e, "could not restore persisted cookies");

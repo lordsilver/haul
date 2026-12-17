@@ -114,6 +114,11 @@ pub struct Entry {
     /// they arrive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decrypt: Option<mega::Key>,
+    /// What the link holds, when the browser that handed it back fetched it
+    /// too (a container's `.dlc`): the site let the browser in, and may
+    /// still refuse Haul.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 /// What one source listed for one file, kept as it was read (plan §4.2):
@@ -478,7 +483,9 @@ fn group_listed(links: Vec<(String, Option<String>, Option<u64>)>) -> Vec<Entry>
     let files: Vec<Entry> = links
         .into_iter()
         .map(|(url, label, listed_size)| Entry {
-            name: label.or_else(|| guess_name(&url)),
+            name: label
+                .filter(|l| !names::names_its_site(l, &url))
+                .or_else(|| guess_name(&url)),
             listed_size,
             url,
             deferred: true,
@@ -573,6 +580,14 @@ pub async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveError> {
                 ..listed(title, links)
             })
         }
+    }
+}
+
+/// As [`unwrap`], for a link whose contents (`body`) came with it.
+pub async fn unwrap_body(cx: &Cx<'_>, url: &str, body: &str) -> Result<Unwrapped, ResolveError> {
+    match host_of(url).as_str() {
+        "filecrypt.cc" => filecrypt::unpack(cx, body.as_bytes()).await,
+        _ => unwrap(cx, url).await,
     }
 }
 

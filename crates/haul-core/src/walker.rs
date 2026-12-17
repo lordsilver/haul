@@ -25,6 +25,8 @@ pub struct Step {
     pub text: String,
     /// Where it links, when that is another site.
     pub leads: Option<String>,
+    /// A link to another place on its own page: pressed, it scrolls.
+    pub scrolls: bool,
 }
 
 /// What a walk does next on the page it is on.
@@ -38,6 +40,9 @@ pub enum Next<'a> {
     /// Nothing to do now: a captcha answers itself, a countdown runs, or
     /// the last press is still at work.
     Wait,
+    /// The last press led nowhere: go back to this page, which offers a
+    /// step not pressed yet.
+    Back(String),
     /// Nothing happened for [`Walker::IDLE`]: the walk is over.
     Over,
 }
@@ -50,12 +55,26 @@ pub struct WalkEnd {
     pub presses: u32,
     pub foreign: u32,
     pub credits: u32,
+    /// A countdown off the walk's own site was hurried.
+    pub hurried: bool,
+}
+
+/// A step about to be pressed.
+#[derive(Debug)]
+struct Proposal {
+    step: Step,
+    /// It is pressed off the walk's own site.
+    foreign: bool,
+    /// It is the page's only step.
+    single: bool,
+    /// The page offers others that were not pressed yet.
+    others: bool,
 }
 
 /// One pass's walk.
 #[derive(Debug)]
 pub struct Walker {
-    proposal: Option<(Step, bool, bool)>,
+    proposal: Option<Proposal>,
     dispatching: Option<Instant>,
     navigated: bool,
     attempted: Option<Instant>,
@@ -92,11 +111,20 @@ pub struct Walker {
     current_site: String,
     foreign_presses: u32,
     /// The page, without its fragment, of the last press counted against
-    /// [`Walker::MAX_FOREIGN_PRESSES`]: a press that took the walk on to
-    /// another page is given back, [`Walker::MAX_FOREIGN_PAGES`] times at
-    /// most (issue #95).
-    foreign_press_on: Option<String>,
+    /// [`Walker::MAX_FOREIGN_PRESSES`], and how many it took: when they took
+    /// the walk on to another page they are given back, for
+    /// [`Walker::MAX_FOREIGN_PAGES`] pages at most (issue #95).
+    foreign_press_on: Option<(String, u32)>,
     foreign_pages: u32,
+    /// The last press counts against [`Walker::MAX_FOREIGN_PRESSES`], until
+    /// a tab it opened shows that an advert took it.
+    counted: bool,
+    taken: u32,
+    /// The last page left with steps not pressed yet, to go back to.
+    fork: Option<String>,
+    backs: u32,
+    home_told: bool,
+    hurried: bool,
 }
 
 impl Walker {
@@ -131,13 +159,24 @@ impl Walker {
     /// hops between its own pages are same-site, and the press that lands
     /// somewhere new is spent there. Without a bound, a press that sent
     /// the page to an advertiser's article walks that article for as long
-    /// as it has buttons (issue #85).
+    /// as it has buttons (issue #85). A link that only scrolls its page
+    /// ([`Step::scrolls`]) leads nowhere and is not counted.
     pub const MAX_FOREIGN_PRESSES: u32 = 3;
-    /// Presses off the walk's own site that took it on to another page, and
-    /// so do not count against [`Walker::MAX_FOREIGN_PRESSES`]: a
-    /// shortener's chain of blog pages, each with its own countdown and
-    /// steps (issue #95). Past this, such presses count as any other.
+    /// Pages off the walk's own site whose presses took it on to another
+    /// page, and so do not count against [`Walker::MAX_FOREIGN_PRESSES`]: a
+    /// shortener's chain of blog pages, each with its own countdown and up
+    /// to three steps (issue #95). Past this, presses count for good.
     pub const MAX_FOREIGN_PAGES: u32 = 4;
+    /// Presses given back because an advert's tab took them: a button whose
+    /// first clicks only open adverts works on a later one.
+    pub const MAX_TAKEN: u32 = 8;
+    /// Times a walk goes back from where a press led nowhere to the page
+    /// before, for a step not pressed there yet: a fake button above the
+    /// real one.
+    pub const MAX_BACKS: u32 = 2;
+    /// Off its own site, with a page to go back to, a walk idles this long:
+    /// a countdown there has ended by then.
+    pub const LOST: Duration = Duration::from_secs(25);
     /// Distinct sites a walk may be on, its own included: past this the
     /// browser refuses the navigation, as it refuses an unsolicited one.
     pub const MAX_SITES: usize = 4;
@@ -166,7 +205,30 @@ impl Walker {
             foreign_presses: 0,
             foreign_press_on: None,
             foreign_pages: 0,
+            counted: false,
+            taken: 0,
+            fork: None,
+            backs: 0,
+            home_told: false,
+            hurried: false,
         }
+    }
+
+    /// The site the walk set out from, told once, when its first page is
+    /// there: the countdowns of the pages after it may be hurried anywhere
+    /// but on that site.
+    pub fn hurry_past(&mut self) -> Option<String> {
+        if self.home_told {
+            return None;
+        }
+        let home = self.sites.first().cloned();
+        self.home_told = home.is_some();
+        home
+    }
+
+    /// The page the walk is on had a countdown hurried.
+    pub fn countdown_hurried(&mut self) {
+        self.hurried = true;
     }
 
     /// The browser asks for the walk's first page at `now`: the hops on the
@@ -176,6 +238,45 @@ impl Walker {
         self.moved = now;
         self.busy = now;
         self.page_since = now;
+    }
+
+    /// A click opened a tab at `now`. Right after a press that counts, an
+    /// advert took it: the press is given back.
+    pub fn tab_opened(&mut self, now: Instant) {
+        let just = self
+            .last_press
+            .is_some_and(|at| now.duration_since(at) <= Self::EVERY);
+        if !just || !self.counted || self.taken >= Self::MAX_TAKEN {
+            return;
+        }
+        self.counted = false;
+        self.taken += 1;
+        self.foreign_presses = self.foreign_presses.saturating_sub(1);
+        if let Some((_, took)) = &mut self.foreign_press_on {
+            *took = took.saturating_sub(1);
+        }
+    }
+
+    /// Whether the walk has been on `site`.
+    pub fn been_on(&self, site: &str) -> bool {
+        self.sites.iter().any(|s| s == site)
+    }
+
+    /// The walk is over, or goes back to a page with a step left to press.
+    fn give_up<'a>(&mut self, now: Instant) -> Next<'a> {
+        let here = without_fragment(&self.page);
+        match self.fork.take().filter(|page| page != here) {
+            Some(page) if self.backs < Self::MAX_BACKS => {
+                self.backs += 1;
+                self.foreign_presses = 0;
+                self.foreign_press_on = None;
+                self.counted = false;
+                self.moved = now;
+                self.busy = now;
+                Next::Back(page)
+            }
+            _ => Next::Over,
+        }
     }
 
     /// Whether the page may go to another site at `now`: on the way to its
@@ -228,16 +329,15 @@ impl Walker {
             self.page = address.to_string();
         }
         if changed {
-            // The last press off the walk's site took it on to another page
-            // (a fragment only scrolls): that press is given back.
-            if self
+            // The presses off the walk's site took it on to another page (a
+            // fragment only scrolls): all that page took are given back.
+            if let Some((_, took)) = self
                 .foreign_press_on
-                .take_if(|on| without_fragment(address) != on.as_str())
-                .is_some()
+                .take_if(|(on, _)| without_fragment(address) != on.as_str())
                 && self.foreign_pages < Self::MAX_FOREIGN_PAGES
             {
                 self.foreign_pages += 1;
-                self.foreign_presses = self.foreign_presses.saturating_sub(1);
+                self.foreign_presses = self.foreign_presses.saturating_sub(took);
             }
             self.attempted = None;
             self.previous_label = None;
@@ -324,7 +424,7 @@ impl Walker {
         // walk is pressing on someone else's page (issue #85): over, with
         // where it ended told by [`Walker::left_site`].
         if foreign && self.foreign_presses >= Self::MAX_FOREIGN_PRESSES {
-            return Next::Over;
+            return self.give_up(now);
         }
         let Some(step) = steps
             .iter()
@@ -332,7 +432,12 @@ impl Walker {
             .min_by_key(|s| (presses(s), worded(s)))
             .filter(|_| self.presses < Self::IN_ALL)
         else {
-            return self.idle(now);
+            let lost = foreign && self.fork.is_some() && self.backs < Self::MAX_BACKS;
+            let idle = if lost { Self::LOST } else { Self::IDLE };
+            if now.duration_since(self.busy) < idle {
+                return Next::Wait;
+            }
+            return self.give_up(now);
         };
         if let Some(at) = self.attempted {
             if now.duration_since(self.busy) >= Self::IDLE {
@@ -342,14 +447,22 @@ impl Walker {
                 return Next::Wait;
             }
         }
+        let others = steps
+            .iter()
+            .any(|s| s.key != step.key && !s.scrolls && presses(s) == 0);
         self.attempted = Some(now);
-        self.proposal = Some((step.clone(), foreign, steps.len() == 1));
+        self.proposal = Some(Proposal {
+            step: step.clone(),
+            foreign,
+            single: steps.len() == 1,
+            others,
+        });
         Next::Press(step)
     }
 
     /// A redirect can reach Fetch before the input acknowledgement.
     pub fn begin_dispatch(&mut self, step: &Step, now: Instant) -> bool {
-        if self.dispatching.is_some() || self.proposal.as_ref().is_none_or(|p| &p.0 != step) {
+        if self.dispatching.is_some() || self.proposal.as_ref().is_none_or(|p| &p.step != step) {
             return false;
         }
         self.dispatching = Some(now);
@@ -358,7 +471,7 @@ impl Walker {
 
     /// Charge a proposal once after dispatch. Abandoned proposals only pace retries.
     pub fn finish_dispatch(&mut self, step: &Step, acknowledged: bool) -> bool {
-        if self.proposal.as_ref().is_none_or(|p| &p.0 != step) {
+        if self.proposal.as_ref().is_none_or(|p| &p.step != step) {
             return false;
         }
         let Some(now) = self.dispatching.take() else {
@@ -368,13 +481,29 @@ impl Walker {
             self.proposal = None;
             return false;
         }
-        let Some((_, foreign, single)) = self.proposal.take() else {
+        let Some(Proposal {
+            foreign,
+            single,
+            others,
+            ..
+        }) = self.proposal.take()
+        else {
             return false;
         };
         self.attempted = None;
-        if foreign {
+        let page = without_fragment(&self.page);
+        if others {
+            self.fork = Some(page.to_string());
+        } else if self.fork.as_deref() == Some(page) {
+            self.fork = None;
+        }
+        self.counted = foreign && !step.scrolls;
+        if self.counted {
             self.foreign_presses += 1;
-            self.foreign_press_on = Some(without_fragment(&self.page).to_string());
+            match &mut self.foreign_press_on {
+                Some((on, took)) if on == page => *took += 1,
+                on => *on = Some((page.to_string(), 1)),
+            }
         }
         *self
             .pressed
@@ -407,14 +536,6 @@ impl Walker {
         }
         next
     }
-    fn idle<'a>(&self, now: Instant) -> Next<'a> {
-        if now.duration_since(self.busy) >= Self::IDLE {
-            Next::Over
-        } else {
-            Next::Wait
-        }
-    }
-
     /// Redacted accounting for a terminal walk observation.
     pub fn end(&self, now: Instant, waits: bool, choices: usize) -> WalkEnd {
         let reason = if now.duration_since(self.started) >= Self::LONGEST {
@@ -441,6 +562,7 @@ impl Walker {
             presses: self.presses,
             foreign: self.foreign_presses,
             credits: self.foreign_pages,
+            hurried: self.hurried,
         }
     }
 
@@ -483,6 +605,7 @@ mod tests {
                 key: (*k).into(),
                 text: (*k).into(),
                 leads: None,
+                scrolls: false,
             })
             .collect()
     }
@@ -571,6 +694,31 @@ mod tests {
             Next::Over,
             "past the pages given back, the budget ends the walk"
         );
+        // All the presses a page took are given back once it leads on: these
+        // pages want three each, the second one a press on its scrolled
+        // address.
+        let mut w = Walker::new(t);
+        assert_eq!(w.next(PAGE, &home, false, t), Next::Press(&home[0]));
+        let mut s = 10;
+        for page in 1..=Walker::MAX_FOREIGN_PAGES + 1 {
+            let article = format!("https://articles.example/story{page}");
+            let scrolled = format!("{article}#next");
+            for (address, words) in [
+                (&article, "0 Verify"),
+                (&article, "0 Continue"),
+                (&scrolled, "0 Continue next"),
+            ] {
+                assert!(
+                    matches!(
+                        w.next(address, &steps(&[words]), false, at(s)),
+                        Next::Press(_)
+                    ),
+                    "{words} on article {page}"
+                );
+                s += 10;
+            }
+        }
+        assert_eq!(w.next(last, &away, false, at(s)), Next::Over);
         // Presses that only scroll the page are not given back.
         let mut w = Walker::new(t);
         assert_eq!(w.next(PAGE, &home, false, t), Next::Press(&home[0]));
@@ -589,6 +737,80 @@ mod tests {
             Next::Press(_)
         ));
         assert_eq!(w.next(story, &away, false, at(40)), Next::Over);
+    }
+
+    /// A press whose click opened a tab went to an advert, and is given back,
+    /// so a button that works on its third click gets it; adverts without
+    /// end still end the walk.
+    #[test]
+    fn a_press_an_adverts_tab_took_is_given_back() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = Walker::new(t);
+        let home = steps(&["0 Continue"]);
+        assert_eq!(w.next(PAGE, &home, false, t), Next::Press(&home[0]));
+        let mut pressed = 0;
+        for i in 0..40 {
+            // A page with ever new steps, every one of them an advert's.
+            let away = steps(&[&format!("{i} Get Link")]);
+            let now = at(10 + i * 5);
+            if w.next("https://articles.example/story", &away, false, now) == Next::Over {
+                break;
+            }
+            pressed += 1;
+            w.tab_opened(now + Duration::from_secs(1));
+            // Only once for a press, and not for a tab long after one.
+            w.tab_opened(now + Duration::from_secs(1));
+            w.tab_opened(now + Duration::from_secs(4));
+        }
+        assert_eq!(pressed, Walker::MAX_TAKEN + Walker::MAX_FOREIGN_PRESSES);
+    }
+
+    /// Where a press led nowhere, the walk goes back to the page before for
+    /// the step it has not pressed, and is over when there is none.
+    #[test]
+    fn a_walk_goes_back_from_a_dead_end_for_a_step_not_pressed() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = Walker::new(t);
+        let two = steps(&["0 Get Link", "1 Get Link"]);
+        assert_eq!(w.next(PAGE, &two, false, t), Next::Press(&two[0]));
+        let advert = "https://ads.example/landing";
+        assert_eq!(w.next(advert, &[], false, at(5)), Next::Wait);
+        assert_eq!(w.next(advert, &[], false, at(29)), Next::Wait);
+        assert_eq!(
+            w.next(advert, &[], false, at(30)),
+            Next::Back(PAGE.to_string())
+        );
+        assert!(w.may_leave(at(31)), "the way back");
+        assert_eq!(w.next(PAGE, &two, false, at(32)), Next::Press(&two[1]));
+        // Both were pressed: nothing to go back for.
+        assert_eq!(w.next(advert, &[], false, at(40)), Next::Wait);
+        assert_eq!(w.next(advert, &[], false, at(84)), Next::Wait);
+        assert_eq!(w.next(advert, &[], false, at(85)), Next::Over);
+    }
+
+    /// A link to a place on its own page is pressed while a countdown runs,
+    /// and leaves the presses for the steps that lead on (issue #95).
+    #[test]
+    fn a_link_that_only_scrolls_spends_no_press_off_the_walks_site() {
+        let t = Instant::now();
+        let at = |s: u64| t + Duration::from_secs(s);
+        let mut w = Walker::new(t);
+        let home = steps(&["0 Continue"]);
+        assert_eq!(w.next(PAGE, &home, false, t), Next::Press(&home[0]));
+        let story = "https://articles.example/story#next";
+        let mut down = steps(&["0 Continue..."]);
+        down[0].scrolls = true;
+        for i in 0..Walker::AT_MOST {
+            assert_eq!(
+                w.next(story, &down, false, at(10 + u64::from(i) * 5)),
+                Next::Press(&down[0])
+            );
+        }
+        assert_eq!(w.next(story, &down, false, at(50)), Next::Wait);
+        let link = steps(&["1 Continue to your link"]);
+        assert_eq!(w.next(story, &link, false, at(55)), Next::Press(&link[0]));
     }
 
     /// Sites past the budget are refused before they are visited; a site
@@ -739,6 +961,7 @@ mod tests {
             key: key.into(),
             text: text.into(),
             leads: None,
+            scrolls: false,
         };
         let mut w = Walker::new(t);
         let before = [step("4 Continue...", "Continue...")];

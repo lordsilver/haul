@@ -1487,6 +1487,33 @@ async fn event_interest_filters_noisy_telemetry() {
                         .await
                         .unwrap();
                 }
+            } else if method == "Test.downloads" {
+                // More files than any page starts, after a page that asked
+                // for more than fits and then moved on more than fits.
+                for i in 0..600 {
+                    let event = json!({"sessionId":"s1","method":"Network.responseReceived","params":{"requestId":i}});
+                    sink.send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                for _ in 0..1100 {
+                    let event =
+                        json!({"sessionId":"s1","method":"Page.loadEventFired","params":{}});
+                    sink.send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                for i in 0..500 {
+                    let event = json!({"method":"Browser.downloadWillBegin","params":{"frameId":"t1","guid":format!("f{i}"),"url":"https://site.example/file.bin"}});
+                    sink.send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                sink.send(Message::Text(
+                    json!({"id":id,"result":{}}).to_string().into(),
+                ))
+                .await
+                .unwrap();
             } else if method == "Test.detach" {
                 for event in [
                     json!({"sessionId":"s1","method":"Page.frameAttached","params":{"frameId":"child"}}),
@@ -1547,6 +1574,7 @@ async fn event_interest_filters_noisy_telemetry() {
     sess.set_event_interest(EventInterest::NavigationNetworkAndDownloads);
     sess.call("Test.pressure", json!({})).await.unwrap();
     assert_eq!(sess.dropped_events(), 512);
+    assert_eq!(sess.dropped_page_events(), 0);
     assert_eq!(sess.buffered_events(), 516);
     for i in 0..512 {
         assert_eq!(sess.try_recv_event().unwrap().params["requestId"], i);
@@ -1564,6 +1592,17 @@ async fn event_interest_filters_noisy_telemetry() {
         0,
         "late progress must not survive completion"
     );
+
+    // What a page did is told apart from what it asked for, and neither
+    // takes the room kept for its files.
+    sess.call("Test.downloads", json!({})).await.unwrap();
+    assert_eq!(sess.dropped_events(), 512 + 88 + 76);
+    assert_eq!(sess.dropped_page_events(), 76);
+    let mut files = 0;
+    while let Some(event) = sess.try_recv_event() {
+        files += usize::from(event.method == "Browser.downloadWillBegin");
+    }
+    assert_eq!(files, 500);
 }
 
 #[tokio::test]

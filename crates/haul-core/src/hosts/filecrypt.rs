@@ -14,7 +14,7 @@
 //! a client without them must. The solved page holds the container's links
 //! twice: as Click'n'Load data, encrypted with a key beside it, which Haul
 //! decrypts itself, and as a `.dlc`, unpacked through JDownloader's key
-//! service, the fallback. A solve turned away, or a gate Haul cannot answer
+//! service, the fallback. A solve turned away, or a gate only a browser gets past
 //! (a picture puzzle, a captcha of another kind), waits for a person, or for
 //! the desktop app's browser, out of sight; the desktop app's browser hands
 //! back what the solved page shows (`handoff.js`): the parts of it read
@@ -34,8 +34,8 @@ use serde::Serialize;
 use sha1::{Digest, Sha1};
 
 use super::{
-    Cx, Entry, ResolveError, StopOnDrop, Unwrapped, gone_or_broken, group_listed, guess_name,
-    is_text_html, page_text, rate_limited,
+    Cx, Entry, ResolveError, StopOnDrop, Unwrapped, gone_or_broken, group_listed, is_text_html,
+    page_text, rate_limited,
 };
 use crate::container;
 
@@ -737,8 +737,8 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
     ))
 }
 
-/// The container a solved page's `.dlc` id names, unpacked through
-/// JDownloader's key service. The `.dlc` link is not gated.
+/// The container a solved page's `.dlc` id names. The `.dlc` link is not
+/// gated, but Cloudflare's check may stand before it as before any page.
 async fn from_dlc(cx: &Cx<'_>, id: &str) -> Result<Unwrapped, ResolveError> {
     let r = cx
         .http
@@ -765,19 +765,22 @@ async fn from_dlc(cx: &Cx<'_>, id: &str) -> Result<Unwrapped, ResolveError> {
         ));
     }
     let bytes = super::read_bounded(r, super::DLC_LIMIT).await?;
+    unpack(cx, &bytes).await
+}
+
+/// The links of a `.dlc`'s `bytes`, unpacked through JDownloader's key
+/// service: one entry for each file, with all its hosts, as the rows of the
+/// page's table give them ([`shown`]).
+pub(super) async fn unpack(cx: &Cx<'_>, bytes: &[u8]) -> Result<Unwrapped, ResolveError> {
     if bytes.trim_ascii().is_empty() {
         // What filecrypt.cc sends for an id its page has not handed out.
         return Err(ResolveError::failed(
             "sent an empty .dlc: use the .dlc link its solved page offers",
         ));
     }
-    let links = container::parse_dlc(
-        &cx.key_service.client,
-        &cx.cfg.endpoints.dlc_service,
-        &bytes,
-    )
-    .await
-    .map_err(ResolveError::failed)?;
+    let links = container::parse_dlc(&cx.key_service.client, &cx.cfg.endpoints.dlc_service, bytes)
+        .await
+        .map_err(ResolveError::failed)?;
     if links.is_empty() {
         return Err(ResolveError::failed("the .dlc held no links"));
     }
@@ -787,19 +790,49 @@ async fn from_dlc(cx: &Cx<'_>, id: &str) -> Result<Unwrapped, ResolveError> {
         .map(|link| link.package.trim())
         .find(|package| !package.is_empty())
         .map(str::to_string);
-    let files = links
+    let listing = links
+        .iter()
+        .enumerate()
+        .map(|(at, link)| super::Listed {
+            urls: vec![link.url.clone()],
+            at: at as u32 + 1,
+            label: link.name.clone(),
+            ..super::Listed::default()
+        })
+        .collect();
+    // Each package is a set of its own: files are only merged within one.
+    let mut packages: Vec<(String, Vec<container::Link>)> = Vec::new();
+    let mut seen = HashSet::new();
+    for link in links {
+        if !seen.insert(link.url.clone()) {
+            continue;
+        }
+        match packages.iter_mut().find(|(name, _)| *name == link.package) {
+            Some((_, held)) => held.push(link),
+            None => packages.push((link.package.clone(), vec![link])),
+        }
+    }
+    let files = packages
         .into_iter()
-        .map(|link| Entry {
-            name: link.name.or_else(|| guess_name(&link.url)),
-            package: (!link.package.is_empty()).then_some(link.package),
-            url: link.url,
-            deferred: true,
-            ..Entry::default()
+        .flat_map(|(package, links)| {
+            let names = super::names::hint_labels(links.iter().map(|l| l.name.clone()).collect());
+            let links = links
+                .into_iter()
+                .zip(names)
+                .map(|(link, name)| (link.url, name, None));
+            let package = (!package.is_empty()).then_some(package);
+            group_listed(links.collect())
+                .into_iter()
+                .map(move |entry| Entry {
+                    package: package.clone(),
+                    ..entry
+                })
         })
         .collect();
     Ok(Unwrapped {
         title,
         files,
+        listing,
         ..Unwrapped::default()
     })
 }

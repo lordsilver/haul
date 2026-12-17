@@ -1211,6 +1211,8 @@ struct Handed {
     name: Option<String>,
     #[serde(default)]
     size: Option<u64>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 /// What the hand-off script says, as a link to `haul.invalid` it sends the
@@ -1352,6 +1354,7 @@ fn hand_over(
                 url: f.url,
                 name: f.name.filter(|n| !n.is_empty()),
                 size: f.size,
+                body: f.body,
                 headers,
                 ..hosts::Entry::default()
             }
@@ -1462,6 +1465,7 @@ impl Capture {
             url: url.to_string(),
             name,
             size: None,
+            body: None,
         };
         self.take_files(vec![(url, file)], None, None);
     }
@@ -1567,6 +1571,7 @@ impl Capture {
                     url: link.to_string(),
                     name: file.name,
                     size: file.size,
+                    body: file.body,
                 })
                 .collect();
             let said = PageSaid::Files {

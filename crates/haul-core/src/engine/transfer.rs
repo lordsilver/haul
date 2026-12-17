@@ -208,7 +208,14 @@ impl Engine {
                 // A wrapper holds files, not a file: they join the queue, not
                 // started, and the row keeps what it found.
                 if hosts::lists(source) || self.lock().items.get(id).is_some_and(|i| i.wrapper) {
-                    let found = or_cancel(cancel, hosts::unwrap(&cx, source)).await??;
+                    let body = pre.as_ref().and_then(|p| p.body.as_deref());
+                    let unwrapping = async {
+                        match body {
+                            Some(body) => hosts::unwrap_body(&cx, source, body).await,
+                            None => self.unwrap_at_pace(&cx, source).await,
+                        }
+                    };
+                    let found = or_cancel(cancel, unwrapping).await??;
                     self.take_unwrapped(id, source, found);
                     return Ok(Outcome::Unwrapped);
                 }
@@ -313,6 +320,7 @@ impl Engine {
             {
                 it.retries = 0;
                 it.busy = 0;
+                it.hand_backs = 0;
             }
             match result {
                 Ok(Outcome::Gone | Outcome::Unwrapped) => {}
@@ -384,6 +392,10 @@ impl Engine {
                             && it.page == crate::item::PageTurn::WithPerson
                         {
                             it.page = crate::item::PageTurn::InTurn;
+                        } else if passes && it.page_tried.contains(url) {
+                            // What its page handed back was refused, and the
+                            // page has had its turns: the timer's next.
+                            it.page = crate::item::PageTurn::WithPerson;
                         }
                         it.set_error(message, Trouble::Needs(need));
                         it.status = Status::Queued;

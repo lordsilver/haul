@@ -141,7 +141,7 @@ async fn a_dlc_link_is_a_wrapper_that_unpacks_its_container() {
     assert!(s.items.iter().all(|i| i.status.as_str() == "paused"));
 }
 
-/// A container whose gate Haul cannot answer waits for a person; the page
+/// A container whose gate only a browser gets past waits for a person; the page
 /// the browser then shows (the parts of it Haul reads) unpacks it as Haul's
 /// own read of the page would, while a page still at its gate changes
 /// nothing.

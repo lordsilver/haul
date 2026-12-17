@@ -965,7 +965,7 @@ async fn a_container_behind_another_gate_is_passed_in_the_browser() {
     let s = wrapper_settled(&engine, "passing").await;
     assert!(!engine.takes_clearance(page));
     let said = &s.wrappers[0].error;
-    assert!(said.contains("gate Haul cannot answer"), "{said}");
+    assert!(said.contains("gate only a browser gets past"), "{said}");
 
     // What the browser then shows unpacks it, as for any page handed over.
     let host = t.ip.trim_start_matches("http://");
@@ -1467,4 +1467,182 @@ async fn confirmed_parts_schedule_before_unassigned_and_resolve_folds_duplicate(
         "dedupe aborted duplicate transfer before fetching bytes"
     );
     assert!(first_part < t.server.at("/api/file/ex5").unwrap());
+}
+
+/// A container's page passes every time, but the link it hands back is
+/// refused every time. Each refusal used to send the row straight back to
+/// its page, with every count started over: one container was opened some
+/// fifty times a minute until its site shut the address out.
+#[tokio::test]
+async fn a_page_whose_links_are_refused_is_not_opened_without_end() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.set_pages_pass(true);
+    let page = "https://filecrypt.cc/Container/cf-always.html";
+    engine.add_text(page, "");
+    let mut passes = 0;
+    let end = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let s = engine.snapshot();
+        let w = &s.wrappers[0];
+        match w.status.as_str() {
+            "passing" => {
+                let file = haul_core::hosts::Entry {
+                    url: "https://filecrypt.cc/DLC/refused.dlc".into(),
+                    ..Default::default()
+                };
+                let run = browser_run(&engine, &w.id);
+                passes += 1;
+                assert!(passes <= 3, "the page is opened again and again");
+                assert!(engine.page_files(&run, vec![file]).unwrap());
+            }
+            "waiting" => break,
+            _ => {}
+        }
+        assert!(tokio::time::Instant::now() < end, "{w:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(passes, 3);
+    assert!(
+        engine.snapshot().wrapper_cards[0].again > 0,
+        "tried again on its timer"
+    );
+}
+
+/// The browser hands back what a container's link holds with the link, so
+/// Haul asks the site nothing for it.
+#[tokio::test]
+async fn a_container_fetched_by_the_browser_is_unpacked_from_there() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.set_pages_pass(true);
+    engine.add_text("https://filecrypt.cc/Container/cf-always.html", "");
+    let s = wrapper_settled(&engine, "passing").await;
+    let host = t.ip.trim_start_matches("http://");
+    let links = [(format!("http://{host}/files/one.bin"), Some("one.bin"))];
+    let file = haul_core::hosts::Entry {
+        url: "https://filecrypt.cc/DLC/refused.dlc".into(),
+        body: Some(String::from_utf8(dlc_of("Example.Set", &links).0).unwrap()),
+        ..Default::default()
+    };
+    let run = browser_run(&engine, &s.wrappers[0].id);
+    assert!(engine.page_files(&run, vec![file]).unwrap());
+    wrapper_settled(&engine, "done").await;
+    let s = engine.snapshot();
+    assert_eq!(s.items.len(), 1);
+    assert_eq!(s.items[0].name, "one.bin");
+}
+
+/// A container service names each link by what the host's page was titled
+/// when it looked: a check's page, a notice, a name with words after it, or
+/// nothing at all. One file on nine hosts is one row all the same, and an
+/// archive's parts stay apart.
+#[tokio::test]
+async fn one_file_is_one_row_whatever_its_hosts_pages_were_titled() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    let unpacked = async |container: &str, package: &str, links: &[(&str, Option<&str>)]| {
+        let before = engine.snapshot().items.len();
+        engine.add_text(container, "");
+        let id = wait_for(&engine, "the container", |s| {
+            s.wrappers
+                .iter()
+                .any(|w| w.url == container && w.status.as_str() == "captcha")
+        })
+        .await
+        .wrappers
+        .iter()
+        .find(|w| w.url == container)
+        .unwrap()
+        .id
+        .clone();
+        let links: Vec<_> = links.iter().map(|(u, n)| (u.to_string(), *n)).collect();
+        let file = haul_core::hosts::Entry {
+            url: "https://filecrypt.cc/DLC/refused.dlc".into(),
+            body: Some(String::from_utf8(dlc_of(package, &links).0).unwrap()),
+            ..Default::default()
+        };
+        let run = browser_run(&engine, &id);
+        assert!(engine.page_files(&run, vec![file]).unwrap());
+        wait_for(&engine, "its files", |s| {
+            s.items.len() > before
+                && s.wrappers
+                    .iter()
+                    .any(|w| w.id == id && w.status.as_str() == "done")
+        })
+        .await;
+        engine.snapshot().items.split_off(before)
+    };
+    let update = unpacked(
+        "https://filecrypt.cc/Container/other-gate.html",
+        "Example.Set.Update",
+        &[
+            ("https://one.example/a1", None),
+            ("https://two.example/b2", Some("Just a moment...")),
+            ("https://three.example/c3", Some("example.rar")),
+            (
+                "https://four.example/d4",
+                Some("example.rar  Compressed archive file"),
+            ),
+            ("https://five.example/e5", Some("Down for Maintenance")),
+            ("https://six.example/f6", Some("Six.example")),
+            ("https://seven.example/0a/example.rar", Some("Error 502")),
+            ("https://eight.example/g8", Some("n.A.")),
+            ("https://nine.example/h9", Some("Example Set v1.0.10")),
+        ],
+    )
+    .await;
+    let rows: Vec<_> = update
+        .iter()
+        .map(|i| (i.name.as_str(), i.mirrors.len()))
+        .collect();
+    assert_eq!(rows, [("example.rar", 9)]);
+
+    let set = unpacked(
+        "https://filecrypt.cc/Container/other-gate-2.html",
+        "Example.Set",
+        &[
+            (
+                "https://seven.example/1a/example.part1.rar",
+                Some("Down for Maintenance"),
+            ),
+            (
+                "https://seven.example/2b/example.part2.rar",
+                Some("Down for Maintenance"),
+            ),
+        ],
+    )
+    .await;
+    let rows: Vec<_> = set
+        .iter()
+        .map(|i| (i.name.as_str(), i.mirrors.len()))
+        .collect();
+    assert_eq!(rows, [("example.part1.rar", 1), ("example.part2.rar", 1)]);
+}
+
+/// A page with many containers on one site: they are asked for at the pace
+/// any site is asked about files, not all in one second. One that was turned
+/// Haul's whole address away, for the containers it had let in before too.
+#[tokio::test]
+async fn a_pages_containers_are_not_all_asked_for_at_once() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    let pages: Vec<String> = (1..=7)
+        .map(|n| format!("other-gate-pace{n}.html"))
+        .collect();
+    let links: Vec<String> = pages
+        .iter()
+        .map(|p| format!("https://filecrypt.cc/Container/{p}"))
+        .collect();
+    let started = std::time::Instant::now();
+    engine.add_text(&links.join("\n"), "");
+    wait_for(&engine, "every container asked for", |_| {
+        pages.iter().all(|p| container_asks(p) > 0)
+    })
+    .await;
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(2),
+        "all asked for within {:?}",
+        started.elapsed()
+    );
 }

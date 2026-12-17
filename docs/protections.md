@@ -92,6 +92,32 @@ no code for them: their pages are walked. Each front page answered on 2026-12-17
 `ouo.io`, `ouo.press`, `linkjust.com` and `work.ink` answered with a check. Being on
 the list says nothing of whether a walk reaches the end.
 
+## What an answer means
+
+On a site Haul has no code for, every request it makes (the download's own, its
+try with Chrome's handshake, a lookup, a page read for its links) is judged by
+the same table, `answer` in `generic.rs`. The first row that fits counts. A test
+holds the table, and a new kind of answer does not compile without a place in it.
+
+| Answer | Means | A download | A lookup |
+| --- | --- | --- | --- |
+| 429, whatever else it carries | too many requests | waits as `Retry-After` says, else 90 s; a day at most | says nothing |
+| Any status with `cf-mitigated: challenge` | Cloudflare's check | Chrome's handshake, the embedded solver, then a browser | Chrome's handshake, then a browser |
+| 202 with `x-amzn-waf-action: challenge`, 405 with `captcha` | AWS WAF's check, named as such | the same | the same |
+| Both vendors' headers at once | a check, of no certain vendor | the same | the same |
+| 503 | the host is busy | waits, as for 429 | says nothing |
+| 202, 204 | a job still queued, or nothing | asked again shortly | says nothing; a page sent with a 202 is read |
+| 404, 410 | nothing there | fails this link for now and is tried again later; a 404 to `HEAD` alone is asked once more with `GET` | gone |
+| Other 5xx | the host's own trouble | fails this link for now | a name in its headers, if any |
+| Other 4xx, `cf-mitigated: block` and an AWS action with another status included | refused, no check named | a browser opens the page | a name in its headers, if any |
+| Below 400 | the file, or a page | taken; a page is searched for its gate | read |
+
+What the embedded solver says of its own run is only logged. Whether it passed,
+was refused, ran out of time or memory, or was cancelled, the address is asked
+for once more and that answer is judged by the table. Cookies are handed on only
+when the last page it saw was no check and no refusal. A download that is stopped
+cancels its solve, and its place among the four is free once the solve has ended.
+
 ## Caveats
 
 - Apex probes cannot see path-scoped rules: real file links on MediaFire,

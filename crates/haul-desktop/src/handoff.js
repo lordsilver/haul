@@ -342,10 +342,11 @@
         // The status may not be there yet as the document starts.
         notFound();
         document.addEventListener("DOMContentLoaded", notFound);
+        let asking = false;
         const look = () => {
           // The link table comes after the buttons: read the page once it
           // is all there, not as it is parsed.
-          if (handed || document.readyState === "loading") return;
+          if (handed || asking || document.readyState === "loading") return;
           const button = document.querySelector('[onclick*="DownloadDLC"]');
           const attribute = button?.getAttribute("onclick").match(/getAttribute\(\s*['"]([\w-]+)['"]\s*\)/)?.[1];
           const id = attribute && button.getAttribute(attribute);
@@ -363,7 +364,14 @@
             })
             .map((e) => e.outerHTML)
             .join("\n");
-          hand([{ url: `/DLC/${id}.dlc` }], page);
+          // Fetched here, where the site has let the browser in: it may
+          // still turn away Haul's own request for the same link.
+          const link = `/DLC/${id}.dlc`;
+          asking = true;
+          fetch(link, { signal: AbortSignal.timeout(8000) })
+            .then(async (r) => (r.ok && !/html/i.test(r.headers.get("content-type") ?? "") ? (await r.text()).trim() : ""))
+            .catch(() => "")
+            .then((body) => hand([{ url: link, ...(body ? { body } : {}) }], page));
         };
         new MutationObserver(look).observe(document, { subtree: true, childList: true });
         document.addEventListener("DOMContentLoaded", look);

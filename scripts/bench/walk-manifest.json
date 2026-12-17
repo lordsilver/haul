@@ -130,5 +130,37 @@
   {
     "id": "walk-033",
     "name": "the last press allowed off its site, whose page takes its time"
+  },
+  {
+    "id": "walk-034",
+    "name": "a page that makes thousands of requests before its button"
+  },
+  {
+    "id": "walk-035",
+    "name": "two blog pages that want three presses each"
+  },
+  {
+    "id": "walk-036",
+    "name": "a Generate Link that only starts a countdown, beside a link that scrolls"
+  },
+  {
+    "id": "walk-037",
+    "name": "half a minute of countdown that only the page itself counts"
+  },
+  {
+    "id": "walk-038",
+    "name": "an article's countdown that its server checks"
+  },
+  {
+    "id": "walk-039",
+    "name": "buttons whose first two clicks only open adverts"
+  },
+  {
+    "id": "walk-040",
+    "name": "a fake Get Link above the real one"
+  },
+  {
+    "id": "walk-041",
+    "name": "a press that opens the next page in a new tab and sends this one to an advert"
   }
 ]

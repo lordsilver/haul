@@ -375,6 +375,9 @@ pub(crate) struct Item {
     /// Automatic retries of the whole download after it failed.
     #[serde(skip)]
     pub auto_retries: u32,
+    /// Links its page handed back since anything last came of one.
+    #[serde(skip)]
+    pub hand_backs: u32,
     /// When the next automatic retry happens.
     #[serde(skip)]
     pub retry_at: Option<Instant>,
@@ -647,6 +650,7 @@ impl Item {
         self.clear_error();
         self.retries = 0;
         self.auto_retries = 0;
+        self.hand_backs = 0;
         self.retry_at = None;
         self.page_puzzles.clear();
         self.page = match self.page {

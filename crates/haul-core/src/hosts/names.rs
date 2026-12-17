@@ -80,6 +80,44 @@ pub fn site_of(url: &str) -> String {
 
 pub(super) static FILE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.\w{2,5}$").unwrap());
 
+/// A file's name followed by more words, as some hosts title their pages
+/// (`video.rar  Compressed archive file`).
+static NAME_THEN_WORDS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?i)^(.+?\.(?:{FILE_EXTENSIONS}))\s+\S")).unwrap());
+
+/// A name that ends in an extension files go by.
+static KNOWN_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(?i)\.(?:{FILE_EXTENSIONS})$")).unwrap());
+
+/// The file a label beside a link names, if it names one: the one place text
+/// a source shows becomes a file's name. A container service stores what each
+/// host's page was titled when it looked, so a label may be a check's
+/// (`Just a moment...`), a notice (`Down for Maintenance`) or a name with
+/// words after it; as names, the first two would make one file of unrelated
+/// links, and the last would keep a file from its copies.
+pub(crate) fn file_label(raw: &str) -> Option<String> {
+    let label = decode_entities(raw.trim());
+    let name = match NAME_THEN_WORDS.captures(&label) {
+        Some(c) if !KNOWN_FILE.is_match(&label) => c.get(1).expect("the name").as_str(),
+        _ => label.as_str(),
+    };
+    // A version (`Example v1.0.10`) ends in no extension; a split file's
+    // part (`.001`) does.
+    let ends = name.rsplit('.').next().unwrap_or_default();
+    let version = ends.bytes().all(|b| b.is_ascii_digit()) && ends.len() != 3;
+    (FILE_NAME.is_match(name)
+        && !version
+        && super::page_extension_of(name).is_none()
+        && !name.contains("://"))
+    .then(|| name.to_string())
+}
+
+/// Whether `label` is only the name of `url`'s own site (`Site.example`).
+pub(super) fn names_its_site(label: &str, url: &str) -> bool {
+    let last = label.split_whitespace().next_back().unwrap_or_default();
+    last.eq_ignore_ascii_case(&host_of(url)) || last.eq_ignore_ascii_case(&site_of(url))
+}
+
 /// The labels a source shows beside its links (`labels`, by place), kept
 /// only where they are hints worth taking (plan §4.2 rule 4): one that reads
 /// as a file's name, not a web page's (`Error 1020.html`), and, in a listing
@@ -88,12 +126,9 @@ pub(super) static FILE_NAME: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.\
 /// of bad words.
 pub fn hint_labels(labels: Vec<Option<String>>) -> Vec<Option<String>> {
     use crate::parts::PartName;
-    let file = |l: &str| {
-        FILE_NAME.is_match(l) && super::page_extension_of(l).is_none() && !l.contains("://")
-    };
     let labels: Vec<Option<String>> = labels
         .into_iter()
-        .map(|l| l.map(|l| l.trim().to_string()).filter(|l| file(l)))
+        .map(|l| l.and_then(|l| file_label(&l)))
         .collect();
     // The archive most labels are parts of, when at least two are.
     let mut counts: std::collections::HashMap<(crate::parts::Form, String), usize> =

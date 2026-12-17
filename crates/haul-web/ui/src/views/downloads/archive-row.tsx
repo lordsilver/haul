@@ -264,7 +264,9 @@ export const ArchiveRow = memo(function ArchiveRow({
   const off = ctx.off;
   const others = a.other_hosts ? plural(a.other_hosts, 'other host') : null;
   const host = [a.hosts.join(', '), others].filter(Boolean).join(' · ');
-  const rest = [a.package || null, a.source_name ? `from ${a.source_name}` : null].filter(Boolean).join(' · ');
+  const rest = [a.package || null, a.source_name && a.source_name !== a.package ? `from ${a.source_name}` : null]
+    .filter(Boolean)
+    .join(' · ');
   const extra = unassignedSummary(a.unassigned);
   const sub = [lead, host, rest, extra, a.slowed].filter(Boolean).join(' · ');
   // Once every part is done, the bar and its caption are the unpacking's.

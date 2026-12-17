@@ -193,7 +193,7 @@ function Subtitle({ it, off }: { it: ItemView; off: Set<string> }) {
   );
   const rest: string[] = [];
   if (it.package) rest.push(it.package);
-  if (it.source_name) rest.push(`from ${it.source_name}`);
+  if (it.source_name && it.source_name !== it.package) rest.push(`from ${it.source_name}`);
   const reason = it.reason;
   const tone = it.status === 'error' ? 'text-destructive' : it.status === 'captcha' ? 'text-warn-strong' : '';
   // When its page is passed again on its own, while it waits for the person.

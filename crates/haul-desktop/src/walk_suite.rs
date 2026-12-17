@@ -402,6 +402,88 @@ const SCENARIOS: &[Scenario] = &[
         within: 25,
         gap: false,
     },
+    Scenario {
+        id: "walk-034",
+        name: "a page that makes thousands of requests before its button",
+        start: "short.localhost/chatty",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/chatty001"]),
+        floor: 2,
+        within: 15,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-035",
+        name: "two blog pages that want three presses each",
+        start: "short.localhost/three-each",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/threeeach"]),
+        floor: 2,
+        within: 30,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-036",
+        name: "a Generate Link that only starts a countdown, beside a link that scrolls",
+        start: "short.localhost/starts",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/starts001"]),
+        floor: 8,
+        within: 25,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-037",
+        name: "half a minute of countdown that only the page itself counts",
+        start: "short.localhost/page-counts",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/pagecount"]),
+        // Thirty seconds, which need not be waited out.
+        floor: 0,
+        within: 12,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-038",
+        name: "an article's countdown that its server checks",
+        start: "short.localhost/server-counts",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/srvcounts"]),
+        // Hurried once, sent back, then walked at the page's pace.
+        floor: 8,
+        within: 45,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-039",
+        name: "buttons whose first two clicks only open adverts",
+        start: "short.localhost/thrice",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/thrice001"]),
+        floor: 0,
+        within: 40,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-040",
+        name: "a fake Get Link above the real one",
+        start: "short.localhost/fake",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/fakelink1"]),
+        floor: 0,
+        within: 45,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-041",
+        name: "a press that opens the next page in a new tab and sends this one to an advert",
+        start: "short.localhost/swap",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/tabswap01"]),
+        floor: 0,
+        within: 20,
+        gap: false,
+    },
 ];
 
 /// An ad's empty layer over `#go` that takes every click for a pop-up and
@@ -423,6 +505,9 @@ document.addEventListener('click', () => window.open('http://ads.localhost:{P}/u
 /// step and losing it.
 const SLOW: Duration = Duration::from_secs(5);
 
+/// When the article whose server counts was last asked for.
+static ASKED: Mutex<Option<Instant>> = Mutex::new(None);
+
 const BUTTON: &str = "font-size:20px;padding:10px 30px";
 
 /// The page a site answers `method` `path` with, the `visit`-th time it is
@@ -432,6 +517,13 @@ fn page(site: &str, method: &str, path: &str, body: &str, visit: u32) -> Respons
         format!(r#"<button style="{BUTTON}" onclick="location.href='{known}'">Get Link</button>"#)
     };
     match (site, method, path) {
+        ("short.localhost", "GET", "/chatty") => html(&format!(
+            r#"<title>Short</title><div id="step"></div><script>
+for (let i = 0; i < 4000; i++) fetch('data:text/plain,' + i);
+setTimeout(() => {{ document.getElementById('step').innerHTML = `{}`; }}, 2000);
+</script>"#,
+            to("https://pixeldrain.com/u/chatty001")
+        )),
         ("short.localhost", "GET", "/plain") => html(&format!(
             r#"<title>Short</title><form action="http://articles.localhost:{{P}}/plain"><button style="{BUTTON}">Continue</button></form>"#
         )),
@@ -549,6 +641,143 @@ document.getElementById('start').addEventListener('click', function () {
     document.getElementById('getmylink').innerHTML = '<button style="font-size:20px;padding:10px 30px" onclick="location.href=\'https://pixeldrain.com/u/scrolldown1\'">Get Link</button>';
   }, 1000);
 });
+</script>"##,
+        ),
+
+        // A shortener's blog pages (issue #95), each with a box to press, a
+        // Continue that only scrolls down, and the button that leads on.
+        ("short.localhost", "GET", "/three-each") => html(&format!(
+            r#"<title>Short</title><form action="http://articles.localhost:{{P}}/three-each-1"><button style="{BUTTON}">Continue</button></form>"#
+        )),
+        ("articles.localhost", "GET", "/three-each-1" | "/three-each-2") => html(
+            &r##"<title>Ten things</title><h1>Ten things to know</h1>
+<div id="top"><button id="verify" style="font-size:20px;padding:10px 30px">Click to verify</button></div>
+<p style="height:1600px">Made-up words about nothing in particular.</p>
+<div id="next"></div>
+<script>
+document.getElementById('verify').onclick = () => {
+  document.getElementById('top').innerHTML = 'Please wait...';
+  setTimeout(() => {
+    document.getElementById('top').innerHTML = '<button id="down" style="font-size:20px;padding:10px 30px">Continue...</button>';
+    document.getElementById('down').onclick = () => {
+      document.getElementById('down').remove();
+      document.getElementById('next').innerHTML = `<button style="font-size:20px;padding:10px 30px" onclick="location.href='NEXT'">Generate Link</button>`;
+    };
+  }, 1000);
+};
+</script>"##
+                .replace(
+                    "NEXT",
+                    match path {
+                        "/three-each-1" => "/three-each-2",
+                        _ => "https://pixeldrain.com/u/threeeach",
+                    },
+                ),
+        ),
+
+        ("short.localhost", "GET", "/page-counts" | "/server-counts") => html(&format!(
+            r#"<title>Short</title><form action="http://articles.localhost:{{P}}{path}"><button style="{BUTTON}">Continue</button></form>"#
+        )),
+        ("articles.localhost", "GET", "/page-counts") => html(&format!(
+            r#"<title>Ten things</title><p id="count">Please wait 15 seconds...</p><div id="step"></div><script>
+let left = 15;
+const tick = setInterval(() => {{
+  document.getElementById('count').textContent = --left > 0 ? `Please wait ${{left}} seconds...` : '';
+  if (left > 0) return;
+  clearInterval(tick);
+  setTimeout(() => {{ document.getElementById('step').innerHTML = `{}`; }}, 15000);
+}}, 1000);
+</script>"#,
+            to("https://pixeldrain.com/u/pagecount")
+        )),
+        ("articles.localhost", "GET", "/server-counts") => {
+            *haul_core::lock::held(&ASKED) = Some(Instant::now());
+            html(
+                r#"<title>Ten things</title><p id="count">Please wait 8 seconds...</p>
+<form id="step" hidden method="post" action="/server-counts"><button style="font-size:20px;padding:10px 30px">Get Link</button></form><script>
+let left = 8;
+const tick = setInterval(() => {
+  document.getElementById('count').textContent = --left > 0 ? `Please wait ${left} seconds...` : '';
+  if (left > 0) return;
+  clearInterval(tick);
+  document.getElementById('step').hidden = false;
+}, 1000);
+</script>"#,
+            )
+        }
+        // Too soon: back to the start of the article.
+        ("articles.localhost", "POST", "/server-counts") => {
+            let waited = haul_core::lock::held(&ASKED)
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(7));
+            redirect(if waited {
+                "https://pixeldrain.com/u/srvcounts"
+            } else {
+                "/server-counts"
+            })
+        }
+
+        ("short.localhost", "GET", "/thrice") => html(&format!(
+            r#"<title>Short</title><form action="http://articles.localhost:{{P}}/thrice"><button style="{BUTTON}">Continue</button></form>"#
+        )),
+        ("articles.localhost", "GET", "/thrice") => html(&format!(
+            r#"<title>Ten things</title><div id="step"><button id="start" style="{BUTTON}">Click to verify</button></div><script>
+const third = (id, then) => {{
+  let taken = 0;
+  document.getElementById(id).onclick = () => (taken++ < 2 ? window.open('http://ads.localhost:{{P}}/pop', '_blank') : then());
+}};
+third('start', () => {{
+  document.getElementById('step').innerHTML = '<button id="go" style="{BUTTON}">Get Link</button>';
+  third('go', () => {{ location.href = 'https://pixeldrain.com/u/thrice001'; }});
+}});
+</script>"#
+        )),
+
+        ("short.localhost", "GET", "/fake") => html(&format!(
+            r#"<title>Short</title><form action="http://articles.localhost:{{P}}/fake"><button style="{BUTTON}">Continue</button></form>"#
+        )),
+        ("articles.localhost", "GET", "/fake") => html(&format!(
+            r#"<title>Ten things</title><button style="{BUTTON}" onclick="location.href='/away'">Get Link</button>
+<p>Made-up words.</p><button id="real" style="{BUTTON}">Get Link</button>
+<script>document.getElementById('real').onclick = () => location.assign('https://pixeldrain.com/u/fakelink1');</script>"#
+        )),
+        ("articles.localhost", "GET", "/away") => {
+            redirect("http://ads.localhost:{P}/landing")
+        }
+        ("ads.localhost", "GET", "/landing") => html(&format!(
+            r##"<title>Spin and win</title><button style="{BUTTON}" onclick="this.textContent='Continue'">Click here to play</button>"##
+        )),
+
+        ("short.localhost", "GET", "/swap") => html(&format!(
+            r#"<title>Short</title><button style="{BUTTON}" onclick="window.open('/swap-next', '_blank'); location.href='http://ads.localhost:{{P}}/landing'">Continue</button>"#
+        )),
+        ("short.localhost", "GET", "/swap-next") => html(&format!(
+            "<title>Short</title>{}",
+            to("https://pixeldrain.com/u/tabswap01")
+        )),
+
+        // The wait is told by the clock, as one the server counts too.
+        ("short.localhost", "GET", "/starts") => html(&format!(
+            r#"<title>Short</title><form action="http://articles.localhost:{{P}}/starts"><button style="{BUTTON}">Continue</button></form>"#
+        )),
+        ("articles.localhost", "GET", "/starts") => html(
+            r##"<title>Ten things</title><h1>Ten things to know</h1>
+<p>Scroll down to Generate Link, or click Continue...</p>
+<a href="#next"><p style="margin:9px;background:#e44;color:#fff;display:inline-block;padding:10px 30px">Continue...</p></a>
+<p style="height:1600px">Made-up words about nothing in particular.</p>
+<div id="next"><button id="start" style="font-size:20px;padding:10px 30px">GENERATE LINK</button> <span id="count"></span>
+<button id="go" hidden disabled style="font-size:20px;padding:10px 30px" onclick="location.href='https://pixeldrain.com/u/starts001'">Continue to your link</button></div>
+<script>
+document.getElementById('start').onclick = function () {
+  this.hidden = true;
+  const until = Date.now() + 8000;
+  const tick = () => {
+    const left = Math.ceil((until - Date.now()) / 1000);
+    document.getElementById('count').textContent = left > 0 ? left : '';
+    if (left > 0) return void setTimeout(tick, 250);
+    document.getElementById('go').hidden = document.getElementById('go').disabled = false;
+  };
+  tick();
+};
 </script>"##,
         ),
 

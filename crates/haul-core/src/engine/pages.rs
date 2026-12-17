@@ -464,7 +464,7 @@ impl Engine {
                     }
                     return Ok(());
                 }
-                self.set_direct_locked(st, id, Some(page), &file.url, file.headers, file.name)
+                self.set_direct_locked(st, id, Some(page), file)
             }
             _ => {
                 if files.iter().any(|f| !hosts::is_http(&f.url)) {
@@ -1168,7 +1168,13 @@ impl Engine {
         headers: BTreeMap<String, String>,
         name_hint: Option<String>,
     ) -> Result<(), String> {
-        self.set_direct_locked(self.lock(), id, None, url, headers, name_hint)
+        let file = Entry {
+            url: url.into(),
+            name: name_hint,
+            headers,
+            ..Entry::default()
+        };
+        self.set_direct_locked(self.lock(), id, None, file)
     }
 
     fn set_direct_locked(
@@ -1176,10 +1182,16 @@ impl Engine {
         mut st: MutexGuard<'_, State>,
         id: &str,
         page: Option<&str>,
-        url: &str,
-        headers: BTreeMap<String, String>,
-        name_hint: Option<String>,
+        file: Entry,
     ) -> Result<(), String> {
+        let Entry {
+            url,
+            name: name_hint,
+            headers,
+            body,
+            ..
+        } = file;
+        let url = url.as_str();
         if !hosts::is_http(url) {
             return Err("not an http(s) link".into());
         }
@@ -1229,6 +1241,7 @@ impl Engine {
             url: url.into(),
             name: if deferred { None } else { it.name.clone() },
             headers,
+            body: body.filter(|_| deferred),
             deferred,
             ..Entry::default()
         });
@@ -1238,10 +1251,23 @@ impl Engine {
         // A copied page that hands back a file is a download.
         it.tentative = false;
         it.queue_if_idle();
+        // A page hands back a link; whether the link is any good shows only
+        // once something came of it. Starting the counts over here let a page
+        // whose links were refused each time be opened without end.
+        let hand_backs = match page {
+            Some(_) => it.hand_backs + 1,
+            None => 0,
+        };
+        let tries = it.auto_retries;
         it.reset_retries();
+        it.hand_backs = hand_backs;
         it.not_before = None;
         it.manual_urls.clear();
         it.page_tried.clear();
+        if let Some(page) = page.filter(|_| hand_backs >= HAND_BACKS) {
+            it.auto_retries = tries;
+            it.page_tried.insert(page.to_string());
+        }
         // A copy reported deleted stays out, whatever else was handed back.
         let gone = it.gone.clone();
         it.failed.retain(|m| gone.contains(m));
@@ -1388,6 +1414,10 @@ impl Engine {
 
 /// How long a page Haul's browser could not show waits before it is
 /// passed again ([`PageResult::BrowserFailure`]).
+/// How many links in a row a page may hand back with nothing coming of them
+/// before it waits for the row's timer like a page that failed.
+pub(super) const HAND_BACKS: u32 = 3;
+
 const BROWSER_RETRY: Duration = Duration::from_secs(120);
 
 /// `s` with its first letter upper-case.

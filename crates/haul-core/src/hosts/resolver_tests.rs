@@ -1365,10 +1365,10 @@ async fn filecrypt_answers_its_checkbox() {
     for (page, says) in [
         ("refuse.html", "turned Haul's answer"),
         ("locked.html", "password"),
-        ("plain.html", "shows a gate Haul cannot answer"),
+        ("plain.html", "shows a gate only a browser gets past"),
         (
             "puzzle.html",
-            "gate Haul cannot answer (a CutCaptcha puzzle)",
+            "gate only a browser gets past (a CutCaptcha puzzle)",
         ),
     ] {
         let err = filecrypt::unwrap(&cx, &format!("https://filecrypt.cc/Container/{page}"))
@@ -2457,6 +2457,23 @@ async fn provider_responses_keep_their_meaning_across_adapters() {
             get(|| async { (StatusCode::ACCEPTED, "queued") }),
         )
         .route("/empty.bin", get(|| async { StatusCode::NO_CONTENT }))
+        .route("/missing.bin", get(|| async { StatusCode::NOT_FOUND }))
+        .route(
+            "/refused.bin",
+            get(|| async { (StatusCode::FORBIDDEN, [("cf-mitigated", "block")], "no") }),
+        )
+        // Knows no HEAD, and says so with a 404.
+        .route(
+            "/no-head.bin",
+            get(|| async { [("content-type", "application/octet-stream")] })
+                .head(|| async { StatusCode::NOT_FOUND }),
+        )
+        // Its file was there a moment ago.
+        .route(
+            "/left",
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE })
+                .head(|| async { [("content-type", "text/html")] }),
+        )
         .route(
             "/peek",
             get(|| async {
@@ -2503,4 +2520,28 @@ async fn provider_responses_keep_their_meaning_across_adapters() {
         assert!(generic::probe(&cx, &url).await.is_none());
         assert!(matches!(generic::look(&cx, &url).await, Look::Unknown));
     }
+    let url = |path: &str| format!("{base}/{path}");
+    // A lookup says the file is not there; a download fails for now, and is
+    // tried again later.
+    assert!(matches!(
+        generic::look(&cx, &url("missing.bin")).await,
+        Look::Gone(_)
+    ));
+    for missing in [
+        generic::resolve(&cx, &url("missing.bin")).await.map(|_| ()),
+        generic::page(&cx, &url("missing.bin")).await.map(|_| ()),
+    ] {
+        assert!(matches!(missing, Err(ResolveError::Failed(_))));
+    }
+    // A refusal that names no check is left to a browser, with no solve.
+    assert!(matches!(
+        generic::resolve(&cx, &url("refused.bin")).await,
+        Err(ResolveError::NeedsUser(Need::Page, _))
+    ));
+    let entries = generic::resolve(&cx, &url("no-head.bin")).await.unwrap();
+    assert_eq!(entries[0].name.as_deref(), Some("no-head.bin"));
+    assert!(matches!(
+        generic::resolve(&cx, &url("left")).await,
+        Err(ResolveError::Wait { .. })
+    ));
 }

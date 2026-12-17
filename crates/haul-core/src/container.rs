@@ -201,12 +201,11 @@ pub async fn parse_dlc(
         for file in FILE.captures_iter(pkg) {
             let file = &file[1];
             if let Some(url) = FILE_URL.captures(file) {
-                // "n.A." is how a container says it does not know the name:
-                // taken as a name, it would merge unrelated files into one row.
+                // Not always a name: "n.A." when the container does not know
+                // it, or whatever the host's page was titled that day.
                 let name = FILE_NAME
                     .captures(file)
-                    .map(|n| b64_text(&n[1]).trim().to_string())
-                    .filter(|n| !n.is_empty() && n != "n.A.");
+                    .and_then(|n| crate::hosts::file_label(&b64_text(&n[1])));
                 out.push(Link {
                     url: b64_text(&url[1]).trim().to_string(),
                     name,

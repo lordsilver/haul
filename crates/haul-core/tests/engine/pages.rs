@@ -1386,7 +1386,7 @@ async fn the_row_names_the_gate_the_browser_found() {
     let s = wrapper_settled(&engine, "waiting").await;
     let said = &s.wrappers[0].error;
     assert!(
-        said.contains("gate Haul cannot answer (a CutCaptcha puzzle)"),
+        said.contains("gate only a browser gets past (a CutCaptcha puzzle)"),
         "{said}"
     );
 }

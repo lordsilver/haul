@@ -34,6 +34,7 @@ use crate::{
     parts, paths, store,
 };
 
+mod audit;
 mod budget;
 mod diagnostics;
 mod friction;
@@ -1080,6 +1081,8 @@ struct State {
     budgets: budget::Budgets,
     /// The person was told this run that Haul's browser failed.
     browser_told: bool,
+    /// What was found wrong with the list and logged ([`audit`]).
+    audited: HashSet<(String, String)>,
     /// Pages the desktop app passed during their rows' current waits.
     tried: passes::Tried,
     /// The rows waiting in the pass queue, as the last plan saw them, for
@@ -1127,6 +1130,7 @@ impl State {
             friction: friction::Frictions::new(),
             reconnects: reconnect::Reconnects::default(),
             services: services::Services::default(),
+            audited: HashSet::new(),
         }
     }
 
@@ -2490,11 +2494,56 @@ impl Engine {
         tokio::spawn(self.clone().probe(id));
     }
 
+    /// Unwraps `url` once its site's pace allows it.
+    async fn unwrap_at_pace(
+        &self,
+        cx: &hosts::Cx<'_>,
+        url: &str,
+    ) -> Result<hosts::Unwrapped, ResolveError> {
+        let host = hosts::host_of(url);
+        let now = Instant::now();
+        let wait = self.lock().budgets.of(&host, now).take(now);
+        tokio::time::sleep(wait).await;
+        let found = hosts::unwrap(cx, url).await;
+        self.note_pace(&host, &found);
+        found
+    }
+
+    /// What a site's answer says of the pace it is asked at.
+    fn note_pace(&self, host: &str, found: &Result<hosts::Unwrapped, ResolveError>) {
+        let now = Instant::now();
+        let mut st = self.lock();
+        let budget = st.budgets.of(host, now);
+        match found {
+            Err(ResolveError::Wait { .. }) => budget.limited(now),
+            Ok(_) | Err(ResolveError::NeedsUser(..)) => budget.answered(),
+            Err(_) => {}
+        }
+    }
+
     /// Unwraps a wrapper as soon as it is added, whatever the queue is
     /// doing, since its files only wait for the user. What this cannot
     /// settle (a page for a person, a refusal, the network) is left to the
     /// wrapper's turn in the queue, which retries, waits or asks as usual.
     async fn unwrap_now(self, id: String) {
+        // At its site's pace, like any lookup: a page can list dozens of
+        // containers of one site, which refuses an address that asks for
+        // them all at once.
+        let wait = {
+            let mut st = self.lock();
+            let Some(url) = st.items.get(&id).map(|it| it.mirrors[0].clone()) else {
+                return;
+            };
+            let now = Instant::now();
+            if st.held_by_check(&url, now) {
+                Duration::ZERO
+            } else {
+                st.budgets.of(&url.host, now).take(now)
+            }
+        };
+        if !wait.is_zero() && !self.idle(wait).await {
+            return;
+        }
         let (url, http, key_service) = {
             let mut st = self.lock();
             let Some(it) = st.items.get_mut(&id) else {
@@ -2534,7 +2583,9 @@ impl Engine {
                 ),
             )))
         } else {
-            tokio::time::timeout(Duration::from_secs(60), hosts::unwrap(&cx, &url)).await
+            tokio::time::timeout(Duration::from_secs(60), hosts::unwrap(&cx, &url))
+                .await
+                .inspect(|found| self.note_pace(&url.host, found))
         };
         tracing::debug!(item = %id, host = %url.host, held,
             elapsed_ms = started.elapsed().as_millis() as u64,
@@ -3992,6 +4043,9 @@ impl Engine {
             saver.rows = st.items.len();
             if !st.dirty && !force && !hosts_due {
                 return;
+            }
+            if st.dirty {
+                self.log_audit(&mut st);
             }
             let queue = (st.dirty || force).then(|| serde_json::to_vec(&st.items));
             st.dirty = false;

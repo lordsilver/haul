@@ -9,7 +9,7 @@
 //! adblock guarding, automatic dialog dismissal, and pure-CDP `DOM.*` probing.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
@@ -187,6 +187,8 @@ pub struct File {
     pub name: Option<String>,
     pub size: Option<u64>,
     pub cookie: Option<String>,
+    /// What the link holds, when the page's script fetched it.
+    pub body: Option<String>,
 }
 
 #[derive(Debug)]
@@ -469,6 +471,7 @@ async fn try_obscura(
                         name,
                         size: None,
                         cookie,
+                        body: None,
                     }],
                     agent,
                     page: None,
@@ -498,12 +501,41 @@ async fn try_obscura(
 /// Passes the page asynchronously inside an isolated `Target.createBrowserContext`
 /// on a shared browser daemon, restoring and persisting per-site cookies via
 /// [`haul_cdp::CookieJar`].
+///
+/// A walk hurries the countdowns on the pages past the site it set out from
+/// (`hurry.js`). One that so comes to nothing is walked again at the pages'
+/// own pace, and where that helps, the site's later walks keep to it.
 pub async fn pass_async(p: Pass<'_>) -> Result<Outcome, String> {
+    let site = hosts::site_of(p.url);
+    let hurry = p.walk && !haul_core::lock::held(&UNHURRIED).contains(&site);
+    let ended = pass_once(&p, hurry).await;
+    if !matches!(&ended, Ok(Outcome::WalkEnded(end)) if end.hurried)
+        || p.handle.stop.load(Ordering::Relaxed)
+    {
+        return ended;
+    }
+    tracing::info!(item = %p.item, "the walk came to nothing: again, waiting the countdowns out");
+    let again = pass_once(&p, false).await;
+    if matches!(
+        again,
+        Ok(Outcome::LedTo(_) | Outcome::Listed | Outcome::Files { .. })
+    ) {
+        haul_core::lock::held(&UNHURRIED).insert(site);
+    }
+    again
+}
+
+/// Sites whose walks reached their link only with the countdowns waited out.
+static UNHURRIED: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
+const HURRY: &str = include_str!("hurry.js");
+
+async fn pass_once(p: &Pass<'_>, hurry: bool) -> Result<Outcome, String> {
     let site = hosts::site_of(p.url);
     let cookies_dir = p.profile_root.join("cookies");
 
     if let Some(obscura_exe) = haul_cdp::discover_obscura()
-        && let Some(outcome) = try_obscura(&p, obscura_exe, &site, &cookies_dir).await
+        && let Some(outcome) = try_obscura(p, obscura_exe, &site, &cookies_dir).await
     {
         return outcome;
     }
@@ -557,7 +589,14 @@ pub async fn pass_async(p: Pass<'_>) -> Result<Outcome, String> {
     );
 
     let result = match cancel
-        .race(drive_pass(&mut pass_ctx, &p, &daemon, warm_hit, started))
+        .race(drive_pass(
+            &mut pass_ctx,
+            p,
+            &daemon,
+            warm_hit,
+            started,
+            hurry,
+        ))
         .await
     {
         Some(res) => res,
@@ -570,7 +609,7 @@ pub async fn pass_async(p: Pass<'_>) -> Result<Outcome, String> {
         let _ = pass_ctx.finish().await;
     }
 
-    emit_end(&p, &result, warm_hit, started, closing);
+    emit_end(p, &result, warm_hit, started, closing);
     result
 }
 
@@ -730,6 +769,10 @@ struct FetchState {
     page_url: String,
     keep: Option<Keep>,
     walk: Option<Walker>,
+    /// What a click opened in a new tab, which is closed.
+    opened: Option<String>,
+    /// The walk hurries countdowns past its own site (`hurry.js`).
+    hurry: bool,
     refused: u32,
     led_to: Option<String>,
     download: Option<Download>,
@@ -770,6 +813,7 @@ async fn drive_pass(
     daemon: &haul_cdp::BrowserDaemon,
     warm_hit: bool,
     opening: Instant,
+    hurry: bool,
 ) -> Result<Outcome, String> {
     let target_id = pass_ctx.target_id().to_string();
     let bcid = pass_ctx.browser_context_id().to_string();
@@ -831,6 +875,8 @@ async fn drive_pass(
         page_url: p.url.to_string(),
         keep,
         walk: p.walk.then(|| Walker::new(Instant::now())),
+        opened: None,
+        hurry,
         refused: 0,
         led_to: None,
         download: None,
@@ -1039,6 +1085,7 @@ async fn terminal_download(
                 name: download.name,
                 size: None,
                 cookie,
+                body: None,
             }],
             agent,
             page: None,
@@ -1076,6 +1123,15 @@ async fn process_event(
                 .folder_scripts
                 .navigate(&ev.params["frame"]);
             session.reset_isolated_world();
+        }
+        "Page.windowOpen" if ev.params["userGesture"] == true => {
+            let mut state = haul_core::lock::held(fetch_state);
+            if let Some(walker) = state.walk.as_mut() {
+                walker.tab_opened(Instant::now());
+                let url = ev.params["url"].as_str().unwrap_or_default();
+                state.opened = url.starts_with("http").then(|| url.to_string());
+                haul_core::debug::emit("pass", json!({ "event": "tab", "opens": url }));
+            }
         }
         "Page.javascriptDialogOpening" => {
             haul_core::debug::emit(
@@ -1126,7 +1182,6 @@ async fn process_event(
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero()
-                && session.dropped_events() == 0
                 && let Some(req_id) = heard.finished_event(&ev)
                 && let Ok(body_resp) = session
                     .call_timeout(
@@ -1145,6 +1200,37 @@ async fn process_event(
     wake_now
 }
 
+/// Goes through the events waiting now, not those that come meanwhile.
+async fn process_waiting(
+    session: &mut CdpSession,
+    stop: &AtomicBool,
+    fetch_state: &Mutex<FetchState>,
+    heard: &mut cut::Heard,
+    download_out: &mut Option<Download>,
+    doc_generation: &mut u64,
+) {
+    // No answer is asked for on the way: its event may be long past.
+    let cutoff = Instant::now();
+    for _ in 0..session.buffered_events() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(event) = session.try_recv_event() else {
+            return;
+        };
+        process_event(
+            event,
+            session,
+            fetch_state,
+            heard,
+            download_out,
+            doc_generation,
+            cutoff,
+        )
+        .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn drive_loop(
     pass_ctx: &mut PassContext,
@@ -1160,6 +1246,7 @@ async fn drive_loop(
     let mut last_pressed: Option<String> = None;
     let mut cut = cut::Widget::default();
     let mut heard = cut::Heard::default();
+    let mut lost = 0u64;
     let mut gate = GateStep::Resting;
     let mut walk_phase: Option<&'static str> = None;
     let mut sent_back = 0u32;
@@ -1283,6 +1370,25 @@ async fn drive_loop(
         // Answer any queued debug asks before running the turn.
         answer_asks(pass_ctx.session_mut(), &p.handle).await;
 
+        // A page that asks its servers for more than the pass could follow:
+        // it goes on with what the page shows. Only what was heard of the
+        // widget's requests is forgotten, a newer answer being perhaps
+        // among the lost; the queue holds what came before them.
+        if pass_ctx.session().dropped_events() > lost {
+            process_waiting(
+                pass_ctx.session_mut(),
+                &p.handle.stop,
+                fetch_state,
+                &mut heard,
+                &mut pending_download,
+                &mut doc_generation,
+            )
+            .await;
+            lost = pass_ctx.session().dropped_events();
+            heard = cut::Heard::default();
+            tracing::debug!(lost, "the page's requests outran the pass");
+        }
+
         if let Some(result) = terminal_download(
             pass_ctx.session(),
             fetch_state,
@@ -1295,7 +1401,9 @@ async fn drive_loop(
             return Ok(result);
         }
         let cur_refused = haul_core::lock::held(fetch_state).refused;
-        let gap = pass_ctx.session().dropped_events();
+        // What the page did is no longer known: what it shows is read once
+        // more, and the pass ends.
+        let gap = pass_ctx.session().dropped_page_events();
         if gap == 0 && Instant::now() < deadline {
             // One silent command of this turn must not hold the pass past
             // its time; what it hands back at the end is read without this.
@@ -1450,29 +1558,23 @@ async fn drive_loop(
             .and_then(|a| serde_json::from_str::<Value>(a["result"]["value"].as_str()?).ok())
             .unwrap_or_default();
         // A queue gap or deadline can arise during the evaluation itself.
-        let final_read =
-            final_read || pass_ctx.session().dropped_events() > 0 || Instant::now() >= deadline;
+        let final_read = final_read
+            || pass_ctx.session().dropped_page_events() > 0
+            || Instant::now() >= deadline;
         if final_read {
             // The reader can receive a download during Runtime.evaluate, or
             // beyond the normal turn budget. Drain only the buffered snapshot.
-            let cutoff = Instant::now();
-            for _ in 0..pass_ctx.session().buffered_events() {
-                if p.handle.stop.load(Ordering::Relaxed) {
-                    return Ok(Outcome::Closed(Closed::Stopped));
-                }
-                let Some(event) = pass_ctx.session_mut().try_recv_event() else {
-                    break;
-                };
-                process_event(
-                    event,
-                    pass_ctx.session_mut(),
-                    fetch_state,
-                    &mut heard,
-                    &mut pending_download,
-                    &mut doc_generation,
-                    cutoff,
-                )
-                .await;
+            process_waiting(
+                pass_ctx.session_mut(),
+                &p.handle.stop,
+                fetch_state,
+                &mut heard,
+                &mut pending_download,
+                &mut doc_generation,
+            )
+            .await;
+            if p.handle.stop.load(Ordering::Relaxed) {
+                return Ok(Outcome::Closed(Closed::Stopped));
             }
             if let Some(result) = terminal_download(
                 pass_ctx.session(),
@@ -1582,7 +1684,7 @@ async fn drive_loop(
                     return Ok(Outcome::Listed);
                 }
             }
-            if pass_ctx.session().dropped_events() == 0
+            if pass_ctx.session().dropped_page_events() == 0
                 && p.ends_settled
                 && sent["settled"].as_bool() == Some(true)
             {
@@ -1616,6 +1718,7 @@ async fn drive_loop(
                     .filter(|n| !n.is_empty())
                     .map(str::to_string),
                 size: f["size"].as_u64(),
+                body: f["body"].as_str().map(str::to_string),
                 cookie: haul_cdp::session_cookie_header_for(pass_ctx.session(), url).await,
             });
         }
@@ -2094,12 +2197,14 @@ const WALK_STEPS: &str = r#"(() => {
     const plain = el.tagName === 'A' && Boolean(href) && !/^javascript:/i.test(href) && el.getAttribute('role') !== 'button' && !el.hasAttribute('onclick') && !drawn(el);
     const box = el.getBoundingClientRect();
     const rank = (leads ? 2 : 0) + (box.top >= 0 && box.bottom <= innerHeight ? 0 : 1);
-    return [{ key: `${at} ${text}`, text, leads, rank, plain }];
+    const scrolls = href.length > 1 && href[0] === '#' && !el.hasAttribute('onclick') && Boolean(document.getElementById(href.slice(1)));
+    return [{ key: `${at} ${text}`, text, leads, rank, plain, scrolls }];
   });
   steps.sort((a, b) => a.rank - b.rank);
   const waits = pending.size > 0 && !steps.length;
   const pageWide = pending.has(null);
-  return { url: location.href, waits, steps, targets: [...targets], published: [...published],
+  const hurried = performance.getEntriesByName('hurried', 'mark').length > 0;
+  return { url: location.href, hurried, waits, steps, targets: [...targets], published: [...published],
     pendingForms: pending.size - Number(pageWide), pageWide };
 })()"#;
 
@@ -2212,6 +2317,7 @@ enum WalkDecision {
     Wait,
     Over(Option<String>, WalkEnd),
     Reload,
+    Back(String),
     Press(Step),
 }
 
@@ -2238,12 +2344,48 @@ async fn walk(
                 key: c["key"].as_str()?.to_string(),
                 text: c["text"].as_str().unwrap_or_default().to_string(),
                 leads,
+                scrolls: c["scrolls"].as_bool().unwrap_or(false),
             })
         })
         .collect();
     let waits = seen["waits"].as_bool().unwrap_or(false);
 
+    // The click opened the next page in a new tab, which is closed, and
+    // sent this one to an advert: on to that page.
+    let next_tab = {
+        let mut state = haul_core::lock::held(fetch_state);
+        let FetchState { walk, opened, .. } = &mut *state;
+        let walker = walk.as_mut()?;
+        if seen["hurried"] == true {
+            walker.countdown_hurried();
+        }
+        let lost = !walker.been_on(&hosts::site_of(&address));
+        let ours = opened
+            .as_ref()
+            .is_some_and(|to| walker.been_on(&hosts::site_of(to)));
+        opened
+            .take_if(|_| lost)
+            .filter(|_| ours)
+            .inspect(|_| walker.set_out(Instant::now()))
+    };
+    if let Some(to) = next_tab {
+        haul_core::debug::emit(
+            "pass",
+            json!({ "event": "tab_followed", "id": p.item, "url": p.url, "to": to }),
+        );
+        let _ = session.call("Page.navigate", json!({ "url": to })).await;
+        return None;
+    }
+
     let mut known: Vec<String> = Vec::new();
+    // What a press opened in a new tab may be where the walk leads.
+    if let Some(to) = haul_core::lock::held(fetch_state)
+        .opened
+        .take_if(|to| hosts::walk_ends_at(&hosts::real(to)))
+        && tauri::Url::parse(&to).is_ok_and(|u| u.path().len() > 1 || u.query().is_some())
+    {
+        known.push(hosts::real(&to).into_owned());
+    }
     if !waits {
         for raw in seen["targets"]
             .as_array()
@@ -2292,6 +2434,7 @@ async fn walk(
             Next::Wait => "step_visible",
             Next::Press(_) => "press",
             Next::Reload => "reload",
+            Next::Back(_) => "back",
             Next::Over => "over",
         };
         let decision = match next {
@@ -2301,6 +2444,7 @@ async fn walk(
                 walker.end(now, waits, steps.len()),
             ),
             Next::Reload => WalkDecision::Reload,
+            Next::Back(page) => WalkDecision::Back(page),
             Next::Press(step) => WalkDecision::Press(step.clone()),
         };
         (phase, decision)
@@ -2343,7 +2487,29 @@ async fn walk(
             let _ = session.call("Page.reload", json!({})).await;
             None
         }
+        WalkDecision::Back(page) => {
+            emit("back", json!({ "to": page }));
+            let _ = session.call("Page.navigate", json!({ "url": page })).await;
+            None
+        }
         WalkDecision::Press(step) => {
+            // Before the first press leaves the walk's own site.
+            let home = {
+                let mut state = haul_core::lock::held(fetch_state);
+                match state.hurry {
+                    true => state.walk.as_mut()?.hurry_past(),
+                    false => None,
+                }
+            };
+            if let Some(home) = home {
+                let source = HURRY.replace("__HAUL_HOME__", &home);
+                let _ = session
+                    .call(
+                        "Page.addScriptToEvaluateOnNewDocument",
+                        json!({ "source": source }),
+                    )
+                    .await;
+            }
             let find = WALK_STEP_AT.replace("KEY", &serde_json::to_string(&step.key).ok()?);
             let at = session.evaluate_apart(&find).await.ok()?;
             let answer = &at["answer"];

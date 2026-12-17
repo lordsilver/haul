@@ -22,13 +22,35 @@ use tokio_tungstenite::tungstenite::Message;
 /// Default timeout for a single CDP command.
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Per-session bounded event channel capacity so noisy pages cannot grow
-/// memory without bound or stall the shared WebSocket reader task.
-const LIFECYCLE_RESERVE: usize = 32;
-const DOWNLOAD_RESERVE: usize = 16;
+/// How many events wait for a session at most, so a noisy page cannot grow
+/// memory without bound or stall the shared WebSocket reader task. A page's
+/// requests take the first 512 places; the rest are kept for what it did
+/// (navigations, loads, dialogs), and the last of them for its downloads.
+/// The channel takes memory for the events in it, not for its places.
+const LIFECYCLE_RESERVE: usize = 1024;
+const DOWNLOAD_RESERVE: usize = 1024;
 const SESSION_EVENT_CAPACITY: usize = 512 + LIFECYCLE_RESERVE + DOWNLOAD_RESERVE;
 
-// Keep a single FIFO so download attribution sees prior navigation and load events.
+/// Events a session had no room for.
+#[derive(Debug, Default)]
+struct Dropped {
+    /// Every one of them.
+    all: AtomicU64,
+    /// Those that tell what the page did, not what it asked its servers.
+    page: AtomicU64,
+}
+
+impl Dropped {
+    fn count(&self, reserved: usize) {
+        self.all.fetch_add(1, Ordering::Relaxed);
+        if reserved < LIFECYCLE_RESERVE + DOWNLOAD_RESERVE {
+            self.page.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The places `method` must leave free for events that matter more. One
+/// queue for all, so a download is read after the navigation before it.
 fn reserved_slots(method: &str, params: &Value) -> usize {
     match method {
         "Browser.downloadWillBegin" => 0,
@@ -156,6 +178,7 @@ impl EventInterest {
                     | "Page.loadEventFired"
                     | "Page.domContentEventFired"
                     | "Page.javascriptDialogOpening"
+                    | "Page.windowOpen"
                     | "Page.frameAttached"
                     | "Page.frameDetached"
                     | "Browser.downloadWillBegin"
@@ -167,6 +190,7 @@ impl EventInterest {
                     | "Page.loadEventFired"
                     | "Page.domContentEventFired"
                     | "Page.javascriptDialogOpening"
+                    | "Page.windowOpen"
                     | "Page.frameAttached"
                     | "Page.frameDetached"
                     | "Browser.downloadWillBegin"
@@ -199,7 +223,7 @@ pub enum FetchAction {
 }
 
 struct SessionEntry {
-    dropped: Arc<AtomicU64>,
+    dropped: Arc<Dropped>,
     tx: mpsc::Sender<CdpEvent>,
     interest: EventInterest,
 }
@@ -643,7 +667,7 @@ impl CdpClient {
             .ok_or_else(|| "Target.attachToTarget returned no sessionId".to_string())?
             .to_string();
         let (tx, rx) = mpsc::channel(SESSION_EVENT_CAPACITY);
-        let dropped = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(Dropped::default());
         self.inner
             .sessions
             .lock()
@@ -1001,8 +1025,9 @@ fn handle_incoming_message(inner: &Inner, value: Value) {
             .then(|| (entry.tx.clone(), entry.dropped.clone()))
     };
     if let Some((tx, dropped)) = target {
-        if tx.capacity() <= reserved_slots(method, &params) {
-            dropped.fetch_add(1, Ordering::Relaxed);
+        let reserved = reserved_slots(method, &params);
+        if tx.capacity() <= reserved {
+            dropped.count(reserved);
             return;
         }
         let event = CdpEvent {
@@ -1011,7 +1036,7 @@ fn handle_incoming_message(inner: &Inner, value: Value) {
             session_id,
         };
         if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(event) {
-            dropped.fetch_add(1, Ordering::Relaxed);
+            dropped.count(reserved);
         }
     }
 }
@@ -1181,7 +1206,7 @@ pub struct CdpSession {
     browser_context_id: Option<String>,
     isolated_world: Option<i64>,
     events: mpsc::Receiver<CdpEvent>,
-    dropped: Arc<AtomicU64>,
+    dropped: Arc<Dropped>,
     deadline: Option<Instant>,
 }
 
@@ -1375,9 +1400,16 @@ impl CdpSession {
         self.isolated_world = None;
     }
 
-    /// A gap invalidates conclusions based on absence of events.
+    /// The events this session had no room for. With any, that an event was
+    /// not seen does not mean it did not happen.
     pub fn dropped_events(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+        self.dropped.all.load(Ordering::Relaxed)
+    }
+
+    /// Those of [`Self::dropped_events`] that told of a navigation, a load,
+    /// a dialog or a download: what the page did is then not known.
+    pub fn dropped_page_events(&self) -> u64 {
+        self.dropped.page.load(Ordering::Relaxed)
     }
 
     /// Snapshot a finite drain budget even while the reader continues enqueueing.

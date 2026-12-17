@@ -12,18 +12,82 @@ use reqwest::header::{ACCEPT_ENCODING, RANGE};
 
 use super::{
     Cx, Entry, FILE_EXTENSIONS, Look, Need, Probed, ResolveError, content_length, content_range,
-    disposition_name, gates, gone_or_broken, guess_name, header_checksum, host_of, is_html_type,
-    is_text_html, rate_limited, real, site_of, wraps,
+    disposition_name, gates, guess_name, header_checksum, host_of, is_html_type, is_text_html,
+    real, site_of, wraps,
 };
 
-/// Queued jobs and empty acknowledgements use the per-item retry path.
-fn resource_status(status: u16) -> Result<(), ResolveError> {
-    if matches!(status, 202 | 204) {
-        return Err(ResolveError::Network(format!(
-            "HTTP {status}: file not available yet"
-        )));
+/// What a site's answer means by its status and headers alone, whichever of
+/// Haul's requests it answers. docs/protections.md has the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// Too many requests: the host is left alone for as long as it asks.
+    Limited,
+    /// A browser check in front of the site.
+    Check(Check),
+    /// A job still queued, or nothing at all: asked again shortly.
+    NotYet,
+    /// The host has nothing there. A lookup tells it as gone; a download
+    /// fails that link, and tries it again later as any failed one: the
+    /// status of a site Haul has no code for is not a host's word that the
+    /// file was deleted.
+    Gone,
+    /// The host's own trouble.
+    Broken,
+    /// Any other refusal, which names no check.
+    Refused,
+    /// The file, or a page.
+    Given,
+}
+
+fn answer(status: u16, headers: &reqwest::header::HeaderMap) -> Answer {
+    // A rate limit carrying a check is a wait for the host, not a box for
+    // a person (plan PASS-07).
+    if status == 429 {
+        return Answer::Limited;
     }
-    Ok(())
+    if let Some(check) = check(status, headers) {
+        return Answer::Check(check);
+    }
+    match status {
+        503 => Answer::Limited,
+        202 | 204 => Answer::NotYet,
+        404 | 410 => Answer::Gone,
+        500.. => Answer::Broken,
+        400.. => Answer::Refused,
+        _ => Answer::Given,
+    }
+}
+
+fn answer_of(r: &reqwest::Response) -> Answer {
+    answer(r.status().as_u16(), r.headers())
+}
+
+/// What an answer that is neither a check nor a refusal a browser may get
+/// past does to the link: waited out, asked again, or failed for now.
+fn settled(
+    url: &str,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+) -> Result<(), ResolveError> {
+    match answer(status, headers) {
+        Answer::Limited => Err(ResolveError::Wait {
+            seconds: super::retry_after(headers, 90),
+            message: format!("{}: {status} rate limited", host_of(url)),
+        }),
+        Answer::NotYet => Err(ResolveError::Network(format!(
+            "{}: HTTP {status}, file not available yet",
+            host_of(url)
+        ))),
+        Answer::Gone | Answer::Broken => Err(ResolveError::failed(format!(
+            "{}: HTTP {status}",
+            host_of(url)
+        ))),
+        Answer::Check(_) | Answer::Refused | Answer::Given => Ok(()),
+    }
+}
+
+fn settled_by(url: &str, r: &reqwest::Response) -> Result<(), ResolveError> {
+    settled(url, r.status().as_u16(), r.headers())
 }
 
 pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, ResolveError> {
@@ -59,13 +123,16 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         }
         _ => (get().await?, false),
     };
-    let mut status = r.status().as_u16();
-    // A rate limit carrying a check is a wait for the host, not a box for
-    // a person (plan PASS-07): waited out first.
-    if status == 429 {
-        rate_limited(&r)?;
+    // Some servers know no HEAD and answer it with a 404: a file is only
+    // missing once asking for it says so.
+    if headed && answer_of(&r) == Answer::Gone {
+        r = get().await?;
     }
-    if challenged(status, r.headers()) {
+    settled_by(url, &r)?;
+    if let Some(said) = removed_at(&answered_at(&r)) {
+        return Err(ResolveError::gone(said));
+    }
+    if challenged(r.status().as_u16(), r.headers()) {
         // Retry passive TLS/HTTP2-scored challenges (Cloudflare's, or AWS
         // WAF's answered as one) with Chrome 158 impersonation before
         // escalating to a browser pass: harmless where the check is scored
@@ -76,7 +143,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             if matches!(imp.status, 200 | 206) {
                 cx.http.gates_on_handshake(url);
             }
-            resource_status(imp.status)?;
+            settled(url, imp.status, &imp.headers)?;
             if imp.status < 400 && !is_text_html(&imp.headers) {
                 let size = match content_range(&imp.headers) {
                     Some((_, total)) => total,
@@ -94,39 +161,22 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
                     ..Entry::default()
                 }]);
             }
-            if matches!(imp.status, 429 | 503) {
-                return Err(ResolveError::Wait {
-                    seconds: super::retry_after(&imp.headers, 90),
-                    message: format!("{}: HTTP {}", host_of(url), imp.status),
-                });
-            }
-            if matches!(imp.status, 404 | 410) {
-                return Err(ResolveError::gone(format!(
-                    "{}: HTTP {}",
-                    host_of(url),
-                    imp.status
-                )));
-            }
-            if imp.status >= 500 {
-                return Err(ResolveError::failed(format!(
-                    "{}: HTTP {}",
-                    host_of(url),
-                    imp.status
-                )));
-            }
             if imp.status < 400 && is_html_type(&imp.headers) {
-                let gate = gates::on_page(&String::from_utf8_lossy(&imp.body));
-                return Err(gated_page(url, gate));
+                let page = String::from_utf8_lossy(&imp.body);
+                if let Some(said) = removed_on(url, &page) {
+                    return Err(ResolveError::gone(said));
+                }
+                return Err(gated_page(url, gates::on_page(&page)));
             }
         }
         // A check answers HEAD with no page, which names its kind.
         if headed && let Ok(page) = get().await {
-            super::wait_429(&page, "", 90)?;
-            if challenged(page.status().as_u16(), page.headers()) {
-                r = page;
+            match answer_of(&page) {
+                Answer::Limited => settled_by(url, &page)?,
+                Answer::Check(_) => r = page,
+                _ => {}
             }
         }
-        status = r.status().as_u16();
         // The machine's last turn before a person's: the challenge solver
         // runs the check's page's JavaScript in the process. What it
         // collects past the check is its cookies and the user agent it
@@ -155,14 +205,13 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             .await;
         if let Ok(re) = re {
             r = re;
-            status = r.status().as_u16();
         }
-        if challenged(status, r.headers()) {
+        if challenged(r.status().as_u16(), r.headers()) {
             return Err(guarded_by(url, r).await);
         }
     }
-    rate_limited(&r)?;
-    resource_status(status)?;
+    settled_by(url, &r)?;
+    let status = r.status().as_u16();
     if status < 400 && !is_text_html(r.headers()) {
         let size = match content_range(r.headers()) {
             Some((_, total)) => total,
@@ -181,7 +230,6 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             ..Entry::default()
         }]);
     }
-    gone_or_broken(&r)?;
     // The page's start, for the gate it shows: the row can then say what
     // stands in the way. A HEAD gave no body to read it from.
     let gate = match cx
@@ -193,14 +241,26 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         .send()
         .await
     {
-        Ok(page) if page.status().as_u16() == 429 => return Err(guarded_by(url, page).await),
         Ok(page) if challenged(page.status().as_u16(), page.headers()) => {
             return Err(guarded_by(url, page).await);
         }
-        Ok(mut page) if is_html(&page) => {
-            gates::on_page(&String::from_utf8_lossy(&read(&mut page, PEEK).await))
+        Ok(mut page) => {
+            settled_by(url, &page)?;
+            if let Some(said) = removed_at(&answered_at(&page)) {
+                return Err(ResolveError::gone(said));
+            }
+            if is_html(&page) {
+                let page = read(&mut page, PEEK).await;
+                let page = String::from_utf8_lossy(&page);
+                if let Some(said) = removed_on(url, &page) {
+                    return Err(ResolveError::gone(said));
+                }
+                gates::on_page(&page)
+            } else {
+                None
+            }
         }
-        _ => None,
+        Err(_) => None,
     };
     Err(gated_page(url, gate))
 }
@@ -567,10 +627,13 @@ pub(super) fn gated(url: &str, gate: Option<gates::Gate>) -> ResolveError {
     ResolveError::NeedsUser(Need::Gate, gate_message(url, gate))
 }
 
-/// What the row says of a gate Haul cannot answer on `url`'s page.
+/// What the row says of a gate only a browser gets past on `url`'s page.
 pub(crate) fn gate_message(url: &str, gate: Option<gates::Gate>) -> String {
     let named = gate.map(|g| format!(" ({})", g.name())).unwrap_or_default();
-    format!("{} shows a gate Haul cannot answer{named}", host_of(url))
+    format!(
+        "{} shows a gate only a browser gets past{named}",
+        host_of(url)
+    )
 }
 
 const PEEK: usize = 64 * 1024;
@@ -599,9 +662,10 @@ pub(super) async fn probe(cx: &Cx<'_>, url: &str) -> Option<Probed> {
         .send()
         .await
         .ok()?;
-    if challenged(r.status().as_u16(), r.headers())
-        || matches!(r.status().as_u16(), 202 | 204 | 429)
-    {
+    if matches!(
+        answer_of(&r),
+        Answer::Limited | Answer::Check(_) | Answer::NotYet
+    ) {
         return None;
     }
     if !is_html(&r) {
@@ -626,7 +690,10 @@ fn file_probed_headers(
     final_url: &str,
     headers: &reqwest::header::HeaderMap,
 ) -> Option<Probed> {
-    if matches!(status, 202 | 204 | 429) || challenged(status, headers) {
+    if matches!(
+        answer(status, headers),
+        Answer::Limited | Answer::Check(_) | Answer::NotYet
+    ) {
         return None;
     }
     let name = disposition_name(headers).or_else(|| {
@@ -708,7 +775,7 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
     let Ok(mut r) = response else {
         return Look::Unknown;
     };
-    if r.status().as_u16() == 429 {
+    if answer_of(&r) == Answer::Limited {
         return Look::Unknown;
     }
     if challenged(r.status().as_u16(), r.headers()) {
@@ -719,20 +786,24 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         if let Some(imp) = super::impersonate::get_follow(cx.http.proxy.as_deref(), url, PAGE).await
             && !challenged(imp.status, &imp.headers)
         {
-            if imp.status == 429 {
-                return Look::Unknown;
-            }
             if matches!(imp.status, 200 | 206) {
                 cx.http.gates_on_handshake(url);
             }
-            if matches!(imp.status, 404 | 410) {
-                return Look::Gone(format!("{}: HTTP {}", host_of(url), imp.status));
+            match answer(imp.status, &imp.headers) {
+                Answer::Limited => return Look::Unknown,
+                Answer::Gone => {
+                    return Look::Gone(format!("{}: HTTP {}", host_of(url), imp.status));
+                }
+                _ => {}
             }
             if imp.status < 400 && is_html_type(&imp.headers) {
                 let base = url::Url::parse(&real(&imp.url))
                     .or_else(|_| url::Url::parse(url))
                     .unwrap_or_else(|_| answered_at(&r));
                 let page = String::from_utf8_lossy(&imp.body);
+                if let Some(said) = removed_on(url, &page) {
+                    return Look::Gone(said);
+                }
                 return Look::Page {
                     title: page_title(&page),
                     named: named_in_title(&page),
@@ -749,10 +820,11 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         }
         return Look::Guarded(check_reason(url, r).await);
     }
-    // Not found, or gone for good: the host says the file is no more.
-    let status = r.status().as_u16();
-    if matches!(status, 404 | 410) {
-        return Look::Gone(format!("{}: HTTP {status}", host_of(url)));
+    if answer_of(&r) == Answer::Gone {
+        return Look::Gone(format!("{}: HTTP {}", host_of(url), r.status().as_u16()));
+    }
+    if let Some(said) = removed_at(&answered_at(&r)) {
+        return Look::Gone(said);
     }
     if !is_html(&r) {
         return file_probed(&r).into();
@@ -764,7 +836,7 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
             .is_none_or(|(_, total)| total.is_none_or(|total| total > page.len() as u64));
     if more {
         match peek(false).await {
-            Ok(whole) if whole.status().as_u16() == 429 => return Look::Unknown,
+            Ok(whole) if answer_of(&whole) == Answer::Limited => return Look::Unknown,
             Ok(whole) if challenged(whole.status().as_u16(), whole.headers()) => {
                 return Look::Guarded(check_reason(url, whole).await);
             }
@@ -776,6 +848,9 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         }
     }
     let page = String::from_utf8_lossy(&page);
+    if let Some(said) = removed_on(url, &page) {
+        return Look::Gone(said);
+    }
     Look::Page {
         title: page_title(&page),
         named: named_in_title(&page),
@@ -784,6 +859,60 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         password: password_in(&page),
         gate: gates::on_page(&page),
     }
+}
+
+/// The host's word that the file is no more, from the address its error page
+/// is at: the script several small hosts run sends a deleted file's link to
+/// `/error?e=File+has+been+removed+due+to+inactivity.`, a page that answers
+/// like any other.
+fn removed_at(answered: &url::Url) -> Option<String> {
+    static REMOVED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\bfile\b.*\b(?:removed|deleted|not found|no longer available|does not exist)\b",
+        )
+        .unwrap()
+    });
+    let page = answered.path().trim_end_matches('/');
+    if !matches!(page, "/error" | "/error.html") {
+        return None;
+    }
+    let (_, said) = answered.query_pairs().find(|(k, _)| k == "e")?;
+    REMOVED.is_match(&said).then(|| {
+        format!(
+            "{}: {}",
+            host_of(answered.as_str()),
+            said.trim_end_matches('.')
+        )
+    })
+}
+
+/// The host's word that the file is no more, from a page that answers like
+/// any other: its title or its heading says so and nothing else ("File Not
+/// Found"). The same words in its text are not looked for: they may be about
+/// another file, or in a script that has not run.
+fn removed_on(url: &str, page: &str) -> Option<String> {
+    static SAYS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)<(?:title|h[1-3])\b[^>]*>(.*?)</(?:title|h[1-3])>").unwrap()
+    });
+    static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
+    static REMOVED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:error:? )?(?:sorry, )?(?:the |this |your )?(?:requested )?file (?:was |is |has been |could not be )?(?:not found|found|deleted|removed|no longer available|does not exist)[.!]?$",
+        )
+        .unwrap()
+    });
+    SAYS.captures_iter(page).find_map(|said| {
+        let said = TAG.replace_all(&said[1], " ");
+        let said = super::decode_entities(&said);
+        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+        // A title may name the site too ("File Not Found - Host").
+        let said = short_title(&said).unwrap_or(said);
+        // "File found" says the opposite; only "could not be found" is in it.
+        let found = said.to_lowercase();
+        let found = found.contains("found") && !found.contains("not ");
+        (REMOVED.is_match(&said) && !found)
+            .then(|| format!("{}: {}", host_of(url), said.trim_end_matches(['.', '!'])))
+    })
 }
 
 /// The most of a page read for its links.
@@ -818,7 +947,9 @@ pub(super) async fn page(
 ) -> Result<(Option<String>, Vec<String>, Option<String>), ResolveError> {
     let mut r = cx.http.client.get(url).send().await?;
     let status = r.status().as_u16();
-    super::wait_429(&r, "", 90)?;
+    if status == 429 {
+        settled_by(url, &r)?;
+    }
     let base = answered_at(&r);
     // A shortener can redirect straight to a known container or host.
     // Keep that URL even if its own page is a gate, so its resolver (and
@@ -832,7 +963,10 @@ pub(super) async fn page(
     if challenged(status, r.headers()) {
         return Err(guarded_by(url, r).await);
     }
-    rate_limited(&r)?;
+    // A 202 that carries a page is read: only a file can be "not yet".
+    if answer_of(&r) != Answer::NotYet || !is_html_type(r.headers()) {
+        settled_by(url, &r)?;
+    }
     if status >= 400 {
         return Err(ResolveError::Failed(format!("HTTP {status}")));
     }
@@ -841,6 +975,9 @@ pub(super) async fn page(
     }
     let page = read(&mut r, PAGE).await;
     let page = String::from_utf8_lossy(&page);
+    if let Some(said) = removed_on(url, &page) {
+        return Err(ResolveError::gone(said));
+    }
     let mut urls = links_in(&page, &base, url);
     if is_paste(url) {
         // A paste's whole list, on any host, as its window would give it.
@@ -1222,6 +1359,46 @@ fn carried(u: &url::Url) -> Vec<url::Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hosts_heading_says_the_file_is_gone() {
+        let said = |page: &str| removed_on("https://host.example/abc", page);
+        for page in [
+            "<title>Host - Share files</title><h1>File Not Found</h1><p>The file is no longer available!</p>",
+            "<title>File Not Found | Host</title>",
+            "<h2 class=\"t\"><b>The file</b> was deleted.</h2>",
+            "<h3>File has been removed</h3>",
+            "<h1>The requested file could not be found</h1>",
+        ] {
+            assert!(said(page).is_some(), "{page}");
+        }
+        for page in [
+            "<title>example.rar</title><h1>File found</h1>",
+            "<h1>example.rar</h1><script>show('File Not Found')</script>",
+            "<h1>example.rar</h1><p>File not found? Contact us.</p>",
+            "<h1>How to fix: file not found in example.dll</h1>",
+            "<h2>Page Not Found</h2>",
+        ] {
+            assert_eq!(said(page), None, "{page}");
+        }
+    }
+
+    #[test]
+    fn a_hosts_error_address_says_the_file_is_gone() {
+        let said = |url: &str| removed_at(&url::Url::parse(url).unwrap());
+        assert_eq!(
+            said("https://host.example/error?e=File+has+been+removed+due+to+inactivity.")
+                .as_deref(),
+            Some("host.example: File has been removed due to inactivity")
+        );
+        for url in [
+            "https://host.example/error?e=Please+wait+60+seconds.",
+            "https://host.example/error",
+            "https://host.example/abc?e=File+has+been+removed",
+        ] {
+            assert_eq!(said(url), None, "{url}");
+        }
+    }
 
     #[test]
     fn a_title_names_a_file_only_by_its_whole_extension() {
@@ -1611,6 +1788,75 @@ mod challenge_tests {
             }
             map
         };
+        // Every answer Haul tells apart, as docs/protections.md lists them.
+        use super::{Answer, Check, ResolveError, answer, settled};
+        let matrix = [
+            (200, vec![], Answer::Given),
+            (206, vec![], Answer::Given),
+            // Its check's header on a page that came is no check.
+            (200, vec![("x-amzn-waf-action", "challenge")], Answer::Given),
+            (202, vec![], Answer::NotYet),
+            (204, vec![], Answer::NotYet),
+            (
+                202,
+                vec![("x-amzn-waf-action", "challenge")],
+                Answer::Check(Check::WafChallenge),
+            ),
+            (
+                405,
+                vec![("x-amzn-waf-action", "captcha")],
+                Answer::Check(Check::WafCaptcha),
+            ),
+            // The pairs AWS does not document name no check.
+            (202, vec![("x-amzn-waf-action", "captcha")], Answer::NotYet),
+            (
+                405,
+                vec![("x-amzn-waf-action", "challenge")],
+                Answer::Refused,
+            ),
+            (
+                403,
+                vec![("x-amzn-waf-action", "challenge")],
+                Answer::Refused,
+            ),
+            (405, vec![], Answer::Refused),
+            (
+                403,
+                vec![("cf-mitigated", "challenge")],
+                Answer::Check(Check::Cloudflare),
+            ),
+            (
+                503,
+                vec![("cf-mitigated", "challenge"), ("retry-after", "7")],
+                Answer::Check(Check::Cloudflare),
+            ),
+            (403, vec![("cf-mitigated", "block")], Answer::Refused),
+            (403, vec![], Answer::Refused),
+            (401, vec![], Answer::Refused),
+            // A limit is a wait, whatever else it carries.
+            (429, vec![], Answer::Limited),
+            (429, vec![("cf-mitigated", "challenge")], Answer::Limited),
+            (429, vec![("x-amzn-waf-action", "captcha")], Answer::Limited),
+            (503, vec![], Answer::Limited),
+            (404, vec![], Answer::Gone),
+            (410, vec![], Answer::Gone),
+            (500, vec![], Answer::Broken),
+            (502, vec![], Answer::Broken),
+        ];
+        for (status, pairs, want) in matrix {
+            let map = headers(&pairs);
+            assert_eq!(answer(status, &map), want, "status {status} with {pairs:?}");
+            // What a download makes of it. With no arm for the rest, a new
+            // answer has to say here what becomes of the link.
+            let left = settled("https://site.example/file.bin", status, &map);
+            let fine = match want {
+                Answer::Limited => matches!(left, Err(ResolveError::Wait { .. })),
+                Answer::NotYet => matches!(left, Err(ResolveError::Network(_))),
+                Answer::Gone | Answer::Broken => matches!(left, Err(ResolveError::Failed(_))),
+                Answer::Check(_) | Answer::Refused | Answer::Given => left.is_ok(),
+            };
+            assert!(fine, "status {status} with {pairs:?} came to {left:?}");
+        }
         let cases = [
             (403, vec![("cf-mitigated", "challenge")], true),
             (503, vec![("cf-mitigated", "CHALLENGE")], true),

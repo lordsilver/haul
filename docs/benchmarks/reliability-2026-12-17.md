@@ -14,9 +14,21 @@ Follows the [16 December report](reliability-2026-12-16.md), starting from 51704
 * A file a page hands back is kept when its host was put on hold while the page was open, by another download's limit. It used to be dropped and the page opened again. A page that failed then is the one marked, not the row's next page.
 * On Windows without Edge, Chrome or the bundled browser, the pages Haul opens by itself stay out of sight again. They opened on screen, and a gofile folder that gave no answer there held up every other pass.
 * Those windows also load a gofile folder again when its scripts are held back, and say how far a folder got when it gives nothing. An answer that may not last fails the link for now, as in the other browsers, instead of waiting 90 seconds.
+* A page that makes more requests at once than a pass can follow no longer ends it. Such a pass was given up in under a second as "browser event history incomplete"; it now goes on with what the page shows. An empty folder is still not believed after such a gap, and a pass that lost track of the page itself still ends.
+* On a site Haul has no code for, every request is judged by one table ([What an answer means](../protections.md#what-an-answer-means)). A missing file is always tried again later: behind a browser check it used to count as deleted. A server that answers `HEAD` with a 404 but has the file gives it. A page that turns busy (503) or goes missing between two requests is waited for or failed for now instead of being opened in a browser.
 * The embedded solver's crate and Cargo feature are named `challenge-solver`, not `cf-solver`, as it clears AWS WAF checks too. Its library is `challenge_solver`, its tools `challenge-solve` and `challenge-sites`. Builds that name the old feature need the new name.
+* Walks through shorteners get past more of what their pages do: several presses on one article page, a "Continue" that only scrolls, buttons whose first clicks open adverts, a fake button above the real one, and a next page that opens in a new tab while this one goes to an advert. Countdowns that stopped when another page had the focus now run on.
+* Countdowns that only an article page counts run ten times as fast. The shortener's own waits are left alone. A hurried walk that comes to nothing is walked again at the page's own pace.
+* A container whose page passed but whose link was then refused was opened again at once, without end: some fifty times a minute, until its site shut the address out. The browser now fetches the container's link file itself, so Haul seldom has to ask for it. A page whose links come to nothing three times in a row waits for the row's timer (5, 20, then 60 minutes).
+* Containers are asked for at the pace Haul asks any site about files: four at once, then one a second, slower after a "too many requests". A page with 15 containers used to ask for all of them within a second, and the site then refused the address.
+* A container's names are used only when they are file names. A check's title ("Just a moment...") or a notice ("Down for Maintenance") no longer names a download, and two parts of an archive with the same notice no longer become one row. Words after a file's name are cut off, so the file joins its copies on other hosts.
+* A container of one file on many hosts is one row, with the hosts whose links have no name in it.
+* A host's page whose title or heading says the file is gone, or its `/error?e=…` page saying so, marks the link dead. It used to wait for a person, or stay "Not started".
+* A row no longer names its release twice, and one waiting for Haul's browser says so instead of "a gate Haul cannot answer".
+* Haul looks over the whole list whenever it saves it and logs what cannot be right. The tests hold every list to the same rules.
 * Rust API of `haul-core`: every result of a page goes through its `PageRun` (`finish_page`, `page_files`). `page_gone`, `page_failed`, `page_later`, `page_incomplete`, `page_wants_person`, `page_needs_click`, `page_puzzle`, `page_shows_gate`, `page_not_passed` and `set_files` are gone, and `page_part_conflict` takes the run.
-* Rust API of `haul-cdp`: `CdpClient::resources`, `CdpSession::set_deadline` and `probe::navigation_error` are new. Saved data is unchanged.
+* Rust API of `haul-core`: `Entry` has a `body`, and `Engine::audit` is new.
+* Rust API of `haul-cdp`: `CdpClient::resources`, `CdpSession::set_deadline`, `CdpSession::dropped_page_events` and `probe::navigation_error` are new. Saved data is unchanged.
 
 ## Checks
 
@@ -24,17 +36,19 @@ On one Windows PC, debug build, Edge.
 
 | Check | Result |
 | --- | --- |
-| CDP unit, protocol, fault and private desktop tests | 41 passed |
+| CDP unit, protocol, fault and private desktop tests | 42 passed |
 | Desktop tests, walk suite included | 24 passed |
-| Engine tests: unit, whole engine, releases, host suite | 539 passed |
+| Engine tests: unit, whole engine, releases, host suite | 554 passed |
 | Embedded solver tests | 30 passed |
-| Walk suite off-screen, then headless | 33 of 33, twice |
+| HTTP API tests | 22 passed |
+| Screen tests, types and style | 31 passed, clean |
+| Walk suite off-screen | 41 of 41 |
 | Browser crash with two passes open, three times in a row | Passes end, the next one opens |
 | 1,000 contexts finished, dropped or cancelled in Edge (`HAUL_SOAK=1000`) | No context, page, session or command left |
 | Synthetic recipe and report tests | 13 passed |
 | Formatting, and Clippy with warnings denied | Passed |
 
-The tab list test failed before its fix. The launch test fails again with the launch given back to the caller.
+The tab list test failed before its fix. Scenario walk-034, a page that makes 4,000 requests before its button, ended after 0.4 s before its fix and gets through in 2.4 s after it, of which the page takes 2 s. The launch test fails again with the launch given back to the caller.
 
 ```powershell
 $env:HAUL_CHROMIUM = "<path to msedge.exe>"
@@ -71,7 +85,7 @@ The cause: a folder's page asks for some 45 files, and the site answers `429` wi
 
 Before the change the second folder never ended and the five after it never opened. No window showed on screen afterwards.
 
-**Shorteners (#95).** Not settled. One link of family A and two each of B and C were opened. Each family showed a captcha before its first step or right after it, and this run answered none, so each walk was ended there. No walk reached the blog pages where #95 stops.
+**Shorteners (#95).** Links on four shortener sites of three families. Before, 4 of 20 walks reached their link, in up to 59 s. After, 12 of the 13 links walked got there on the first walk, in 33 to 46 s; one walk ended early, cause unknown. Eight more links were not reached before the run was stopped.
 
 ## A theory ruled out
 
@@ -79,8 +93,10 @@ A walk waits three seconds between presses on one page, so a slower next page lo
 
 ## Remaining work
 
-* Issue #95 needs whole walks of real links, captcha included. The walk's end now names its reason and counts.
-* The provider response matrix, the engine conformance report (#87) and the comparison with and without the embedded solver (#90) are not done.
+* Issue #95: the rest of the real links, and the one walk that ended early.
+* The pace containers are asked at, and the wait after three refused links, were checked in tests only: the site was refusing the address by then.
+* Links with no file name (#99), a site that refuses the address (#100), dead files behind a browser check (#101), a CutCaptcha pass that stalled once (#102), and more checks on the list as a whole (#103).
+* The engine conformance report (#87) and the comparison with and without the embedded solver (#90) are not done.
 * The WebView fallback was checked on Windows against a stand-in, not on Linux or against the real site. It cannot read the site's `Retry-After`, so it waits six seconds.
 * The soak covers contexts, not hours of mixed passes, a large queue or a crash of Haul itself.
 * CPU and memory (#94) are not measured here.
