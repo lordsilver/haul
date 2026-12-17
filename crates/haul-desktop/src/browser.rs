@@ -964,7 +964,6 @@ fn tell_engine(
     if !engine.page_current(run) {
         return false;
     }
-    let id = run.id();
     match said {
         PageSaid::Files {
             files,
@@ -985,8 +984,14 @@ fn tell_engine(
                     return true;
                 }
             }
-            engine.page_current(run)
-                && hand_over(app, engine, id, files, referer.as_deref(), agent.as_deref())
+            hand_over(
+                app,
+                engine,
+                run,
+                files,
+                referer.as_deref(),
+                agent.as_deref(),
+            )
         }
         PageSaid::Gone(reason) => engine.finish_page(run, PageResult::Gone(&reason)).is_some(),
         PageSaid::Later { reason, seconds } => engine
@@ -1189,7 +1194,7 @@ fn said(url: &Url, nonce: Option<&str>) -> Option<Said> {
 fn hand_over(
     app: &AppHandle,
     engine: &Engine,
-    id: &str,
+    run: &haul_core::engine::PageRun,
     files: Vec<chromium::File>,
     referer: Option<&str>,
     agent: Option<&str>,
@@ -1218,8 +1223,10 @@ fn hand_over(
         })
         .collect();
     let count = entries.len();
-    match engine.set_files(id, entries) {
-        Ok(()) => {
+    match engine.page_files(run, entries) {
+        Ok(false) => false,
+        Ok(true) => {
+            let id = run.id();
             tracing::info!("took over {count} file(s) for item {id}");
             true
         }

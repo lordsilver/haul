@@ -2220,7 +2220,7 @@ impl Engine {
         if found.is_none() && !guarded && self.drop_tentative(&id, "lists no links") {
             return;
         }
-        self.take_found(&id, found).await;
+        self.take_found(&id, found, None).await;
     }
 
     /// The link of row `it` a lookup asks: for a row named already, which is
@@ -2253,11 +2253,20 @@ impl Engine {
     /// Takes what a lookup learned of row `id`'s file, if anything: its
     /// name, size and checksum, which may fold it into a row for the same
     /// file or find it downloaded already. The row is probed after it.
-    async fn take_found(&self, id: &str, found: Option<hosts::Probed>) {
+    async fn take_found(&self, id: &str, found: Option<hosts::Probed>, lookup: Option<Arc<()>>) {
+        // A browser lookup can be superseded before this task starts or
+        // while checking for an existing file on disk.
+        let current = |it: &Item| {
+            lookup.as_ref().is_none_or(|owner| {
+                it.browser_run.ptr_eq(&Arc::downgrade(owner))
+                    && it.status == Status::Paused
+                    && !it.running()
+            })
+        };
         let learned = found.is_some();
         {
             let mut st = self.lock();
-            let Some(it) = st.items.get(id) else {
+            let Some(it) = st.items.get(id).filter(|it| current(it)) else {
                 return;
             };
             if let Some(found) = found {
@@ -2326,7 +2335,7 @@ impl Engine {
             false => None,
         };
         let mut st = self.lock();
-        let Some(it) = st.items.get_mut(id) else {
+        let Some(it) = st.items.get_mut(id).filter(|it| current(it)) else {
             return;
         };
         it.probed = true;
@@ -2821,7 +2830,16 @@ impl Engine {
     /// Replaces a folder row with one row per file, in the same place, each
     /// with its entry resolved from the folder's link.
     fn expand(&self, id: &str, url: &str, entries: Vec<Entry>) {
-        let mut st = self.lock();
+        self.expand_locked(self.lock(), id, url, entries)
+    }
+
+    fn expand_locked(
+        &self,
+        mut st: MutexGuard<'_, State>,
+        id: &str,
+        url: &str,
+        entries: Vec<Entry>,
+    ) {
         let Some(mut at) = st.items.get_index_of(id) else {
             return;
         };

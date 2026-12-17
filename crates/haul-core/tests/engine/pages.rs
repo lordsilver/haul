@@ -242,10 +242,22 @@ async fn page_needs_a_person_then_their_link_is_used() {
             .set_direct(&id, "javascript:alert(1)", BTreeMap::new(), None)
             .is_err()
     );
+    let pending = browser_run(&engine, &id);
     let headers = BTreeMap::from([("Referer".to_string(), page.clone())]);
     engine
         .set_direct(&id, &format!("{}/files/e.bin", t.ip), headers, None)
         .unwrap();
+    assert!(
+        !engine
+            .page_files(
+                &pending,
+                vec![hosts::Entry {
+                    url: format!("{}/files/late.bin", t.ip),
+                    ..Default::default()
+                }]
+            )
+            .unwrap()
+    );
     wait_for(&engine, "done", all_done).await;
     assert_eq!(t.downloaded("e.bin"), content("e.bin", SIZE));
 }
@@ -548,7 +560,28 @@ async fn a_copied_page_that_hands_back_a_file_is_a_download() {
         name: Some("one.bin".to_string()),
         ..Default::default()
     };
-    engine.set_files(&id, vec![file]).unwrap();
+    let stale = browser_run(&engine, &id);
+    let current = browser_run(&engine, &id);
+    assert!(!engine.page_files(&stale, vec![file.clone()]).unwrap());
+    assert!(
+        engine
+            .page_files(&current, vec![hosts::Entry::default()])
+            .is_err()
+    );
+    assert!(engine.page_current(&current));
+    let barrier = std::sync::Barrier::new(2);
+    let deliver = || {
+        barrier.wait();
+        engine.page_files(&current, vec![file.clone()]).unwrap()
+    };
+    std::thread::scope(|scope| {
+        let first = scope.spawn(deliver);
+        assert_ne!(deliver(), first.join().unwrap());
+    });
+    assert_eq!(
+        engine.finish_page(&current, haul_core::engine::PageResult::Gone("late")),
+        None
+    );
     let s = wait_for(&engine, "the file downloaded", all_done).await;
     let it = &s.items[0];
     assert!(!it.tentative);
@@ -584,9 +617,24 @@ async fn a_page_the_desktop_passes_stands_in_for_an_account_once_switched_on() {
         name: Some(name.to_string()),
         ..Default::default()
     };
-    engine
-        .set_files(&id, vec![file("one.bin"), file("two.bin")])
-        .unwrap();
+    let stale = browser_run(&engine, &id);
+    let current = browser_run(&engine, &id);
+    assert!(
+        !engine
+            .page_files(&stale, vec![file("old.bin"), file("extra.bin")])
+            .unwrap()
+    );
+    assert_eq!(engine.snapshot().items.len(), 1);
+    assert!(
+        engine
+            .page_files(&current, vec![file("one.bin"), file("two.bin")])
+            .unwrap()
+    );
+    assert!(
+        !engine
+            .page_files(&current, vec![file("old.bin"), file("extra.bin")])
+            .unwrap()
+    );
     let s = wait_for(&engine, "both files", all_done).await;
     let mut names: Vec<&str> = s.items.iter().map(|i| i.name.as_str()).collect();
     names.sort();
@@ -1907,4 +1955,44 @@ async fn incomplete_lookup_stays_paused_and_does_not_hold_siblings() {
         "paused"
     );
     assert_eq!(s.counts.need_you, 0);
+}
+
+#[tokio::test]
+async fn superseding_a_folder_lookup_preserves_the_other_rows() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.set_pages_pass(true);
+    engine.set_disabled("gofile.io", false).unwrap();
+    engine.add_text("https://fileguard.cc/vault/loose-gofile", "");
+    let s = wait_for(&engine, "folder lookup", |s| {
+        s.items
+            .iter()
+            .any(|i| i.looking_now && i.mirrors == ["gofile.io"])
+    })
+    .await;
+    let id = &s
+        .items
+        .iter()
+        .find(|i| i.looking_now && i.mirrors == ["gofile.io"])
+        .unwrap()
+        .id;
+    let run = browser_run(&engine, id);
+    let entry = |name: &str| hosts::Entry {
+        url: format!("{}/files/{name}", t.ip),
+        name: Some(name.into()),
+        ..Default::default()
+    };
+    assert!(
+        engine
+            .page_files(&run, vec![entry("stale.bin"), entry("sibling.bin")])
+            .unwrap()
+    );
+    // On this single-thread runtime the queued lookups have not run yet.
+    let replacement = browser_run(&engine, id);
+    let s = wait_for(&engine, "independent sibling metadata", |s| {
+        s.items.iter().any(|i| i.name == "sibling.bin")
+    })
+    .await;
+    assert!(!s.items.iter().any(|i| i.name == "stale.bin"));
+    assert!(engine.page_current(&replacement));
 }

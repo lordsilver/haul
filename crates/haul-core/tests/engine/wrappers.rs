@@ -446,7 +446,11 @@ async fn a_wrappers_unnamed_file_is_looked_up_through_its_page() {
         name: Some("p1.bin".into()),
         ..Default::default()
     };
-    engine.set_files(&row("same"), vec![named]).unwrap();
+    let stale = browser_run(&engine, &row("same"));
+    let active = browser_run(&engine, &row("same"));
+    assert!(!engine.page_files(&stale, vec![named.clone()]).unwrap());
+    assert!(engine.page_files(&active, vec![named.clone()]).unwrap());
+    assert!(!engine.page_files(&active, vec![named]).unwrap());
     // Gone: the row leaves, nobody told.
     engine.page_gone(&row("dead"), "gofile: the folder was deleted");
     // Nothing told: the row stays as it was.

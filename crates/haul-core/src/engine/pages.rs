@@ -334,12 +334,8 @@ impl Engine {
     /// row, which then joins the same file on other hosts or is found on
     /// disk; a folder of several becomes a row each, not started either.
     /// Their links stay the page, passed again when they start. The files
-    /// come back when the pass was not a lookup.
-    fn looked_up(&self, id: &str, files: Vec<Entry>) -> Result<(), Vec<Entry>> {
-        let mut st = self.lock();
-        let Some(page) = self.looking_up(&st, id) else {
-            return Err(files);
-        };
+    /// are resolved again when the row starts.
+    fn looked_up(&self, mut st: MutexGuard<'_, State>, id: &str, page: String, files: Vec<Entry>) {
         let named: Vec<hosts::Probed> = files
             .into_iter()
             .filter_map(|f| {
@@ -351,18 +347,22 @@ impl Engine {
             })
             .collect();
         let Some(it) = st.items.get_mut(id) else {
-            return Ok(());
+            return;
         };
+        it.browser_run = Default::default();
         it.looked.insert(page.clone());
         if named.is_empty() {
             let fate = Fate::told_nothing(it.fates.get(&page).copied(), crate::logging::unix_now());
             it.fates.insert(page.clone(), fate);
             tracing::info!(item = %id, "{page} named no file");
             self.publish(st);
-            return Ok(());
+            return;
         }
         tracing::info!(item = %id, "{page} holds {} file(s)", named.len());
-        let mut rows = vec![(id.to_string(), named[0].clone())];
+        // Each row can subsequently be retried or replaced independently.
+        let owner = Arc::new(());
+        it.browser_run = Arc::downgrade(&owner);
+        let mut rows = vec![(id.to_string(), named[0].clone(), owner)];
         if named.len() > 1 {
             let after = st.items.get_index_of(id).map_or(st.items.len(), |i| i + 1);
             for (at, found) in (after..).zip(&named[1..]) {
@@ -375,20 +375,21 @@ impl Engine {
                 row.also_from.clone_from(&it.also_from);
                 row.extract_password.clone_from(&it.extract_password);
                 row.looked.insert(page.clone());
-                rows.push((row.id.clone(), found.clone()));
+                let owner = Arc::new(());
+                row.browser_run = Arc::downgrade(&owner);
+                rows.push((row.id.clone(), found.clone(), owner));
                 let at_most = st.items.len();
                 st.items.shift_insert(at.min(at_most), row.id.clone(), row);
             }
         }
         self.touch(&mut st);
         drop(st);
-        for (row, found) in rows {
+        for (row, found, owner) in rows {
             let engine = self.clone();
             self.0
                 .runtime
-                .spawn(async move { engine.take_found(&row, Some(found)).await });
+                .spawn(async move { engine.take_found(&row, Some(found), Some(owner)).await });
         }
-        Ok(())
     }
 
     /// The page looked up for row `id` says its file is gone: that link is
@@ -423,42 +424,53 @@ impl Engine {
     /// folder's files, each row with its own. One file keeps the row and its
     /// other mirrors ([`Engine::set_direct`]); several take its place.
     pub fn set_files(&self, id: &str, files: Vec<Entry>) -> Result<(), String> {
-        // A file not started, looked up, only learns what it is.
-        let Err(files) = self.looked_up(id, files) else {
+        self.set_files_locked(self.lock(), id, files)
+    }
+
+    /// Returns false for a superseded or already completed browser pass.
+    /// Invalid input leaves the window able to hand back a corrected result.
+    pub fn page_files(&self, run: &PageRun, files: Vec<Entry>) -> Result<bool, String> {
+        let st = self.lock();
+        if !self.awaiting_result(&st, run) {
+            return Ok(false);
+        }
+        self.set_files_locked(st, run.id(), files)?;
+        Ok(true)
+    }
+
+    fn set_files_locked(
+        &self,
+        mut st: MutexGuard<'_, State>,
+        id: &str,
+        files: Vec<Entry>,
+    ) -> Result<(), String> {
+        if let Some(page) = self.looking_up(&st, id) {
+            self.looked_up(st, id, page, files);
             return Ok(());
-        };
+        }
         match files.len() {
             0 => Err("the page handed back no file".into()),
             1 => {
                 let file = files.into_iter().next().expect("one");
-                let conflict = self
-                    .lock()
-                    .items
-                    .get(id)
-                    .and_then(|it| it.mirror_conflict(file.file_name().as_deref(), file.size));
-                if let Some(reason) = conflict {
-                    let page = self.page_for(id);
-                    let quarantined = page.as_deref().is_some_and(|p| {
-                        let mut st = self.lock();
-                        let q = self.quarantine_conflict(&mut st, id, p, reason.clone());
-                        if q {
-                            self.publish(st);
-                        }
-                        q
-                    });
-                    if !quarantined {
-                        self.page_failed(id, &reason);
+                let it = st.items.get_mut(id).ok_or("no such item")?;
+                if let Some(reason) = it.mirror_conflict(file.file_name().as_deref(), file.size) {
+                    it.browser_run = Default::default();
+                    let page = self.page_for_locked(&st, id).ok_or("no such item")?;
+                    if self.quarantine_conflict(&mut st, id, &page, reason.clone()) {
+                        self.publish(st);
+                    } else {
+                        self.page_ended(st, id, &reason, false);
                     }
                     return Ok(());
                 }
-                self.set_direct(id, &file.url, file.headers, file.name)
+                self.set_direct_locked(st, id, &file.url, file.headers, file.name)
             }
             _ => {
-                let page = self.page_for(id).ok_or("no such item")?;
+                let page = self.page_for_locked(&st, id).ok_or("no such item")?;
                 if files.iter().any(|f| !hosts::is_http(&f.url)) {
                     return Err("not an http(s) link".into());
                 }
-                self.expand(id, &page, files);
+                self.expand_locked(st, id, &page, files);
                 self.0.wake.notify_one();
                 Ok(())
             }
@@ -1190,16 +1202,28 @@ impl Engine {
         headers: BTreeMap<String, String>,
         name_hint: Option<String>,
     ) -> Result<(), String> {
+        self.set_direct_locked(self.lock(), id, url, headers, name_hint)
+    }
+
+    fn set_direct_locked(
+        &self,
+        mut st: MutexGuard<'_, State>,
+        id: &str,
+        url: &str,
+        headers: BTreeMap<String, String>,
+        name_hint: Option<String>,
+    ) -> Result<(), String> {
         if !hosts::is_http(url) {
             return Err("not an http(s) link".into());
         }
-        let mut st = self.lock();
+
         let handed_for = self.handed_for(&st, id, url);
         let it = st.items.get_mut(id).ok_or("no such item")?;
         if it.status == Status::Done {
             // Another mirror may have finished it while the user was busy.
             return Err("it is downloaded already".into());
         }
+        it.browser_run = Default::default();
         // A wrapper link (the `.dlc` a gate hands out) is further links, not
         // the file: the row unpacks it on its next turn and becomes its
         // files. The row's own links stay, so one that fails asks for the page
