@@ -181,27 +181,18 @@ impl Browser {
         let app = self.app.clone();
         let host = hosts::host_of(url);
         let wait = SHOW_AFTER + hosts::page_takes(url);
-        let page = url.to_string();
         let (engine, id) = (self.engine.clone(), id.to_string());
+        if hosts::site_of(url) == "gofile.io" {
+            let deadline = Instant::now() + wait;
+            tauri::async_runtime::spawn(watch_folder(app, engine, run, label, deadline));
+            return Ok(());
+        }
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(wait).await;
             if !engine.page_current(&run) {
                 return;
             }
             if let Some(window) = app.get_webview_window(&label) {
-                if hosts::site_of(&page) == "gofile.io" {
-                    if off_screen(&window)
-                        && engine
-                            .finish_page(
-                                &run,
-                                PageResult::Incomplete(haul_core::pass_ends::PageEnd::Unknown),
-                            )
-                            .is_some()
-                    {
-                        let _ = window.close();
-                    }
-                    return;
-                }
                 tracing::info!("{host} wants a person for its check");
                 let Some(tell) = engine.request_page_help(&run) else {
                     return;
@@ -394,20 +385,11 @@ impl Browser {
                 Ended::Page(chromium::Outcome::Failed(reason)) => {
                     engine.finish_page(&run, PageResult::Failed(&reason));
                 }
-                Ended::Page(chromium::Outcome::Incomplete(end)) => {
-                    if engine.finish_page(&run, PageResult::Incomplete(end)) == Some(true)
-                        && first_ask_in_a_while(&host)
-                    {
-                        crate::notify_waiting(
-                            &app,
-                            std::slice::from_ref(&id),
-                            &format!("{host} did not finish loading"),
-                            "Open the page in Haul to continue.",
-                        );
-                    }
-                }
-                Ended::Page(chromium::Outcome::NoDirectFiles(end)) => {
-                    engine.finish_page(&run, PageResult::Later(end.reason(), None));
+                Ended::Page(
+                    ended
+                    @ (chromium::Outcome::Incomplete(_) | chromium::Outcome::NoDirectFiles(_)),
+                ) => {
+                    tell_expired(&app, &engine, &run, &ended);
                 }
                 Ended::Page(chromium::Outcome::Later { reason, seconds }) => {
                     tell_engine(&app, &engine, &run, PageSaid::Later { reason, seconds });
@@ -466,7 +448,7 @@ impl Browser {
                     if let Some(title) = serde_json::from_str::<serde_json::Value>(&look.page)
                         .ok()
                         .and_then(|v| v.get("title")?.as_str().map(str::to_string))
-                        && let Some(reason) = engine.page_part_conflict(&id, &title)
+                        && let Some(reason) = engine.page_part_conflict(&run, &title)
                     {
                         tracing::info!(item = %id, "{host}: {reason}");
                         engine.finish_page(&run, PageResult::Failed(&reason));
@@ -607,6 +589,10 @@ impl Browser {
                     on_handoff.gone(&reason);
                     false
                 }
+                Some(Said::Failed(reason)) => {
+                    on_handoff.failed(&reason);
+                    false
+                }
                 Some(Said::Links(shown)) => {
                     on_handoff.listed(shown);
                     false
@@ -645,10 +631,12 @@ impl Browser {
                 }
             });
         if quiet {
-            // Start the fallback WebView hidden on Windows too. An explicit
-            // Open here still brings it forward or creates a normal window.
+            // On Windows it opens hidden and is moved before it shows: made
+            // at a place no screen has, it would go where Windows likes
+            // instead, in front of the person. An explicit Open here still
+            // brings it forward or creates a normal window.
             builder = builder
-                .visible(!chromium::headless())
+                .visible(!cfg!(windows))
                 .position(-20000.0, -20000.0)
                 .skip_taskbar(true)
                 .focused(false);
@@ -674,6 +662,12 @@ impl Browser {
             .theme(crate::window_theme(self.engine.theme()))
             .build()
             .map_err(|e| e.to_string())?;
+        if quiet && cfg!(windows) {
+            let moved = window.set_position(tauri::PhysicalPosition::new(-20_000, -20_000));
+            if moved.is_ok() && !chromium::headless() {
+                let _ = window.show();
+            }
+        }
         haul_core::debug::emit(
             "page",
             json!({ "event": "opened", "id": id, "url": url, "quiet": quiet, "keep": format!("{keep:?}") }),
@@ -801,11 +795,11 @@ fn run_tries(
 #[derive(Debug, PartialEq)]
 enum Tell {
     Nothing,
-    /// The page is the person's ([`Engine::page_wants_person`]).
+    /// The page is the person's ([`PageResult::Person`]).
     WantsPerson,
-    /// The page failed for now, nobody asked ([`Engine::page_failed`]).
+    /// The page failed for now, nobody asked ([`PageResult::Failed`]).
     Failed(String),
-    /// The browser never showed it ([`Engine::page_not_passed`]).
+    /// The browser never showed it ([`PageResult::BrowserFailure`]).
     NotPassed(String),
 }
 
@@ -946,6 +940,8 @@ enum PageSaid {
     },
     /// Its file is no more.
     Gone(String),
+    /// It said something that may not last.
+    Failed(String),
     /// It could not hand out its link this time.
     Later {
         reason: String,
@@ -994,9 +990,149 @@ fn tell_engine(
             )
         }
         PageSaid::Gone(reason) => engine.finish_page(run, PageResult::Gone(&reason)).is_some(),
+        PageSaid::Failed(reason) => engine
+            .finish_page(run, PageResult::Failed(&reason))
+            .is_some(),
         PageSaid::Later { reason, seconds } => engine
             .finish_page(run, PageResult::Later(&reason, seconds))
             .is_some(),
+    }
+}
+
+/// Tells the engine a page ended without handing anything over (`ended`, of
+/// [`chromium::expired_pass`]), and the person when it has no try of its own
+/// left. Answers whether the engine took it.
+fn tell_expired(
+    app: &AppHandle,
+    engine: &Engine,
+    run: &haul_core::engine::PageRun,
+    ended: &chromium::Outcome,
+) -> bool {
+    let told = match ended {
+        chromium::Outcome::Incomplete(end) => engine.finish_page(run, PageResult::Incomplete(*end)),
+        chromium::Outcome::NoDirectFiles(end) => {
+            engine.finish_page(run, PageResult::Later(end.reason(), None))
+        }
+        _ => None,
+    };
+    let host = hosts::host_of(run.page());
+    if told == Some(true) && first_ask_in_a_while(&host) {
+        crate::notify_waiting(
+            app,
+            std::slice::from_ref(&run.id().to_string()),
+            &format!("{host} did not finish loading"),
+            "Open the page in Haul to continue.",
+        );
+    }
+    told.is_some()
+}
+
+/// What a folder's page shows of its own request, and how many of its
+/// scripts its server refused for now (429).
+const FOLDER: &str = r#"(() => ({
+  folderStage: window.__haulFolderStage,
+  handed: !!window.__haulHandoff,
+  limited: performance.getEntriesByType("resource").filter((e) =>
+    e.initiatorType === "script" && e.responseStatus === 429 && e.name.startsWith(location.origin + "/")).length,
+}))()"#;
+
+/// Reads [`FOLDER`] in `window`; nothing when it does not answer soon.
+async fn read_folder(window: &WebviewWindow) -> serde_json::Value {
+    let (tell, told) = tokio::sync::oneshot::channel();
+    let tell = Mutex::new(Some(tell));
+    let asked = window.eval_with_callback(FOLDER, move |answer| {
+        if let Some(tell) = haul_core::lock::held(&tell).take() {
+            let _ = tell.send(answer);
+        }
+    });
+    if asked.is_err() {
+        return serde_json::Value::Null;
+    }
+    match tokio::time::timeout(Duration::from_secs(1), told).await {
+        Ok(Ok(answer)) => serde_json::from_str(&answer).unwrap_or_default(),
+        _ => serde_json::Value::Null,
+    }
+}
+
+/// A folder page in a window that lacks scripts its server held back, so it
+/// never asks for its folder: when to load it again. The window cannot read
+/// how long the server said to wait, as a pass over DevTools can.
+#[derive(Default)]
+struct HeldScripts {
+    seen: u64,
+    again_at: Option<Instant>,
+}
+
+impl HeldScripts {
+    /// Whether to load the page again now, by its latest read.
+    fn due(&mut self, read: &serde_json::Value, now: Instant, deadline: Instant) -> bool {
+        if read.is_null() {
+            return false;
+        }
+        let limited = read["limited"].as_u64().unwrap_or(0);
+        if limited == 0 || read["folderStage"] != "waiting" {
+            *self = Self::default();
+            return false;
+        }
+        if limited > self.seen {
+            self.seen = limited;
+            self.again_at = Some(now + Duration::from_secs(chromium::SCRIPT_WAIT + 1));
+        }
+        let due = self
+            .again_at
+            .is_some_and(|at| at <= now && at + chromium::FOLDER_LOADS <= deadline);
+        if due {
+            *self = Self::default();
+        }
+        due
+    }
+}
+
+/// Watches a folder's page opened out of sight in a window until `deadline`,
+/// as [`chromium::pass_async`] does one in a full browser: its page is loaded
+/// again when its scripts were held back, and its last read says how it
+/// ended. A window a person brought forward meanwhile is theirs.
+async fn watch_folder(
+    app: AppHandle,
+    engine: Engine,
+    run: haul_core::engine::PageRun,
+    label: String,
+    deadline: Instant,
+) {
+    let mut scripts = HeldScripts::default();
+    let mut limited = false;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::time::sleep(left.min(Duration::from_secs(1))).await;
+        let Some(window) = app.get_webview_window(&label) else {
+            return;
+        };
+        if !engine.page_current(&run) || !off_screen(&window) {
+            return;
+        }
+        let read = read_folder(&window).await;
+        let now = Instant::now();
+        if now >= deadline {
+            if read["handed"] == true {
+                // Its files are on their way to the engine.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            if let Some(count) = read["limited"].as_u64() {
+                limited = count > 0;
+            }
+            let ended = chromium::expired_pass(run.page(), &read, 0, limited);
+            if off_screen(&window) && tell_expired(&app, &engine, &run, &ended) {
+                let _ = window.close();
+            }
+            return;
+        }
+        if scripts.due(&read, now, deadline) {
+            haul_core::debug::emit(
+                "page",
+                json!({ "event": "reload", "id": run.id(), "url": run.page(), "why": "scripts limited" }),
+            );
+            let _ = window.reload();
+        }
     }
 }
 
@@ -1092,6 +1228,9 @@ enum Said {
     },
     /// The page says its file is gone.
     Gone(String),
+    /// The page says something that may not last, as in a pass over DevTools
+    /// ([`chromium::Outcome::Failed`]).
+    Failed(String),
     /// The page could not hand out its link this time, and how long it says
     /// its host limits this address, if it does.
     Later {
@@ -1166,11 +1305,7 @@ fn said(url: &Url, nonce: Option<&str>) -> Option<Said> {
                         seconds,
                     )),
                 },
-                // Failed for now: the page is tried again later.
-                hosts::PageAnswer::Failed(reason) => Said::Later {
-                    reason,
-                    seconds: None,
-                },
+                hosts::PageAnswer::Failed(reason) => Said::Failed(reason),
             })
         }
         "/later" => Some(Said::Later {
@@ -1364,6 +1499,15 @@ impl Capture {
             &self.run,
             PageSaid::Gone(reason.to_string()),
         ) {
+            self.close_soon();
+        }
+    }
+
+    /// The page said something that may not last: the mirror failed for now,
+    /// and the window closes without asking anyone.
+    fn failed(&self, reason: &str) {
+        let said = PageSaid::Failed(reason.to_string());
+        if tell_engine(&self.app, &self.engine, &self.run, said) {
             self.close_soon();
         }
     }
@@ -1628,6 +1772,42 @@ mod tests {
             later("https://haul.invalid/gone?reason=limit"),
             Some(Said::Gone("limit".into()))
         );
+    }
+
+    #[test]
+    fn an_unknown_answer_fails_for_now_as_over_devtools() {
+        let url = "https://haul.invalid/answered?site=gofile.io&http=200&status=error-other";
+        assert!(matches!(
+            hosts::page_answer("gofile.io", 200, "error-other"),
+            hosts::PageAnswer::Failed(_)
+        ));
+        assert!(matches!(
+            said(&url.parse().unwrap(), None),
+            Some(Said::Failed(_))
+        ));
+    }
+
+    #[test]
+    fn a_window_loads_a_folder_again_once_its_held_back_scripts_are_free() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let read = |stage: &str, limited: u64| json!({"folderStage": stage, "limited": limited});
+        let mut scripts = HeldScripts::default();
+        assert!(!scripts.due(&read("waiting", 0), at(1), at(30)));
+        assert!(!scripts.due(&read("waiting", 1), at(2), at(30)));
+        // A read that did not answer says nothing.
+        assert!(!scripts.due(&serde_json::Value::Null, at(3), at(30)));
+        // Another one refused: the wait starts over.
+        assert!(!scripts.due(&read("waiting", 2), at(5), at(30)));
+        assert!(!scripts.due(&read("waiting", 2), at(10), at(30)));
+        assert!(scripts.due(&read("waiting", 2), at(11), at(30)));
+        // Loaded again: what is held back now has its own wait.
+        assert!(!scripts.due(&read("waiting", 1), at(12), at(30)));
+        // The folder was asked for after all.
+        assert!(!scripts.due(&read("requested", 1), at(18), at(30)));
+        // No time left to read the folder after it.
+        assert!(!scripts.due(&read("waiting", 1), at(20), at(30)));
+        assert!(!scripts.due(&read("waiting", 1), at(26), at(30)));
     }
 
     fn closed() -> Result<chromium::Outcome, String> {

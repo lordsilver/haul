@@ -74,7 +74,7 @@ impl Extract {
 /// own tries says nothing more.
 ///
 /// - `InTurn`: waiting for, or in, its pass.
-/// - `WithPerson`: the pass wanted a person ([`crate::Engine::page_wants_person`]);
+/// - `WithPerson`: the pass wanted a person ([`crate::engine::PageResult::Person`]);
 ///   tried again on a timer.
 /// - `OnItsOwn`: the timer came due, and the page is passed again without
 ///   telling anyone.
@@ -316,7 +316,7 @@ pub(crate) struct Item {
     /// Mirrors whose pass found a puzzle where a checkbox was pressed: their
     /// answer is a picture no retry of the same page changes, so those mirrors
     /// are not passed again on a timer until the person acts
-    /// ([`crate::Engine::page_puzzle`]).
+    /// ([`crate::engine::PageResult::Challenge`]).
     #[serde(skip)]
     pub page_puzzles: BTreeSet<String>,
     /// A source whose gate its own tries did not pass, set aside unread:

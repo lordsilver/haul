@@ -1,12 +1,12 @@
 //! Pages Haul passes by itself: the engine says which page goes next
 //! ([`Engine::plan_passes`]) and which passes to stop, and this opens them
 //! out of sight ([`Browser::pass`]). The engine sends a page that wanted a
-//! person back here on its timer ([`Engine::page_wants_person`]), unless they
+//! person back here on its timer ([`PageResult::Person`]), unless they
 //! have it open.
 
 use std::{sync::Arc, time::Duration};
 
-use haul_core::{Browsing, Engine};
+use haul_core::{Browsing, Engine, engine::PageResult};
 
 use crate::browser::Browser;
 
@@ -24,12 +24,15 @@ pub fn spawn(engine: Engine, browser: Arc<Browser>) {
             for id in plan.abandon {
                 browser.abandon(&id);
             }
-            // A pass that cannot start asks the person rather than leaving
-            // the row passing for good.
+            // A pass that cannot start is tried again later rather than
+            // leaving the row passing for good, unless its page changed
+            // meanwhile: the next plan then has another for it.
             if let Some((id, page)) = plan.start {
                 if let Err(e) = browser.pass(&id, &page) {
                     tracing::warn!(item = %id, "opening {page}: {e}");
-                    engine.page_not_passed(&id, &e);
+                    if let Some(run) = engine.begin_page(&id, &page) {
+                        engine.finish_page(&run, PageResult::BrowserFailure(&e));
+                    }
                 }
                 // The browser registers its handle synchronously. Fill
                 // another free site's slot without waiting for a change.

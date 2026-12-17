@@ -647,10 +647,10 @@ struct FolderScripts {
 }
 
 /// How long a script refused without a `Retry-After` is left alone.
-const SCRIPT_WAIT: u64 = 5;
+pub(crate) const SCRIPT_WAIT: u64 = 5;
 
 /// What a folder page needs after it is loaded again to ask for its folder.
-const FOLDER_LOADS: Duration = Duration::from_secs(5);
+pub(crate) const FOLDER_LOADS: Duration = Duration::from_secs(5);
 
 fn retry_after_of(response: &Value) -> Option<&str> {
     response["headers"]
@@ -1641,7 +1641,8 @@ async fn drive_loop(
     }
 }
 
-fn expired_pass(url: &str, sent: &Value, gap: u64, script_limited: bool) -> Outcome {
+/// What a page that never handed anything over came to, by its last read.
+pub(crate) fn expired_pass(url: &str, sent: &Value, gap: u64, script_limited: bool) -> Outcome {
     use haul_core::pass_ends::PageEnd;
     if gap > 0 {
         tracing::warn!(gap, "browser event history incomplete");

@@ -56,7 +56,6 @@ async fn a_loading_section_waits_for_the_complete_browser_listing() {
     let id = &s.items[0].id;
     let earlier = browser_run(&engine, id);
     let current = browser_run(&engine, id);
-    use haul_core::engine::PageResult;
     assert!(!engine.page_current(&earlier));
     for result in [
         PageResult::Gone("deleted"),
@@ -506,7 +505,7 @@ async fn a_copied_guarded_page_goes_if_it_wants_a_person() {
     assert!(s.items[0].tentative && engine.is_tentative(&id));
     let passing = s.counts.passing;
     assert_eq!((s.counts.all, passing.now + passing.queued), (0, 1));
-    assert!(!engine.page_wants_person(&id), "the page went");
+    assert!(!finish(&engine, &id, PageResult::Person), "the page went");
     let s = engine.snapshot();
     assert!(s.items.is_empty() && s.counts.need_you == 0);
 }
@@ -578,10 +577,7 @@ async fn a_copied_page_that_hands_back_a_file_is_a_download() {
         let first = scope.spawn(deliver);
         assert_ne!(deliver(), first.join().unwrap());
     });
-    assert_eq!(
-        engine.finish_page(&current, haul_core::engine::PageResult::Gone("late")),
-        None
-    );
+    assert_eq!(engine.finish_page(&current, PageResult::Gone("late")), None);
     let s = wait_for(&engine, "the file downloaded", all_done).await;
     let it = &s.items[0];
     assert!(!it.tentative);
@@ -607,7 +603,10 @@ async fn a_page_the_desktop_passes_stands_in_for_an_account_once_switched_on() {
     let id = s.items[0].id.clone();
     // Its window came forward: now it needs the person, after its own
     // tries.
-    assert!(!engine.page_wants_person(&id), "the download stays");
+    assert!(
+        !finish(&engine, &id, PageResult::Person),
+        "the download stays"
+    );
     wait_for(&engine, "the page waiting for its own try", |s| {
         s.items.iter().any(|i| i.status.as_str() == "waiting")
     })
@@ -677,7 +676,7 @@ async fn a_file_waits_for_its_page_before_an_unknown_host() {
     );
     assert_eq!(engine.snapshot().items[0].status, "passing");
 
-    engine.page_wants_person(&id);
+    finish(&engine, &id, PageResult::Person);
     wait_for(&engine, "the other mirror", all_done).await;
 }
 
@@ -749,11 +748,10 @@ async fn a_page_without_its_link_is_passed_again_later() {
         s.items[0].status.as_str() == "passing"
     })
     .await;
-    engine.page_later(
+    finish(
+        &engine,
         &id,
-        "https://gofile.io/d/held",
-        "vikingfile: too many requests",
-        None,
+        PageResult::Later("vikingfile: too many requests", None),
     );
     let s = engine.snapshot();
     assert_eq!(s.items[0].status.as_str(), "waiting");
@@ -987,7 +985,11 @@ async fn a_host_limit_leaves_the_rows_other_page_to_pass() {
     let page = "http://ddownload.com/dd/ddownload-gofile";
     assert_eq!(s.items[0].open_urls[0], page);
 
-    engine.page_later(&id, page, "ddownload: limit", Some(3600));
+    finish(
+        &engine,
+        &id,
+        PageResult::Later("ddownload: limit", Some(3600)),
+    );
     tokio::time::sleep(Duration::from_millis(600)).await;
     let s = engine.snapshot();
     assert_eq!(
@@ -1027,8 +1029,11 @@ async fn a_host_limit_leaves_a_page_for_a_person_under_needs_you() {
         s.items[0].open_urls.len() == 2
     })
     .await;
-    let page = "http://ddownload.com/dd/ddownload-rapidgator";
-    engine.page_later(&id, page, "ddownload: limit", Some(3600));
+    finish(
+        &engine,
+        &id,
+        PageResult::Later("ddownload: limit", Some(3600)),
+    );
     let s = wait_for(&engine, "the person's page", |s| {
         s.items[0].status.as_str() == "captcha"
     })
@@ -1053,7 +1058,7 @@ async fn a_page_that_wants_a_person_is_tried_again_by_itself() {
     let id = ddownload_waiting_its_pass(&engine, page).await;
 
     assert!(
-        !engine.page_wants_person(&id),
+        !finish(&engine, &id, PageResult::Person),
         "nobody is told while it has tries of its own"
     );
     // Waiting for its own next try: in no list of the person's.
@@ -1080,7 +1085,7 @@ async fn a_page_that_wants_a_person_is_tried_again_by_itself() {
         assert_eq!(s.items[0].retry_in, 0, "a try under way");
         assert_eq!(auto_retries(&engine, &id), round);
         assert_eq!(
-            engine.page_wants_person(&id),
+            finish(&engine, &id, PageResult::Person),
             round == 3,
             "told once its last try wanted a person too"
         );
@@ -1123,7 +1128,7 @@ async fn a_page_is_tried_again_only_while_retries_are_on() {
     engine.set_pages_pass(true);
     let id = ddownload_waiting_its_pass(&engine, "http://ddownload.com/dd/abc123").await;
     assert!(
-        engine.page_wants_person(&id),
+        finish(&engine, &id, PageResult::Person),
         "no try of its own: told at once"
     );
     let s = wait_for(&engine, "the row under Needs you", |s| {
@@ -1151,14 +1156,14 @@ async fn a_persons_action_ends_a_pages_retries() {
     let id = ddownload_waiting_its_pass(&engine, "http://ddownload.com/dd/abc123").await;
     let under_needs_you =
         |s: &Snapshot| matches!(s.items[0].status.as_str(), "captcha" | "waiting");
-    assert!(!engine.page_wants_person(&id));
+    assert!(!finish(&engine, &id, PageResult::Person));
     wait_for(&engine, "the row under Needs you", under_needs_you).await;
     assert!(engine.debug_retry_now(&id));
     wait_for(&engine, "its pass", |s| {
         s.items[0].status.as_str() == "passing"
     })
     .await;
-    assert!(!engine.page_wants_person(&id));
+    assert!(!finish(&engine, &id, PageResult::Person));
     wait_for(&engine, "the row back", under_needs_you).await;
     assert_eq!(auto_retries(&engine, &id), 1);
 
@@ -1171,7 +1176,10 @@ async fn a_persons_action_ends_a_pages_retries() {
     .await;
     assert_eq!(s.items[0].retry_in, 0);
     assert_eq!(auto_retries(&engine, &id), 0);
-    assert!(!engine.page_wants_person(&id), "its own tries first");
+    assert!(
+        !finish(&engine, &id, PageResult::Person),
+        "its own tries first"
+    );
 
     // A link handed back.
     wait_for(&engine, "the row back", under_needs_you).await;
@@ -1184,7 +1192,7 @@ async fn a_persons_action_ends_a_pages_retries() {
 
     // Removed.
     let other = ddownload_waiting_its_pass(&engine, "http://ddownload.com/dd/def456").await;
-    assert!(!engine.page_wants_person(&other));
+    assert!(!finish(&engine, &other, PageResult::Person));
     wait_for(&engine, "the other row waiting", |s| {
         s.items
             .iter()
@@ -1203,7 +1211,7 @@ async fn a_page_a_person_has_open_is_not_tried_again() {
     let engine = Engine::start(through_stand_in(&t)).await.unwrap();
     engine.set_pages_pass(true);
     let id = ddownload_waiting_its_pass(&engine, "http://ddownload.com/dd/abc123").await;
-    assert!(!engine.page_wants_person(&id));
+    assert!(!finish(&engine, &id, PageResult::Person));
     wait_for(&engine, "the row waiting", |s| {
         s.items[0].status.as_str() == "waiting"
     })
@@ -1256,7 +1264,7 @@ async fn a_page_that_cannot_pass_by_itself_is_not_tried_again() {
     })
     .await;
     let id = s.items[0].id.clone();
-    assert!(!engine.page_wants_person(&id));
+    assert!(!finish(&engine, &id, PageResult::Person));
     wait_for(&engine, "the row under Needs you", |s| {
         s.items[0].status.as_str() == "waiting" && s.items[0].retry_in > 0
     })
@@ -1287,21 +1295,28 @@ async fn a_page_that_cannot_pass_by_itself_is_not_tried_again() {
         s.items[0].open_urls.len() == 2
     })
     .await;
-    engine.page_gone(&id, "ddownload: the file was deleted");
+    finish(
+        &engine,
+        &id,
+        PageResult::Gone("ddownload: the file was deleted"),
+    );
     let s = wait_for(&engine, "the person's page", |s| {
         s.items[0].open_urls == ["https://rapidgator.net/file/person"]
             && s.items[0].status.as_str() == "captcha"
     })
     .await;
     assert_eq!(s.items[0].retry_in, 0);
-    assert!(engine.page_wants_person(&id));
+    assert!(finish(&engine, &id, PageResult::Person));
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(engine.snapshot().items[0].retry_in, 0, "only a person can");
     assert!(engine.item_action(&id, ItemAction::Remove));
 
     // A page that shows all it will and wants a click.
     let id = ddownload_waiting_its_pass(&engine, "http://ddownload.com/dd/abc123").await;
-    assert!(engine.page_needs_click(&id), "the person is told");
+    assert!(
+        finish(&engine, &id, PageResult::NeedsClick),
+        "the person is told"
+    );
     let s = wait_for(&engine, "the row under Needs you", |s| {
         s.items[0].status.as_str() == "captcha"
     })
@@ -1319,7 +1334,17 @@ async fn a_puzzle_is_not_passed_again_on_a_timer() {
     let engine = Engine::start(through_stand_in(&t)).await.unwrap();
     engine.set_pages_pass(true);
     let id = ddownload_waiting_its_pass(&engine, "http://ddownload.com/dd/abc123").await;
-    assert!(engine.page_puzzle(&id), "the person is told");
+    assert!(
+        finish(
+            &engine,
+            &id,
+            PageResult::Challenge {
+                gate: None,
+                puzzle: true
+            }
+        ),
+        "the person is told"
+    );
     let s = wait_for(&engine, "the row under Needs you", |s| {
         s.items[0].status.as_str() == "captcha"
     })
@@ -1353,8 +1378,11 @@ async fn the_row_names_the_gate_the_browser_found() {
     engine.add_text(page, "");
     let s = wrapper_settled(&engine, "passing").await;
     let id = s.wrappers[0].id.clone();
-    engine.page_shows_gate(&id, page, Gate::Cutcaptcha);
-    assert!(!engine.page_wants_person(&id), "tried again first");
+    let gated = PageResult::Challenge {
+        gate: Some(Gate::Cutcaptcha),
+        puzzle: false,
+    };
+    assert!(!finish(&engine, &id, gated), "tried again first");
     let s = wrapper_settled(&engine, "waiting").await;
     let said = &s.wrappers[0].error;
     assert!(
@@ -1377,7 +1405,11 @@ async fn a_pass_that_could_not_start_says_so() {
     let s = wrapper_settled(&engine, "passing").await;
     let id = s.wrappers[0].id.clone();
     assert!(
-        engine.page_not_passed(&id, "the browser exited at start (exit code: 0)"),
+        finish(
+            &engine,
+            &id,
+            PageResult::BrowserFailure("the browser exited at start (exit code: 0)")
+        ),
         "told once"
     );
     let s = wrapper_settled(&engine, "waiting").await;
@@ -1394,7 +1426,11 @@ async fn a_pass_that_could_not_start_says_so() {
     wrapper_settled(&engine, "passing").await;
     assert_eq!(auto_retries(&engine, &id), 0);
     assert!(
-        !engine.page_not_passed(&id, "the browser exited at start (exit code: 0)"),
+        !finish(
+            &engine,
+            &id,
+            PageResult::BrowserFailure("the browser exited at start (exit code: 0)")
+        ),
         "not told again"
     );
 }
@@ -1425,7 +1461,7 @@ async fn a_page_the_browser_kept_closing_is_not_handed_to_a_person() {
             other => panic!("{other:?}"),
         }
     };
-    engine.page_failed(&id, &reason);
+    finish(&engine, &id, PageResult::Failed(&reason));
     let s = wrapper_settled(&engine, "error").await;
     assert_eq!(s.wrappers[0].error, reason);
     assert!(s.wrappers[0].retry_in > 0, "tried again on its timer");
@@ -1448,7 +1484,11 @@ async fn a_page_that_fails_for_now_is_not_gone_for_good() {
         s.items.iter().any(|i| i.status.as_str() == "passing")
     })
     .await;
-    engine.page_failed(&s.items[0].id, "answered Not Found");
+    finish(
+        &engine,
+        &s.items[0].id,
+        PageResult::Failed("answered Not Found"),
+    );
     let s = wait_for(&engine, "the download to fail", |s| {
         s.items.iter().all(|i| i.status.as_str() == "error")
     })
@@ -1627,7 +1667,7 @@ async fn a_handed_file_shows_under_the_host_it_came_from() {
         engine.page_for(&id).as_deref(),
         Some("https://gofile.io/d/both")
     );
-    engine.page_gone(&id, "the file was deleted");
+    finish(&engine, &id, PageResult::Gone("the file was deleted"));
     let s = wait_for(&engine, "its other page", |s| {
         s.items[0].status.as_str() == "passing" && s.items[0].open_urls.len() == 1
     })
@@ -1638,7 +1678,9 @@ async fn a_handed_file_shows_under_the_host_it_came_from() {
         name: Some("handed.bin".to_string()),
         ..Default::default()
     };
-    engine.set_files(&id, vec![file]).unwrap();
+    engine
+        .page_files(&browser_run(&engine, &id), vec![file])
+        .unwrap();
     let s = wait_for(&engine, "the transfer", |s| {
         s.items[0].status.as_str() == "downloading"
     })
@@ -1675,7 +1717,9 @@ async fn a_slow_handed_file_is_blamed_on_the_host_it_came_from() {
         name: Some("x.bin".to_string()),
         ..Default::default()
     };
-    engine.set_files(&id, vec![file]).unwrap();
+    engine
+        .page_files(&browser_run(&engine, &id), vec![file])
+        .unwrap();
     engine.add_text("http://other.example/paced/200/h.bin", "");
     let s = wait_for(&engine, "the row to say so", |s| {
         s.items.iter().any(|i| i.slowed.is_some())
@@ -1797,22 +1841,23 @@ async fn a_row_with_several_browser_mirrors_tries_the_next_one() {
     })
     .await;
     let id = s.items[0].id.clone();
-    let first_page = engine.page_for(&id).expect("first pass page");
+    let run = browser_run(&engine, &id);
+    let first_page = run.page();
     let other_page = if first_page == first { second } else { first };
     assert!(
         engine
-            .page_part_conflict(&id, "Example.part2.rar")
+            .page_part_conflict(&run, "Example.part2.rar")
             .is_some()
     );
     assert!(
         engine
-            .page_part_conflict(&id, "Example.part1.rar")
+            .page_part_conflict(&run, "Example.part1.rar")
             .is_none()
     );
 
     // First mirror wants a person -> the row tries the remaining mirror and
     // then passes it in the browser without parking on the first mirror.
-    assert!(!engine.page_wants_person(&id));
+    assert!(!finish(&engine, &id, PageResult::Person));
     let s = wait_for(&engine, "second passable mirror enters passing", |s| {
         s.items.len() == 1
             && s.items[0].status.as_str() == "passing"
@@ -1824,7 +1869,7 @@ async fn a_row_with_several_browser_mirrors_tries_the_next_one() {
 
     // Once every passable mirror has been tried, the row waits with both
     // pages still available for Open here and retry countdown exposed.
-    assert!(!engine.page_wants_person(&id));
+    assert!(!finish(&engine, &id, PageResult::Person));
     let s = wait_for(&engine, "waiting after all passable mirrors tried", |s| {
         s.items[0].status.as_str() == "waiting"
     })
@@ -1832,6 +1877,94 @@ async fn a_row_with_several_browser_mirrors_tries_the_next_one() {
     assert_eq!(s.items[0].open_urls, [first, second]);
     assert!(s.items[0].retry_in > 0);
     assert_eq!(s.items[0].again, s.items[0].retry_in);
+}
+
+/// A row with pages on two hosts, being passed on one of them while that
+/// host asks another row to wait, which makes the other page its next.
+async fn passed_while_its_host_asks_to_wait(
+    engine: &Engine,
+) -> (String, haul_core::engine::PageRun) {
+    engine.set_pages_pass(true);
+    engine.add_text(
+        "http://ddownload.com/dd/abc123#Example.part1.rar\nhttps://gofile.io/d/xyz789#Example.part1.rar",
+        "",
+    );
+    let passing = |n: usize| {
+        move |s: &Snapshot| {
+            s.items.len() == n && s.items.iter().all(|i| i.status.as_str() == "passing")
+        }
+    };
+    let s = wait_for(engine, "the row's pass", passing(1)).await;
+    let id = s.items[0].id.clone();
+    let run = browser_run(engine, &id);
+    let sibling = if run.page().contains("ddownload") {
+        "http://ddownload.com/dd/other1#Other.bin"
+    } else {
+        "https://gofile.io/d/other1#Other.bin"
+    };
+    engine.add_text(sibling, "");
+    let s = wait_for(engine, "both passes", passing(2)).await;
+    let other = s.items.iter().find(|i| i.id != id).unwrap().id.clone();
+    let limited = browser_run(engine, &other);
+    engine.finish_page(&limited, PageResult::Later("limit", Some(3600)));
+    assert_ne!(
+        engine.page_for(&id).as_deref(),
+        Some(run.page()),
+        "the other page is next"
+    );
+    (id, run)
+}
+
+/// What a page hands back counts though its host was put on hold meanwhile.
+#[tokio::test]
+async fn a_file_handed_back_after_its_host_is_held_is_taken() {
+    let t = Setup::new().await;
+    let engine = Engine::start(through_stand_in(&t)).await.unwrap();
+    let (id, run) = passed_while_its_host_asks_to_wait(&engine).await;
+    assert!(engine.page_current(&run));
+    let file = hosts::Entry {
+        url: "http://files.example/paced/200/handed.bin".into(),
+        name: Some("Example.part1.rar".into()),
+        ..Default::default()
+    };
+    assert_eq!(engine.page_files(&run, vec![file]), Ok(true));
+    // Its host is waited for first, as for any link of it, so it is kept.
+    let seen = engine.debug_inspect();
+    let items = seen["items"].as_array().unwrap();
+    let row = items.iter().find(|i| i["id"] == id.as_str()).unwrap();
+    assert_eq!(row["handed_back"]["for"], run.page(), "{row:#}");
+    assert!(!engine.page_current(&run));
+}
+
+/// A failure belongs to the page that was opened, not to the one that would
+/// be opened next.
+#[tokio::test]
+async fn a_failure_after_its_host_is_held_marks_the_opened_page() {
+    for puzzle in [false, true] {
+        let t = Setup::new().await;
+        let engine = Engine::start(through_stand_in(&t)).await.unwrap();
+        let (id, run) = passed_while_its_host_asks_to_wait(&engine).await;
+        let next = engine.page_for(&id).unwrap();
+        let result = if puzzle {
+            PageResult::Challenge {
+                gate: None,
+                puzzle: true,
+            }
+        } else {
+            PageResult::Gone("deleted")
+        };
+        assert_eq!(engine.finish_page(&run, result), Some(false));
+        let s = wait_for(&engine, "the other page's pass", |s| {
+            s.items
+                .iter()
+                .any(|i| i.id == id && i.status.as_str() == "passing")
+        })
+        .await;
+        let row = s.items.iter().find(|i| i.id == id).unwrap();
+        assert!(row.open_urls.contains(&next));
+        assert_eq!(engine.page_for(&id), Some(next));
+        assert_eq!(row.open_urls.len(), if puzzle { 2 } else { 1 });
+    }
 }
 
 /// A direct link handed back by a browser pass that fails with zero bytes
@@ -1889,9 +2022,7 @@ async fn incomplete_folder_is_local_and_ignores_stale_mirrors() {
     })
     .await;
     let id = &s.items[0].id;
-    engine.page_incomplete(id, "https://gofile.io/d/other", PageEnd::Requested);
-    assert_eq!(engine.snapshot().items[0].status.as_str(), "passing");
-    use haul_core::engine::PageResult;
+    assert!(engine.begin_page(id, "https://gofile.io/d/other").is_none());
     let run = engine.begin_page(id, "https://gofile.io/d/held").unwrap();
     let barrier = std::sync::Barrier::new(2);
     let finish = || {
@@ -1933,13 +2064,15 @@ async fn incomplete_lookup_stays_paused_and_does_not_hold_siblings() {
     };
     let (id, page) = engine.plan_passes(&idle).start.unwrap();
     let run = engine.begin_page(&id, &page).unwrap();
-    assert!(!engine.page_incomplete(&id, &page, PageEnd::Rejected));
+    assert_eq!(
+        engine.finish_page(&run, PageResult::Incomplete(PageEnd::Rejected)),
+        Some(false)
+    );
     assert!(!engine.page_current(&run));
     assert_eq!(
-        engine.finish_page(&run, haul_core::engine::PageResult::Gone("stale lookup")),
+        engine.finish_page(&run, PageResult::Gone("stale lookup")),
         None
     );
-    assert!(!engine.page_incomplete(&id, &page, PageEnd::Requested));
     let plan = engine.plan_passes(&idle);
     assert_ne!(plan.start.unwrap().0, id);
     let delay = plan.recheck_after.unwrap().as_secs();

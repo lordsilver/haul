@@ -66,7 +66,7 @@ async fn a_host_limit_waits_and_goes_again_by_itself() {
     let page = "http://ddownload.com/dd/abc123";
     let id = ddownload_waiting_its_pass(&engine, page).await;
 
-    engine.page_later(&id, page, "ddownload: limit", Some(2));
+    finish(&engine, &id, PageResult::Later("ddownload: limit", Some(2)));
     let s = wait_for(&engine, "the row to wait", |s| {
         s.items[0].status.as_str() == "waiting"
     })
@@ -102,7 +102,10 @@ async fn a_host_limit_holds_every_row_on_that_host() {
     ddownload_waiting_its_pass(&engine, other).await;
     let wanted = "http://ddownload.com/dd/ghi789";
     let wants = ddownload_waiting_its_pass(&engine, wanted).await;
-    assert!(!engine.page_wants_person(&wants), "its own tries first");
+    assert!(
+        !finish(&engine, &wants, PageResult::Person),
+        "its own tries first"
+    );
     wait_for(&engine, "the row waiting for its own try", |s| {
         s.items
             .iter()
@@ -110,7 +113,11 @@ async fn a_host_limit_holds_every_row_on_that_host() {
     })
     .await;
 
-    engine.page_later(&id, page, "ddownload: limit", Some(3600));
+    finish(
+        &engine,
+        &id,
+        PageResult::Later("ddownload: limit", Some(3600)),
+    );
     let s = wait_for(&engine, "every row to wait", |s| {
         s.items.iter().all(|i| i.status.as_str() == "waiting")
     })
@@ -163,7 +170,11 @@ async fn a_new_address_ends_a_host_limit() {
         s.items.iter().any(|i| i.status.as_str() == "passing")
     })
     .await;
-    engine.page_later(&s.items[0].id, &page, "a limit", Some(3600));
+    finish(
+        &engine,
+        &s.items[0].id,
+        PageResult::Later("a limit", Some(3600)),
+    );
     wait_for(&engine, "the row to wait", |s| {
         s.items[0].status.as_str() == "waiting"
     })
@@ -185,7 +196,11 @@ async fn a_host_limit_is_a_day_at_most() {
     engine.set_pages_pass(true);
     let page = "http://ddownload.com/dd/abc123";
     let id = ddownload_waiting_its_pass(&engine, page).await;
-    engine.page_later(&id, page, "ddownload: limit", Some(u64::MAX));
+    finish(
+        &engine,
+        &id,
+        PageResult::Later("ddownload: limit", Some(u64::MAX)),
+    );
     let s = wait_for(&engine, "the row to wait", |s| {
         s.items[0].status.as_str() == "waiting"
     })
@@ -218,8 +233,11 @@ async fn a_host_limit_sends_the_row_to_its_other_mirror() {
     .await;
     assert!(t.server.requests("/files/held.bin").is_empty());
 
-    let page = "http://ddownload.com/dd/ddownload-held";
-    engine.page_later(&id, page, "ddownload: limit", Some(3600));
+    finish(
+        &engine,
+        &id,
+        PageResult::Later("ddownload: limit", Some(3600)),
+    );
     wait_for(&engine, "the other mirror", all_done).await;
     assert!(!t.server.requests("/files/held.bin").is_empty());
 }

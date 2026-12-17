@@ -41,7 +41,10 @@ use axum::{
 };
 use haul_core::{
     Browsing, Config, Engine, Event, Friction, Options, Snapshot, Told, WrapperAction,
-    config::Endpoints, engine::List, hosts, parts::PartName,
+    config::Endpoints,
+    engine::{List, PageResult, PageRun},
+    hosts,
+    parts::PartName,
 };
 use serde_json::json;
 
@@ -950,6 +953,7 @@ impl Desktop {
     /// tells the engine what the page did.
     fn pass(&mut self, engine: &Engine, stand: &Stand, id: &str, page: &str) {
         let host = hosts::host_of(page);
+        let run = engine.begin_page(id, page).expect("the planned page");
         if host == "gofile.io" {
             self.lookups += 1;
             let key = page.rsplit('/').next().unwrap_or_default();
@@ -969,14 +973,18 @@ impl Desktop {
                             ..hosts::Entry::default()
                         })
                         .collect();
-                    let _ = engine.set_files(id, files);
+                    let _ = engine.page_files(&run, files);
                 }
                 status => match hosts::page_answer(&host, http, status.unwrap_or_default()) {
-                    hosts::PageAnswer::Gone(reason) => engine.page_gone(id, &reason),
-                    hosts::PageAnswer::Later { reason, seconds } => {
-                        engine.page_later(id, page, &reason, Some(seconds));
+                    hosts::PageAnswer::Gone(reason) => {
+                        engine.finish_page(&run, PageResult::Gone(&reason));
                     }
-                    hosts::PageAnswer::Failed(reason) => engine.page_failed(id, &reason),
+                    hosts::PageAnswer::Later { reason, seconds } => {
+                        engine.finish_page(&run, PageResult::Later(&reason, Some(seconds)));
+                    }
+                    hosts::PageAnswer::Failed(reason) => {
+                        engine.finish_page(&run, PageResult::Failed(&reason));
+                    }
                 },
             }
             return;
@@ -987,17 +995,24 @@ impl Desktop {
                 .sources
                 .iter()
                 .any(|s| s.gated && page.contains(s.id));
-        if gated {
-            engine.page_shows_gate(id, page, hosts::gates::Gate::Cutcaptcha);
-        } else {
+        if !gated {
             self.unexpected.push(page.to_string());
         }
-        self.wants_person(engine, id, &host);
+        let result = PageResult::Challenge {
+            gate: gated.then_some(hosts::gates::Gate::Cutcaptcha),
+            puzzle: false,
+        };
+        self.wants_person(engine, &run, result, &host);
     }
 
-    fn wants_person(&mut self, engine: &Engine, id: &str, host: &str) {
-        if engine.page_wants_person(id) && self.asked.insert(host.to_string()) {
-            self.notify(engine, Told::NeedsYou, vec![id.to_string()], String::new());
+    fn wants_person(&mut self, engine: &Engine, run: &PageRun, result: PageResult, host: &str) {
+        if engine.finish_page(run, result) == Some(true) && self.asked.insert(host.to_string()) {
+            self.notify(
+                engine,
+                Told::NeedsYou,
+                vec![run.id().to_string()],
+                String::new(),
+            );
         }
     }
 

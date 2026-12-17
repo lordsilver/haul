@@ -10,7 +10,7 @@ use std::{
 use axum::{Json, Router, routing::get};
 use haul_core::{
     Config, Engine, Event, Extract, Found, ItemAction, Options, Route, Snapshot, StartError,
-    Verifying, config::Endpoints, hosts, throttle::Throttling,
+    Verifying, config::Endpoints, engine::PageResult, hosts, throttle::Throttling,
 };
 use serde_json::json;
 
@@ -31,6 +31,14 @@ fn browser_run(engine: &Engine, id: &str) -> haul_core::engine::PageRun {
     engine
         .begin_page(id, &engine.page_for(id).unwrap())
         .unwrap()
+}
+
+/// Opens row `id`'s page and ends its pass with `result`: whether a person
+/// or a browser notice was asked for.
+fn finish(engine: &Engine, id: &str, result: PageResult<'_>) -> bool {
+    engine
+        .finish_page(&browser_run(engine, id), result)
+        .expect("the pass just started")
 }
 
 #[tokio::test]

@@ -90,7 +90,7 @@ fn passes_at_once() -> usize {
 
 impl Engine {
     /// The browser's next step. A pass that fails to start should be told
-    /// with [`Engine::page_wants_person`], which asks the person instead.
+    /// with [`super::PageResult::BrowserFailure`], which tries it again later.
     pub fn plan_passes(&self, b: &Browsing<'_>) -> PassPlan {
         let mut st = self.lock();
         let now = Instant::now();

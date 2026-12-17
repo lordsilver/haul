@@ -287,7 +287,11 @@ async fn a_page_that_lists_nothing_fails_without_asking() {
     })
     .await;
     let id = s.items[0].id.clone();
-    engine.page_gone(&id, "the paste on zpaste.net lists no links");
+    finish(
+        &engine,
+        &id,
+        PageResult::Gone("the paste on zpaste.net lists no links"),
+    );
     let s = wait_for(&engine, "the page to fail", |s| {
         s.items.iter().all(|i| i.status.as_str() == "error")
     })
@@ -452,9 +456,16 @@ async fn a_wrappers_unnamed_file_is_looked_up_through_its_page() {
     assert!(engine.page_files(&active, vec![named.clone()]).unwrap());
     assert!(!engine.page_files(&active, vec![named]).unwrap());
     // Gone: the row leaves, nobody told.
-    engine.page_gone(&row("dead"), "gofile: the folder was deleted");
+    finish(
+        &engine,
+        &row("dead"),
+        PageResult::Gone("gofile: the folder was deleted"),
+    );
     // Nothing told: the row stays as it was.
-    assert!(!engine.page_wants_person(&row("shy")), "nobody is asked");
+    assert!(
+        !finish(&engine, &row("shy"), PageResult::Person),
+        "nobody is asked"
+    );
     let s = wait_for(&engine, "the named and the gone row to go", |s| {
         s.items.len() == 3
     })
@@ -650,7 +661,10 @@ async fn a_wrappers_page_that_wants_a_person_is_tried_again_by_itself() {
     engine.add_text("https://filecrypt.cc/Container/cf-always.html", "");
     let s = wrapper_settled(&engine, "passing").await;
     let id = s.wrappers[0].id.clone();
-    assert!(!engine.page_wants_person(&id), "its own tries first");
+    assert!(
+        !finish(&engine, &id, PageResult::Person),
+        "its own tries first"
+    );
     // Waiting for its own next try: nobody's job yet.
     let s = wrapper_settled(&engine, "waiting").await;
     assert!(s.wrapper_cards[0].retry_in > 0, "the card says when");
@@ -661,7 +675,7 @@ async fn a_wrappers_page_that_wants_a_person_is_tried_again_by_itself() {
         wrapper_settled(&engine, "passing").await;
         assert_eq!(auto_retries(&engine, &id), round);
         assert_eq!(
-            engine.page_wants_person(&id),
+            finish(&engine, &id, PageResult::Person),
             round == 3,
             "told after its last try"
         );
@@ -926,7 +940,7 @@ async fn a_wrapper_that_wants_a_person_says_so_while_paused() {
     engine.set_paused(true);
     engine.add_text("https://filecrypt.cc/Container/cf-always.html", "");
     let s = wrapper_settled(&engine, "passing").await;
-    assert!(!engine.page_wants_person(&s.wrappers[0].id));
+    assert!(!finish(&engine, &s.wrappers[0].id, PageResult::Person));
     let s = wrapper_settled(&engine, "waiting").await;
     assert!(
         s.wrapper_cards[0].again > 0,

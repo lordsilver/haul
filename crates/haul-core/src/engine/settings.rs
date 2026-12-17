@@ -881,7 +881,7 @@ impl Engine {
 
 /// The waits before a page that wanted a person is passed again on its own,
 /// each longer than the one before: a gate that opens on a later try asks
-/// nobody ([`Engine::page_wants_person`]).
+/// nobody ([`super::PageResult::Person`]).
 const PAGE_TRIES: [Duration; AUTO_RETRIES as usize] = [
     Duration::from_secs(5 * 60),
     Duration::from_secs(20 * 60),

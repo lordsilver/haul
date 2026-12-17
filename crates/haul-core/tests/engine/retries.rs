@@ -322,7 +322,7 @@ async fn a_gone_download_is_not_retried_after_a_restart() {
     })
     .await;
     let id = s.items[0].id.clone();
-    engine.page_gone(&id, "the folder was deleted");
+    finish(&engine, &id, PageResult::Gone("the folder was deleted"));
     let s = wait_for(&engine, "the download to fail", |s| {
         s.items.iter().all(|i| i.status.as_str() == "error")
     })
