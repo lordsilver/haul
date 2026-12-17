@@ -26,6 +26,8 @@ Follows the [16 December report](reliability-2026-12-16.md), starting from 51704
 * A host's page whose title or heading says the file is gone, or its `/error?e=…` page saying so, marks the link dead. It used to wait for a person, or stay "Not started".
 * A row no longer names its release twice, and one waiting for Haul's browser says so instead of "a gate Haul cannot answer".
 * Haul looks over the whole list whenever it saves it and logs what cannot be right. The tests hold every list to the same rules.
+* A pass whose CutCaptcha jigsaw refused its third answer, or whose sixth picture is not sure either, ends then instead of waiting out its extra 75 seconds. It says "CutCaptcha jigsaw not solved", not that the checkbox was pressed and the page did not advance. It is tried again as before.
+* A wrapper that failed because its host was off is read once the host is switched back on, as downloads are. Wrappers have no switch on the Hosts page, so this is for `disabled_hosts` and the API.
 * Rust API of `haul-core`: every result of a page goes through its `PageRun` (`finish_page`, `page_files`). `page_gone`, `page_failed`, `page_later`, `page_incomplete`, `page_wants_person`, `page_needs_click`, `page_puzzle`, `page_shows_gate`, `page_not_passed` and `set_files` are gone, and `page_part_conflict` takes the run.
 * Rust API of `haul-core`: `Entry` has a `body`, and `Engine::audit` is new.
 * Rust API of `haul-cdp`: `CdpClient::resources`, `CdpSession::set_deadline`, `CdpSession::dropped_page_events` and `probe::navigation_error` are new. Saved data is unchanged.
@@ -87,15 +89,25 @@ Before the change the second folder never ended and the five after it never open
 
 **Shorteners (#95).** Links on four shortener sites of three families. Before, 4 of 20 walks reached their link, in up to 59 s. After, 12 of the 13 links walked got there on the first walk, in 33 to 46 s; one walk ended early, cause unknown. Eight more links were not reached before the run was stopped.
 
+The nine links left were walked the same afternoon with 40814a9: the eight, and the one that had ended early (a press had landed on a paste site's home page). All nine got there on the first walk, in 33 to 54 s. They are on two of the four sites; the other two were last walked in the morning.
+
+**A container behind CutCaptcha (#102).** One container, filecrypt.cc, 40814a9. No limit this time.
+
+| Pass | Outcome |
+| --- | --- |
+| First | 106 s. Three jigsaw answers, at least two refused; then nothing for 59 s |
+| Second, by itself about 90 s later | 32 s. Second answer taken, 13 files listed |
+
+The first showed the long wait and the wrong reason, both now fixed and covered by scenario walk-048. The stall #102 is about, a tick taken and the page not moving on, did not happen.
+
 ## A theory ruled out
 
 A walk waits three seconds between presses on one page, so a slower next page looked open to a second press that would cancel it, or to the limit on presses off the walk's site. Scenarios walk-032 and walk-033 hold the next page back five seconds and passed before any change: Edge answers no DevTools command while it waits for the page. They stay in the suite, as the walk relies on this. It does not explain the shortener that still stops early in issue #95.
 
 ## Remaining work
 
-* Issue #95: the rest of the real links, and the one walk that ended early.
 * The pace containers are asked at, and the wait after three refused links, were checked in tests only: the site was refusing the address by then.
-* Links with no file name (#99), a site that refuses the address (#100), dead files behind a browser check (#101), a CutCaptcha pass that stalled once (#102), and more checks on the list as a whole (#103).
+* Links with no file name (#99), a site that refuses the address (#100), dead files behind a browser check (#101), a CutCaptcha pass that stalled once after its tick (#102, not seen again), and more checks on the list as a whole (#103).
 * The follow-up below covers engine conformance and local builds with and without the embedded solver. Live challenge parity remains unmeasured.
 * The WebView fallback was checked on Windows against a stand-in, not on Linux or against the real site. It cannot read the site's `Retry-After`, so it waits six seconds.
 * The soak covers contexts, not hours of mixed passes, a large queue or a crash of Haul itself.

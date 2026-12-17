@@ -465,8 +465,8 @@ impl Engine {
     }
 
     /// Turns `host` off (its links are never tried, and it leaves the
-    /// preferred hosts) or back on, which starts again the downloads that
-    /// failed for having only turned-off hosts.
+    /// preferred hosts) or back on, which starts again the downloads and
+    /// wrappers that failed for having only turned-off hosts.
     pub fn set_disabled(&self, host: &str, disabled: bool) -> Result<(), SettingError> {
         let host = host.trim();
         if host.is_empty() {

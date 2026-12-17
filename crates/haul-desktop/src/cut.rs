@@ -23,7 +23,10 @@ use std::{
 };
 
 use haul_cdp::{CdpEvent, CdpSession, probe};
-use haul_core::jigsaw::{self, made_up::Dice};
+use haul_core::{
+    jigsaw::{self, made_up::Dice},
+    pass_ends::PageEnd,
+};
 use serde_json::{Value, json};
 
 /// What the pass has done with the page's widget so far.
@@ -50,6 +53,9 @@ pub struct Widget {
     stalls: u32,
     /// Still showing only the original checkbox after its last attempt.
     idle: bool,
+    /// Its jigsaw wants an answer and gets no more of them: the last one
+    /// came to nothing, or no other picture is asked for.
+    spent: bool,
 }
 
 /// The widget passes by itself within this, when it is going to and its
@@ -419,6 +425,7 @@ impl Widget {
             }
         }
         self.unstarted = waits == NOT_STARTED;
+        self.spent = false;
         let newly_seen = match waits {
             NOT_STARTED => {
                 let first = self.shown.is_none();
@@ -437,6 +444,11 @@ impl Widget {
             return None;
         }
         let since = *self.seen.get_or_insert(now);
+        // The service has had the time to take the last answer.
+        if self.verifies >= VERIFIES && self.retry_due(now) {
+            self.spent = true;
+            return None;
+        }
         // Before its first tick the widget is left to pass by itself, for
         // as long as its service's word on that says.
         let said = heard.by_itself;
@@ -501,8 +513,24 @@ impl Widget {
                 .is_some_and(|at| now.duration_since(at) >= TICK_AGAIN)
     }
 
-    pub fn stalled(&self) -> bool {
-        self.ticks > 0 && (self.seen.is_some() || self.answered || self.refreshed)
+    /// Whether the widget will not be answered in this pass: more time on
+    /// its page changes nothing.
+    pub fn spent(&self) -> bool {
+        self.spent
+    }
+
+    /// What the widget kept the page from, when the pass ends with it
+    /// still there after a tick.
+    pub fn end(&self) -> Option<PageEnd> {
+        if self.ticks == 0 {
+            None
+        } else if self.seen.is_some() && self.verifies + self.reloads > 0 {
+            Some(PageEnd::Jigsaw)
+        } else if self.seen.is_some() || self.answered || self.refreshed {
+            Some(PageEnd::CutCaptcha)
+        } else {
+            None
+        }
     }
 
     /// The checkbox ticked, when its turn has come.
@@ -572,6 +600,7 @@ impl Widget {
             Ok(jigsaw::Answer::Sure(placed)) => placed,
             Ok(jigsaw::Answer::Unsure(why)) | Err(why) => {
                 if self.reloads >= RELOADS {
+                    self.spent = true;
                     return Ok(None);
                 }
                 let (x, y, w, h) = area(session, jigsaw.reload).await?;
@@ -869,6 +898,24 @@ mod tests {
         // Before the jigsaw opens, only the checkbox.
         let document = json!({ "root": node(1, "#document", &[], vec![]) });
         assert_eq!(super::seen(&document), Seen::default());
+    }
+
+    /// A pass that ends with the widget still there says which part of it
+    /// was in the way.
+    #[test]
+    fn the_end_names_the_part_that_was_not_passed() {
+        let mut widget = Widget::default();
+        assert_eq!(widget.end(), None, "never ticked");
+        widget.ticks = 1;
+        assert_eq!(widget.end(), None, "gone after its tick");
+        widget.seen = Some(Instant::now());
+        assert_eq!(widget.end(), Some(PageEnd::CutCaptcha));
+        widget.verifies = 1;
+        assert_eq!(widget.end(), Some(PageEnd::Jigsaw));
+        // Its answer taken, the page is what did not go on.
+        widget.seen = None;
+        widget.answered = true;
+        assert_eq!(widget.end(), Some(PageEnd::CutCaptcha));
     }
 
     #[test]

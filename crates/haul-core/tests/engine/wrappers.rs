@@ -25,6 +25,31 @@ async fn a_pasted_link_goes_to_the_one_download_that_waits_for_it() {
     assert_eq!(t.downloaded("e.bin"), content("e.bin", SIZE));
 }
 
+/// A wrapper on a host the user turned off is not asked for, and is read
+/// once the host is back on, as a download there starts again.
+#[tokio::test]
+async fn a_wrapper_is_read_once_its_host_is_turned_back_on() {
+    let t = Setup::new().await;
+    let engine = t.engine().await;
+    engine.set_disabled("fileguard.cc", true).unwrap();
+    engine.add_text("https://fileguard.cc/vault/abc", "");
+    let s = wrapper_settled(&engine, "error").await;
+    assert!(
+        s.wrappers[0].error.contains("only on hosts that are off"),
+        "{}",
+        s.wrappers[0].error
+    );
+    assert!(t.server.requests("/vault/abc").is_empty(), "never asked");
+    // Another host's turn changes nothing for it.
+    engine.set_disabled("gofile.io", true).unwrap();
+    engine.set_disabled("gofile.io", false).unwrap();
+    assert_eq!(engine.snapshot().wrappers[0].status.as_str(), "error");
+
+    engine.set_disabled("fileguard.cc", false).unwrap();
+    let s = wrapper_settled(&engine, "done").await;
+    assert_eq!(s.wrappers[0].found, Some(Found { files: 1, links: 3 }));
+}
+
 #[tokio::test]
 async fn imports_a_text_container() {
     let t = Setup::new().await;

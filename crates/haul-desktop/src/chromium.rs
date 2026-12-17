@@ -1618,7 +1618,7 @@ async fn drive_loop(
             }
         }
         pass_ctx.session_mut().set_deadline(None);
-        let final_read = gap > 0 || Instant::now() >= deadline;
+        let final_read = gap > 0 || Instant::now() >= deadline || cut.spent();
         let expression =
             "JSON.stringify(window.__haulHandoff || {folderStage:window.__haulFolderStage})";
         let answer = pass_ctx
@@ -1704,12 +1704,8 @@ async fn drive_loop(
                 }
                 continue;
             }
-            if cut.stalled() && pass_ctx.session().dropped_events() == 0 {
-                return Ok(Outcome::Incomplete(
-                    haul_core::pass_ends::PageEnd::CutCaptcha,
-                ));
-            }
-            return Ok(expired_pass(
+            return Ok(ended_pass(
+                &cut,
                 p.url,
                 &sent,
                 pass_ctx.session().dropped_events(),
@@ -1793,7 +1789,8 @@ async fn drive_loop(
                 return Ok(Outcome::Settled);
             }
             if final_read {
-                return Ok(expired_pass(
+                return Ok(ended_pass(
+                    &cut,
                     p.url,
                     &sent,
                     pass_ctx.session().dropped_events(),
@@ -1830,13 +1827,29 @@ async fn drive_loop(
             return Ok(Outcome::Files { files, agent, page });
         }
         if final_read {
-            return Ok(expired_pass(
+            return Ok(ended_pass(
+                &cut,
                 p.url,
                 &sent,
                 pass_ctx.session().dropped_events(),
                 haul_core::lock::held(fetch_state).folder_scripts.limited,
             ));
         }
+    }
+}
+
+/// What a pass that ends without its page's word came to: the captcha that
+/// was in its way, or what the page's last read says.
+fn ended_pass(
+    cut: &cut::Widget,
+    url: &str,
+    sent: &Value,
+    gap: u64,
+    script_limited: bool,
+) -> Outcome {
+    match cut.end().filter(|_| gap == 0) {
+        Some(end) => Outcome::Incomplete(end),
+        None => expired_pass(url, sent, gap, script_limited),
     }
 }
 

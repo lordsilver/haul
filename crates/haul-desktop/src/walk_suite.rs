@@ -41,6 +41,8 @@ enum Expect {
     Named(&'static str),
     /// The walk ended nowhere, on no site Haul knows (issue #85).
     Nowhere,
+    /// The pass gave the page up for now, for this reason.
+    Incomplete(haul_core::pass_ends::PageEnd),
 }
 
 struct Scenario {
@@ -544,6 +546,18 @@ const SCENARIOS: &[Scenario] = &[
         expect: Expect::LedTo(&["https://pixeldrain.com/u/abc123"]),
         floor: 2,
         within: 12,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-048",
+        name: "a jigsaw that refuses every answer",
+        start: "gate.localhost/jigsaw-refused",
+        lists: true,
+        expect: Expect::Incomplete(haul_core::pass_ends::PageEnd::Jigsaw),
+        // A tick, three rounds of three drags at a hand's pace, and the
+        // wait for word on the last.
+        floor: 35,
+        within: 70,
         gap: false,
     },
 ];
@@ -1199,7 +1213,8 @@ setTimeout(() => { location.href = '/moment-past'; }, 3000);
             to("https://pixeldrain.com/u/moment001")
         )),
 
-        ("gate.localhost", "GET", "/jigsaw") => html(&jigsaw_page()),
+        ("gate.localhost", "GET", "/jigsaw") => html(&jigsaw_page(false)),
+        ("gate.localhost", "GET", "/jigsaw-refused") => html(&jigsaw_page(true)),
         // The stand-in widget's service: this visit does not pass by itself.
         ("gate.localhost", "POST", "/cutcaptcha/v1/challenge") => Response {
             status: 200,
@@ -1259,7 +1274,8 @@ setTimeout(() => { location.href = '/moment-past'; }, 3000);
 /// starts an advert's download; then a jigsaw whose pieces
 /// drag with the mouse and whose Verify gives the answer field its token
 /// when every piece is home. With the token the page shows its way on.
-fn jigsaw_page() -> String {
+/// One that `refuses` puts the pieces back instead, whatever the answer.
+fn jigsaw_page(refuses: bool) -> String {
     use haul_core::jigsaw::made_up;
     let made = made_up::puzzle(7, 3);
     let picture = made.picture_uri();
@@ -1318,6 +1334,7 @@ function open() {
   m.querySelector('.ccm__go').addEventListener('click', () => {
     const home = [...m.querySelectorAll('.ccm__piece')].every((piece, at) => Math.abs(parseFloat(piece.style.left) - puzzle.pieces[at].ax) < 6 && Math.abs(parseFloat(piece.style.top) - puzzle.pieces[at].ay) < 6);
     if (!home) return void (m.querySelector('.ccm__go').textContent = 'Not yet');
+    if (REFUSES) return void m.querySelectorAll('.ccm__piece').forEach((piece, at) => { piece.style.left = `${puzzle.pieces[at].left}px`; piece.style.top = `${puzzle.pieces[at].top}px`; });
     document.querySelector('[name=cutcaptcha-response]').value = 'made-up-token';
     modal.remove();
     document.getElementById('after').style.display = '';
@@ -1326,6 +1343,7 @@ function open() {
 </script>"##
         .replace("PICTURE", &picture)
         .replace("PIECES", &pieces.join(", "))
+        .replace("REFUSES", &refuses.to_string())
 }
 
 /// A page whose form carries a captcha's answer, which comes by itself
@@ -1527,6 +1545,9 @@ fn walk_one(
         (Expect::Gone, Ok(Outcome::Gone(reason))) => (true, reason.clone()),
         (Expect::WantsPerson, Ok(Outcome::WantsPerson(_))) => (true, "wants a person".into()),
         (Expect::Nowhere, Ok(Outcome::WalkEnded(end))) => (true, end.reason.into()),
+        (Expect::Incomplete(want), Ok(Outcome::Incomplete(end))) => {
+            (end == want, end.reason().into())
+        }
         (_, Ok(Outcome::WantsPerson(look))) => (false, format!("wants a person: {}", look.page)),
         (_, other) => (false, format!("{other:?}")),
     };

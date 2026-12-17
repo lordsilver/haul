@@ -3660,16 +3660,16 @@ impl Engine {
 
     /// Tries every failed download again; wrappers have their own section.
     pub fn retry_failed(&self) {
-        self.retry_where(|_| true);
+        self.retry_where(|i| !i.wrapper);
     }
 
-    /// Tries again the failed downloads (not wrappers) `which` picks.
+    /// Tries again the failed rows `which` picks.
     fn retry_where(&self, which: impl Fn(&Item) -> bool) {
         let ids: Vec<String> = self
             .lock()
             .items
             .values()
-            .filter(|i| i.status == Status::Error && !i.wrapper && which(i))
+            .filter(|i| i.status == Status::Error && which(i))
             .map(|i| i.id.clone())
             .collect();
         if !ids.is_empty() {
@@ -3677,8 +3677,9 @@ impl Engine {
         }
     }
 
-    /// Starts again the downloads that failed for having only hosts the user
-    /// turned off, now that `host` is back on and holds one of their links.
+    /// Starts again the downloads and wrappers that failed for having only
+    /// hosts the user turned off, now that `host` is back on and holds one
+    /// of their links.
     pub(crate) fn retry_turned_on(&self, host: &str) {
         self.retry_where(|i| {
             i.trouble == Trouble::OnlyOffHosts

@@ -186,5 +186,9 @@
   {
     "id": "walk-047",
     "name": "a countdown revealing a covered Get Link with no close button"
+  },
+  {
+    "id": "walk-048",
+    "name": "a jigsaw that refuses every answer"
   }
 ]
