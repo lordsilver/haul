@@ -274,6 +274,23 @@ struct RunningDaemon {
     _job: Option<WinJob>,
 }
 
+// Edge can hand the profile to another process and exit successfully.
+// The connected DevTools socket still serves every active context.
+fn reusable(kind: EngineKind, launcher_success: Option<bool>, connected: bool) -> bool {
+    connected
+        && (launcher_success.is_none()
+            || (kind == EngineKind::Chromium && launcher_success == Some(true)))
+}
+
+#[test]
+fn launcher_exit_does_not_close_a_live_chromium_session() {
+    assert!(reusable(EngineKind::Chromium, Some(true), true));
+    assert!(reusable(EngineKind::Chromium, None, true));
+    assert!(!reusable(EngineKind::Chromium, Some(true), false));
+    assert!(!reusable(EngineKind::Chromium, Some(false), true));
+    assert!(!reusable(EngineKind::Obscura, Some(true), true));
+}
+
 impl RunningDaemon {
     async fn stop(&mut self) {
         if self.kind == EngineKind::Chromium && self.client.is_connected() {
@@ -418,8 +435,12 @@ impl BrowserDaemon {
     pub async fn client(&self) -> Result<CdpClient, String> {
         let mut guard = self.running.lock().await;
         if let Some(ref mut daemon) = *guard {
-            let exited = daemon.child.try_wait().ok().flatten().is_some();
-            if !exited && daemon.client.is_connected() {
+            let exited = daemon.child.try_wait().ok().flatten();
+            if reusable(
+                daemon.kind,
+                exited.map(|status| status.success()),
+                daemon.client.is_connected(),
+            ) {
                 return Ok(daemon.client.clone());
             }
             daemon.stop().await;
