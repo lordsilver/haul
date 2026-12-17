@@ -967,6 +967,41 @@ fn handle_fetch_paused(params: &Value, state_lock: &Mutex<FetchState>) -> FetchA
     }
 }
 
+async fn terminal_download(
+    session: &CdpSession,
+    fetch_state: &Mutex<FetchState>,
+    pending_download: &mut Option<Download>,
+    url: &str,
+    last_pressed: Option<&str>,
+) -> Option<Outcome> {
+    let (led_to, fetch_dl) = {
+        let mut st = haul_core::lock::held(fetch_state);
+        (st.led_to.take(), st.download.take())
+    };
+    if let Some(to) = led_to {
+        return Some(Outcome::LedTo(vec![to]));
+    }
+    if let Some(download) = pending_download.take().or(fetch_dl) {
+        if let Some(button) = last_pressed {
+            remember_winning_button(url, button);
+        }
+        let agent = probe::user_agent(session).await;
+        let cookie = haul_cdp::session_cookie_header_for(session, &download.url).await;
+        return Some(Outcome::Files {
+            files: vec![File {
+                url: download.url,
+                name: download.name,
+                size: None,
+                cookie,
+            }],
+            agent,
+            page: None,
+        });
+    }
+
+    None
+}
+
 async fn process_event(
     ev: CdpEvent,
     session: &mut CdpSession,
@@ -974,6 +1009,7 @@ async fn process_event(
     heard: &mut cut::Heard,
     download_out: &mut Option<Download>,
     doc_generation: &mut u64,
+    deadline: Instant,
 ) -> bool {
     let mut wake_now = false;
     match ev.method.as_str() {
@@ -1024,7 +1060,7 @@ async fn process_event(
                     );
                 } else {
                     tracing::info!(url = %dl.url, "the page's site answered with a file");
-                    *download_out = Some(dl);
+                    download_out.get_or_insert(dl);
                     wake_now = true;
                 }
             }
@@ -1042,9 +1078,16 @@ async fn process_event(
                 } = &mut *state;
                 folder_scripts.observe(frame_id, &ev.params);
             }
-            if let Some(req_id) = heard.finished_event(&ev)
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero()
+                && session.dropped_events() == 0
+                && let Some(req_id) = heard.finished_event(&ev)
                 && let Ok(body_resp) = session
-                    .call("Network.getResponseBody", json!({ "requestId": req_id }))
+                    .call_timeout(
+                        "Network.getResponseBody",
+                        json!({ "requestId": req_id }),
+                        remaining.min(Duration::from_secs(15)),
+                    )
                     .await
                 && let Some(body) = body_resp.get("body").and_then(Value::as_str)
             {
@@ -1130,6 +1173,7 @@ async fn drive_loop(
                     &mut heard,
                     &mut pending_download,
                     &mut doc_generation,
+                    deadline,
                 )
                 .await;
                 for _ in 0..MAX_EVENTS_PER_TURN {
@@ -1146,6 +1190,7 @@ async fn drive_loop(
                         &mut heard,
                         &mut pending_download,
                         &mut doc_generation,
+                        deadline,
                     )
                     .await;
                 }
@@ -1165,6 +1210,7 @@ async fn drive_loop(
                         &mut heard,
                         &mut pending_download,
                         &mut doc_generation,
+                        deadline,
                     )
                     .await;
                 }
@@ -1190,32 +1236,18 @@ async fn drive_loop(
         // Answer any queued debug asks before running the turn.
         answer_asks(pass_ctx.session_mut(), &p.handle).await;
 
-        let (led_to, fetch_dl, cur_refused) = {
-            let mut st = haul_core::lock::held(fetch_state);
-            (st.led_to.take(), st.download.take(), st.refused)
-        };
-        if let Some(to) = led_to {
-            return Ok(Outcome::LedTo(vec![to]));
+        if let Some(result) = terminal_download(
+            pass_ctx.session(),
+            fetch_state,
+            &mut pending_download,
+            p.url,
+            last_pressed.as_deref(),
+        )
+        .await
+        {
+            return Ok(result);
         }
-        if let Some(download) = pending_download.take().or(fetch_dl) {
-            if let Some(ref button) = last_pressed {
-                remember_winning_button(p.url, button);
-            }
-            let agent = probe::user_agent(pass_ctx.session()).await;
-            let cookie =
-                haul_cdp::session_cookie_header_for(pass_ctx.session(), &download.url).await;
-            return Ok(Outcome::Files {
-                files: vec![File {
-                    url: download.url,
-                    name: download.name,
-                    size: None,
-                    cookie,
-                }],
-                agent,
-                page: None,
-            });
-        }
-
+        let cur_refused = haul_core::lock::held(fetch_state).refused;
         let gap = pass_ctx.session().dropped_events();
         if gap == 0 && Instant::now() < deadline {
             // Close popup tabs opened inside THIS pass's BrowserContext only; uses
@@ -1366,7 +1398,42 @@ async fn drive_loop(
             .ok()
             .and_then(|a| serde_json::from_str::<Value>(a["result"]["value"].as_str()?).ok())
             .unwrap_or_default();
+        // A queue gap or deadline can arise during the evaluation itself.
+        let final_read =
+            final_read || pass_ctx.session().dropped_events() > 0 || Instant::now() >= deadline;
         if final_read {
+            // The reader can receive a download during Runtime.evaluate, or
+            // beyond the normal turn budget. Drain only the buffered snapshot.
+            let cutoff = Instant::now();
+            for _ in 0..pass_ctx.session().buffered_events() {
+                if p.handle.stop.load(Ordering::Relaxed) {
+                    return Ok(Outcome::Closed(Closed::Stopped));
+                }
+                let Some(event) = pass_ctx.session_mut().try_recv_event() else {
+                    break;
+                };
+                process_event(
+                    event,
+                    pass_ctx.session_mut(),
+                    fetch_state,
+                    &mut heard,
+                    &mut pending_download,
+                    &mut doc_generation,
+                    cutoff,
+                )
+                .await;
+            }
+            if let Some(result) = terminal_download(
+                pass_ctx.session(),
+                fetch_state,
+                &mut pending_download,
+                p.url,
+                last_pressed.as_deref(),
+            )
+            .await
+            {
+                return Ok(result);
+            }
             tracing::debug!(
                 generation = doc_generation,
                 observed = !sent.is_null(),

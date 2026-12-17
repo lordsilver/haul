@@ -24,7 +24,26 @@ pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Per-session bounded event channel capacity so noisy pages cannot grow
 /// memory without bound or stall the shared WebSocket reader task.
-const SESSION_EVENT_CAPACITY: usize = 512;
+const LIFECYCLE_RESERVE: usize = 32;
+const DOWNLOAD_RESERVE: usize = 16;
+const SESSION_EVENT_CAPACITY: usize = 512 + LIFECYCLE_RESERVE + DOWNLOAD_RESERVE;
+
+// Keep a single FIFO so download attribution sees prior navigation and load events.
+fn reserved_slots(method: &str, params: &Value) -> usize {
+    match method {
+        "Browser.downloadWillBegin" => 0,
+        "Browser.downloadProgress"
+            if matches!(params["state"].as_str(), Some("completed" | "canceled")) =>
+        {
+            0
+        }
+        "Page.frameNavigated" if params.pointer("/frame/parentId").is_none() => DOWNLOAD_RESERVE,
+        "Page.loadEventFired" | "Page.domContentEventFired" | "Page.javascriptDialogOpening" => {
+            DOWNLOAD_RESERVE
+        }
+        _ => LIFECYCLE_RESERVE + DOWNLOAD_RESERVE,
+    }
+}
 
 /// Coalescing window for fallback `Target.getTargets` polling when target
 /// lifecycle discovery (`Target.setDiscoverTargets`) is unavailable.
@@ -711,8 +730,30 @@ fn handle_incoming_message(inner: &Inner, value: Value) {
     // Track frame -> session ownership for browser-level events carrying
     // `frameId` (such as `Browser.downloadWillBegin`), and keep cached target
     // URLs fresh on main-frame navigation.
-    if let Some(ref sid) = session_id {
+    if matches!(
+        method,
+        "Page.frameAttached"
+            | "Page.frameStartedLoading"
+            | "Page.frameNavigated"
+            | "Page.frameDetached"
+    ) && let Some(ref sid) = session_id
+    {
+        let sessions = inner.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if !sessions.contains_key(sid) {
+            return;
+        }
         match method {
+            "Page.frameDetached" => {
+                if let Some(fid) = params["frameId"].as_str() {
+                    let mut frames = inner
+                        .frame_sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if frames.get(fid) == Some(sid) {
+                        frames.remove(fid);
+                    }
+                }
+            }
             "Page.frameAttached" | "Page.frameStartedLoading" => {
                 if let Some(fid) = params.get("frameId").and_then(Value::as_str) {
                     inner
@@ -833,34 +874,45 @@ fn handle_incoming_message(inner: &Inner, value: Value) {
     // browser-context, or download-guid mappings. Never fall back to an
     // arbitrary remaining session when ownership is unknown (e.g. a delayed
     // event from a pass that just closed).
-    let target_sid = resolve_event_session(inner, method, session_id.as_deref(), &params);
-
-    if method == "Browser.downloadWillBegin"
-        && let Some(ref sid) = target_sid
-        && let Some(guid) = params
-            .get("guid")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    {
-        inner
-            .download_sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(guid.to_string(), sid.clone());
-    }
+    let target_sid = resolve_event_session(inner, session_id.as_deref(), &params);
 
     let Some(sid) = target_sid else {
         return;
     };
-
     let target = {
         let sessions = inner.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions
-            .get(&sid)
-            .filter(|entry| entry.interest.accepts(method))
-            .map(|entry| (entry.tx.clone(), entry.dropped.clone()))
+        let Some(entry) = sessions.get(&sid) else {
+            return;
+        };
+        if let Some(guid) = params["guid"].as_str().filter(|g| !g.is_empty()) {
+            if method == "Browser.downloadWillBegin" {
+                inner
+                    .download_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(guid.to_owned(), sid.clone());
+            } else if method == "Browser.downloadProgress"
+                && matches!(params["state"].as_str(), Some("completed" | "canceled"))
+            {
+                let mut downloads = inner
+                    .download_sessions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if downloads.get(guid) == Some(&sid) {
+                    downloads.remove(guid);
+                }
+            }
+        }
+        entry
+            .interest
+            .accepts(method)
+            .then(|| (entry.tx.clone(), entry.dropped.clone()))
     };
     if let Some((tx, dropped)) = target {
+        if tx.capacity() <= reserved_slots(method, &params) {
+            dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         let event = CdpEvent {
             method: method.to_string(),
             params,
@@ -874,7 +926,6 @@ fn handle_incoming_message(inner: &Inner, value: Value) {
 
 fn resolve_event_session(
     inner: &Inner,
-    method: &str,
     session_id: Option<&str>,
     params: &Value,
 ) -> Option<String> {
@@ -936,20 +987,12 @@ fn resolve_event_session(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        let mut downloads = inner
+        return inner
             .download_sessions
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let sid = downloads.get(guid).cloned();
-        if method == "Browser.downloadProgress"
-            && matches!(
-                params.get("state").and_then(Value::as_str),
-                Some("completed" | "canceled")
-            )
-        {
-            downloads.remove(guid);
-        }
-        return sid;
+            .unwrap_or_else(|e| e.into_inner())
+            .get(guid)
+            .cloned();
     }
 
     None
@@ -1213,6 +1256,11 @@ Ok(answer) => return answer["result"].get("value").cloned().ok_or_else(||"isolat
     /// A gap invalidates conclusions based on absence of events.
     pub fn dropped_events(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot a finite drain budget even while the reader continues enqueueing.
+    pub fn buffered_events(&self) -> usize {
+        self.events.len()
     }
 
     /// Non-blocking poll for the next buffered event on this session.

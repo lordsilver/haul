@@ -1468,6 +1468,38 @@ async fn event_interest_filters_noisy_telemetry() {
             if method == "Target.attachToTarget" {
                 let reply = json!({ "id": id, "result": { "sessionId": "s1" } });
                 let _ = sink.send(Message::Text(reply.to_string().into())).await;
+            } else if method == "Test.pressure" {
+                for i in 0..1024 {
+                    let event = json!({"sessionId":"s1","method":"Network.responseReceived","params":{"requestId":i}});
+                    sink.send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+                for event in [
+                    json!({"sessionId":"s1","method":"Page.frameNavigated","params":{"frame":{"id":"t1"}}}),
+                    json!({"sessionId":"s1","method":"Page.loadEventFired","params":{}}),
+                    json!({"method":"Browser.downloadWillBegin","params":{"frameId":"t1","guid":"file1","url":"https://site.example/file.bin"}}),
+                    json!({"sessionId":"s1","method":"Browser.downloadProgress","params":{"guid":"file1","state":"completed"}}),
+                    json!({"method":"Browser.downloadProgress","params":{"guid":"file1","state":"inProgress"}}),
+                    json!({"id":id,"result":{}}),
+                ] {
+                    sink.send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
+            } else if method == "Test.detach" {
+                for event in [
+                    json!({"sessionId":"s1","method":"Page.frameAttached","params":{"frameId":"child"}}),
+                    json!({"sessionId":"s1","method":"Page.frameDetached","params":{"frameId":"child"}}),
+                    json!({"method":"Browser.downloadWillBegin","params":{"frameId":"child","guid":"late"}}),
+                    json!({"sessionId":"closed","method":"Page.frameNavigated","params":{"frame":{"id":"t1"}}}),
+                    json!({"method":"Browser.downloadWillBegin","params":{"frameId":"t1","guid":"live"}}),
+                    json!({"id":id,"result":{}}),
+                ] {
+                    sink.send(Message::Text(event.to_string().into()))
+                        .await
+                        .unwrap();
+                }
             } else if method == "Test.flood" {
                 for i in 0..200 {
                     let noisy = json!({
@@ -1502,6 +1534,35 @@ async fn event_interest_filters_noisy_telemetry() {
     assert!(
         sess.try_recv_event().is_none(),
         "noisy Network.dataReceived events must be dropped at reader task"
+    );
+    sess.call("Test.detach", json!({})).await.unwrap();
+    assert_eq!(sess.try_recv_event().unwrap().method, "Page.frameAttached");
+    assert_eq!(sess.try_recv_event().unwrap().method, "Page.frameDetached");
+    assert_eq!(sess.try_recv_event().unwrap().params["guid"], "live");
+    assert_eq!(sess.buffered_events(), 0);
+    assert_eq!(sess.dropped_events(), 0);
+
+    // A reply after the flood is a barrier: the reader cannot depend on
+    // the session draining events to complete a command.
+    sess.set_event_interest(EventInterest::NavigationNetworkAndDownloads);
+    sess.call("Test.pressure", json!({})).await.unwrap();
+    assert_eq!(sess.dropped_events(), 512);
+    assert_eq!(sess.buffered_events(), 516);
+    for i in 0..512 {
+        assert_eq!(sess.try_recv_event().unwrap().params["requestId"], i);
+    }
+    for method in [
+        "Page.frameNavigated",
+        "Page.loadEventFired",
+        "Browser.downloadWillBegin",
+        "Browser.downloadProgress",
+    ] {
+        assert_eq!(sess.try_recv_event().unwrap().method, method);
+    }
+    assert_eq!(
+        sess.buffered_events(),
+        0,
+        "late progress must not survive completion"
     );
 }
 
