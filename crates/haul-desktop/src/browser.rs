@@ -33,6 +33,7 @@ use std::{
 use haul_core::{
     ActivePass, Engine,
     bridge::Bridge,
+    engine::PageResult,
     hosts,
     pass_ends::{Closed, Next, Tries},
     paths,
@@ -189,14 +190,23 @@ impl Browser {
             }
             if let Some(window) = app.get_webview_window(&label) {
                 if hosts::site_of(&page) == "gofile.io" {
-                    if off_screen(&window) {
-                        engine.page_incomplete(&id, &page, haul_core::pass_ends::PageEnd::Unknown);
+                    if off_screen(&window)
+                        && engine
+                            .finish_page(
+                                &run,
+                                PageResult::Incomplete(haul_core::pass_ends::PageEnd::Unknown),
+                            )
+                            .is_some()
+                    {
                         let _ = window.close();
                     }
                     return;
                 }
                 tracing::info!("{host} wants a person for its check");
-                if engine.page_wants_person(&id) {
+                let Some(tell) = engine.request_page_help(&run) else {
+                    return;
+                };
+                if tell {
                     if chromium::headless() {
                         // Only "Open here" should create a taskbar button.
                         if off_screen(&window) {
@@ -381,9 +391,13 @@ impl Browser {
                 Ended::Page(chromium::Outcome::Gone(reason)) => {
                     tell_engine(&app, &engine, &run, PageSaid::Gone(reason));
                 }
-                Ended::Page(chromium::Outcome::Failed(reason)) => engine.page_failed(&id, &reason),
+                Ended::Page(chromium::Outcome::Failed(reason)) => {
+                    engine.finish_page(&run, PageResult::Failed(&reason));
+                }
                 Ended::Page(chromium::Outcome::Incomplete(end)) => {
-                    if engine.page_incomplete(&id, &url, end) && first_ask_in_a_while(&host) {
+                    if engine.finish_page(&run, PageResult::Incomplete(end)) == Some(true)
+                        && first_ask_in_a_while(&host)
+                    {
                         crate::notify_waiting(
                             &app,
                             std::slice::from_ref(&id),
@@ -393,7 +407,7 @@ impl Browser {
                     }
                 }
                 Ended::Page(chromium::Outcome::NoDirectFiles(end)) => {
-                    engine.page_later(&id, &url, end.reason(), None)
+                    engine.finish_page(&run, PageResult::Later(end.reason(), None));
                 }
                 Ended::Page(chromium::Outcome::Later { reason, seconds }) => {
                     tell_engine(&app, &engine, &run, PageSaid::Later { reason, seconds });
@@ -409,12 +423,17 @@ impl Browser {
                     let took = engine.page_led_to(&run, &to);
                     if !took && engine.page_current(&run) {
                         tracing::info!(item = %id, "{url} led back to itself");
-                        engine.page_failed(&id, &format!("{host}'s page led back to itself"));
+                        engine.finish_page(
+                            &run,
+                            PageResult::Failed(&format!("{host}'s page led back to itself")),
+                        );
                     }
                 }
                 Ended::Page(chromium::Outcome::WalkEnded(end)) => {
                     tracing::info!(item = %id, reason=end.reason, presses=end.presses, "walk ended without a destination");
-                    if engine.page_wants_person(&id) && first_ask_in_a_while(&host) {
+                    if engine.finish_page(&run, PageResult::Person) == Some(true)
+                        && first_ask_in_a_while(&host)
+                    {
                         crate::notify_waiting(
                             &app,
                             std::slice::from_ref(&id),
@@ -428,11 +447,13 @@ impl Browser {
                 Ended::Page(chromium::Outcome::Settled)
                     if hosts::is_paste(&url) || engine.is_tentative(&id) =>
                 {
-                    engine.page_gone(&id, &hosts::lists_nothing(&url));
+                    engine.finish_page(&run, PageResult::Gone(&hosts::lists_nothing(&url)));
                 }
                 Ended::Page(chromium::Outcome::Settled) => {
                     tracing::info!(item = %id, "{url} passed its check but shows no links Haul takes");
-                    if engine.page_needs_click(&id) && first_ask_in_a_while(&host) {
+                    if engine.finish_page(&run, PageResult::NeedsClick) == Some(true)
+                        && first_ask_in_a_while(&host)
+                    {
                         crate::notify_waiting(
                             &app,
                             std::slice::from_ref(&id),
@@ -448,27 +469,29 @@ impl Browser {
                         && let Some(reason) = engine.page_part_conflict(&id, &title)
                     {
                         tracing::info!(item = %id, "{host}: {reason}");
-                        engine.page_failed(&id, &reason);
+                        engine.finish_page(&run, PageResult::Failed(&reason));
                         return;
                     }
                     // The gate it shows, when Haul knows it by its marks.
                     let gate = hosts::gates::detect(&look.page);
                     let named = gate.map_or("its check", |g| g.name());
                     tracing::info!(item = %id, page = %look.page, "{host} wants a person for {named}");
-                    if let Some(gate) = gate {
-                        engine.page_shows_gate(&id, &url, gate);
-                    }
+                    let Some(told) = engine.finish_page(
+                        &run,
+                        PageResult::Challenge {
+                            gate,
+                            puzzle: look.puzzle,
+                        },
+                    ) else {
+                        return;
+                    };
                     // The last such page of each site, to see what it asked.
                     if let Some(png) = look.shot {
                         let _ = std::fs::write(&shot, png);
                     }
                     // A puzzle is a picture no retry answers: told at once,
                     // and not passed again on a timer (issue #86).
-                    let told = if look.puzzle {
-                        engine.page_puzzle(&id)
-                    } else {
-                        engine.page_wants_person(&id)
-                    };
+
                     if told && first_ask_in_a_while(&host) {
                         let body = match gate {
                             Some(g) => format!(
@@ -489,15 +512,15 @@ impl Browser {
                 {
                     Tell::Nothing => {}
                     Tell::WantsPerson => {
-                        engine.page_wants_person(&id);
+                        engine.finish_page(&run, PageResult::Person);
                     }
                     Tell::Failed(reason) => {
                         tracing::warn!(item = %id, "passing {url}: {reason}");
-                        engine.page_failed(&id, &reason);
+                        engine.finish_page(&run, PageResult::Failed(&reason));
                     }
                     Tell::NotPassed(e) => {
                         tracing::warn!(item = %id, "passing {url}: {e}");
-                        engine.page_not_passed(&id, &e);
+                        engine.finish_page(&run, PageResult::BrowserFailure(&e));
                     }
                 },
             }
@@ -941,7 +964,7 @@ fn tell_engine(
     if !engine.page_current(run) {
         return false;
     }
-    let (id, url) = (run.id(), run.page());
+    let id = run.id();
     match said {
         PageSaid::Files {
             files,
@@ -965,14 +988,10 @@ fn tell_engine(
             engine.page_current(run)
                 && hand_over(app, engine, id, files, referer.as_deref(), agent.as_deref())
         }
-        PageSaid::Gone(reason) => {
-            engine.page_gone(id, &reason);
-            true
-        }
-        PageSaid::Later { reason, seconds } => {
-            engine.page_later(id, url, &reason, seconds);
-            true
-        }
+        PageSaid::Gone(reason) => engine.finish_page(run, PageResult::Gone(&reason)).is_some(),
+        PageSaid::Later { reason, seconds } => engine
+            .finish_page(run, PageResult::Later(&reason, seconds))
+            .is_some(),
     }
 }
 

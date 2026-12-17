@@ -2,7 +2,7 @@
 //! passes, and what became of one, whether it handed back a link or a
 //! folder's files, listed links, said its file is gone, or wants a person.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::{
     collections::BTreeMap,
     sync::atomic::Ordering,
@@ -21,11 +21,27 @@ struct BrowserListing {
     shown: Option<hosts::Unwrapped>,
 }
 
+/// Terminal outcomes that do not hand back files or links.
+pub enum PageResult<'a> {
+    Gone(&'a str),
+    Failed(&'a str),
+    Later(&'a str, Option<u64>),
+    BrowserFailure(&'a str),
+    Incomplete(crate::pass_ends::PageEnd),
+    Person,
+    Challenge {
+        gate: Option<hosts::gates::Gate>,
+        puzzle: bool,
+    },
+    NeedsClick,
+}
+
 /// One browser operation. Cloned callbacks share identity and observed links.
 #[derive(Clone)]
 pub struct PageRun {
     id: String,
     page: String,
+    lookup: bool,
     owner: Arc<()>,
     listing: Arc<Mutex<BrowserListing>>,
 }
@@ -52,6 +68,7 @@ impl Engine {
             id: id.into(),
             page: page.into(),
             owner,
+            lookup: self.looking_up(&st, id).is_some(),
             listing: Default::default(),
         })
     }
@@ -60,7 +77,12 @@ impl Engine {
         st.items
             .get(run.id())
             .is_some_and(|it| it.browser_run.ptr_eq(&Arc::downgrade(&run.owner)))
-            && self.page_for_locked(st, run.id()).as_deref() == Some(run.page())
+            && match self.looking_up(st, run.id()) {
+                Some(page) => run.lookup && page == run.page(),
+                None => {
+                    !run.lookup && self.page_for_locked(st, run.id()).as_deref() == Some(run.page())
+                }
+            }
     }
 
     // A listing wins over a late terminal result. Further listing batches
@@ -75,6 +97,50 @@ impl Engine {
 
     pub fn page_current(&self, run: &PageRun) -> bool {
         self.awaiting_result(&self.lock(), run)
+    }
+
+    /// Claim one terminal result. None means a newer run or a listing won.
+    /// The boolean indicates whether assistance or a browser notice was requested.
+    pub fn finish_page(&self, run: &PageRun, result: PageResult<'_>) -> Option<bool> {
+        let mut st = self.lock();
+        if !self.awaiting_result(&st, run) {
+            return None;
+        }
+        let id = run.id();
+        st.items.get_mut(id)?.browser_run = Default::default();
+        Some(match result {
+            PageResult::Gone(why) | PageResult::Failed(why) => {
+                self.page_ended(st, id, why, matches!(result, PageResult::Gone(_)));
+                false
+            }
+            PageResult::Later(why, seconds) => {
+                self.later_locked(st, id, run.page(), why, seconds);
+                false
+            }
+            PageResult::BrowserFailure(why) => self.not_passed_locked(st, id, why),
+            PageResult::Incomplete(end) => self.incomplete_locked(st, id, run.page(), end),
+            PageResult::Challenge { gate, puzzle } => {
+                if let Some(gate) = gate {
+                    Self::update_gate(&mut st, id, run.page(), gate);
+                }
+                if puzzle {
+                    self.puzzle_locked(st, id)
+                } else {
+                    self.person_locked(st, id)
+                }
+            }
+            PageResult::NeedsClick => self.click_locked(st, id),
+            PageResult::Person => self.person_locked(st, id),
+        })
+    }
+
+    /// The visible window remains the owner while the person works.
+    pub fn request_page_help(&self, run: &PageRun) -> Option<bool> {
+        let st = self.lock();
+        if !self.awaiting_result(&st, run) {
+            return None;
+        }
+        Some(self.person_locked(st, run.id()))
     }
 
     fn accept_listing(
@@ -177,7 +243,15 @@ impl Engine {
 
     /// A partial observation belongs to this mirror alone. A lookup stays paused.
     pub fn page_incomplete(&self, id: &str, page: &str, end: crate::pass_ends::PageEnd) -> bool {
-        let mut st = self.lock();
+        self.incomplete_locked(self.lock(), id, page, end)
+    }
+    fn incomplete_locked(
+        &self,
+        mut st: MutexGuard<'_, State>,
+        id: &str,
+        page: &str,
+        end: crate::pass_ends::PageEnd,
+    ) -> bool {
         if let Some(selected) = self.looking_up(&st, id) {
             if selected != page {
                 return false;
@@ -226,7 +300,7 @@ impl Engine {
                 return false;
             }
             if !it.incomplete_pages.insert(page.to_string()) {
-                return self.offer_assistance(st, id);
+                return self.offer_assistance(st, id, false);
             }
             it.status = Status::Waiting;
             it.not_before = Some(Instant::now() + PAGE_LATER);
@@ -243,9 +317,8 @@ impl Engine {
     /// The page looked up for row `id` told nothing this time: it is not
     /// opened for that again, and the row stays as it was. False when the
     /// pass was not a lookup.
-    fn looked_up_nothing(&self, id: &str) -> bool {
-        let mut st = self.lock();
-        let Some(page) = self.looking_up(&st, id) else {
+    fn looked_up_nothing(&self, st: &mut State, id: &str) -> bool {
+        let Some(page) = self.looking_up(st, id) else {
             return false;
         };
         tracing::info!(item = %id, "{page} told nothing of its file");
@@ -253,7 +326,7 @@ impl Engine {
             let fate = Fate::told_nothing(it.fates.get(&page).copied(), crate::logging::unix_now());
             it.fates.insert(page, fate);
         }
-        self.publish(st);
+
         true
     }
 
@@ -321,9 +394,8 @@ impl Engine {
     /// The page looked up for row `id` says its file is gone: that link is
     /// dead, and a row left with no other goes, never having been started.
     /// False when the pass was not a lookup.
-    fn looked_up_gone(&self, id: &str, reason: &str) -> bool {
-        let mut st = self.lock();
-        let Some(page) = self.looking_up(&st, id) else {
+    fn looked_up_gone(&self, st: &mut State, id: &str, reason: &str) -> bool {
+        let Some(page) = self.looking_up(st, id) else {
             return false;
         };
         let Some(it) = st.items.get_mut(id) else {
@@ -334,7 +406,7 @@ impl Engine {
         it.failed.insert(page.clone());
         // Its copy of the release may be gone as a whole, as for a link
         // that fails on its turn.
-        super::release_host_dead(&mut st, id, &hosts::host_of(&page));
+        super::release_host_dead(st, id, &hosts::host_of(&page));
         let Some(it) = st.items.get(id) else {
             return true;
         };
@@ -343,7 +415,7 @@ impl Engine {
             st.items.shift_remove(id);
             super::drop_spent_wrappers(&mut st.items);
         }
-        self.publish(st);
+
         true
     }
 
@@ -405,14 +477,23 @@ impl Engine {
     /// run out. False when nobody is to be told: a copied page, which goes
     /// instead, or a try of its own, the person having been told before.
     pub fn page_wants_person(&self, id: &str) -> bool {
-        if self.looked_up_nothing(id) || self.drop_tentative(id, "wants a person") {
+        self.person_locked(self.lock(), id)
+    }
+    fn person_locked(&self, mut st: MutexGuard<'_, State>, id: &str) -> bool {
+        if self.looked_up_nothing(&mut st, id)
+            || super::drop_tentative_row(&mut st, id, "wants a person")
+        {
+            self.publish(st);
             return false;
         }
-        self.offer_assistance(self.lock(), id)
+        self.offer_assistance(st, id, false)
     }
 
-    fn offer_assistance(&self, mut st: std::sync::MutexGuard<'_, State>, id: &str) -> bool {
+    fn offer_assistance(&self, mut st: MutexGuard<'_, State>, id: &str, no_retry: bool) -> bool {
         let now = Instant::now();
+        if no_retry && let Some(it) = st.items.get_mut(id) {
+            it.retry_at = None;
+        }
         if let Some(page) = st
             .items
             .get(id)
@@ -444,7 +525,7 @@ impl Engine {
                 let it = st.items.get_mut(id).expect("looked up above");
                 it.unread = true;
                 it.page = PageTurn::WithPerson;
-                it.retry_at = Some(Instant::now() + UNREAD_RETRY);
+                it.retry_at = (!no_retry).then(|| Instant::now() + UNREAD_RETRY);
                 self.publish(st);
                 return false;
             }
@@ -470,7 +551,7 @@ impl Engine {
                 if it.wrapper || it.page_retrying() {
                     let at = self.page_retry_at(&st, &st.items[id], Instant::now());
                     if let Some(it) = st.items.get_mut(id) {
-                        it.retry_at = at;
+                        it.retry_at = if no_retry { None } else { at };
                     }
                 } else {
                     it.status = Status::Queued;
@@ -486,26 +567,36 @@ impl Engine {
     /// browser loaded is surer than what Haul read in the page's code.
     pub fn page_shows_gate(&self, id: &str, url: &str, gate: hosts::gates::Gate) {
         let mut st = self.lock();
+        if Self::update_gate(&mut st, id, url, gate) {
+            self.publish(st);
+        }
+    }
+    fn update_gate(st: &mut State, id: &str, url: &str, gate: hosts::gates::Gate) -> bool {
         let Some(it) = st.items.get_mut(id) else {
-            return;
+            return false;
         };
         let said = hosts::gate_message(url, Some(gate));
         if it.trouble != Trouble::Needs(hosts::Need::Gate) || it.error == said {
-            return;
+            return false;
         }
         it.set_error(said, Trouble::Needs(hosts::Need::Gate));
-        self.publish(st);
+        true
     }
 
     /// As [`Engine::page_wants_person`], for a pass whose browser could not
     /// show the page at all (`why`): the row says so, not what stopped Haul
     /// reading the page before, since the page itself was never seen.
     pub fn page_not_passed(&self, id: &str, why: &str) -> bool {
-        if self.looked_up_nothing(id) || self.drop_tentative(id, "was not passed") {
+        self.not_passed_locked(self.lock(), id, why)
+    }
+    fn not_passed_locked(&self, mut st: MutexGuard<'_, State>, id: &str, why: &str) -> bool {
+        if self.looked_up_nothing(&mut st, id)
+            || super::drop_tentative_row(&mut st, id, "was not passed")
+        {
+            self.publish(st);
             return false;
         }
         let kind = crate::pass_ends::BrowserFailure::of(why);
-        let mut st = self.lock();
         let Some(it) = st.items.get_mut(id) else {
             return false;
         };
@@ -539,22 +630,20 @@ impl Engine {
     /// shows all it will: only a click from the person leads on, so it is
     /// not passed again on a timer.
     pub fn page_needs_click(&self, id: &str) -> bool {
-        if self.looked_up_nothing(id) {
+        self.click_locked(self.lock(), id)
+    }
+    fn click_locked(&self, mut st: MutexGuard<'_, State>, id: &str) -> bool {
+        if self.looked_up_nothing(&mut st, id)
+            || super::drop_tentative_row(&mut st, id, "wants a person")
+        {
+            self.publish(st);
             return false;
         }
-        // Another look shows the same: no try of its own, the person is
-        // told at once.
-        if let Some(it) = self.lock().items.get_mut(id) {
+        if let Some(it) = st.items.get_mut(id) {
             it.auto_retries = AUTO_RETRIES;
             it.page_tried.extend(it.manual_urls.iter().cloned());
         }
-        let tell = self.page_wants_person(id);
-        let mut st = self.lock();
-        if let Some(it) = st.items.get_mut(id) {
-            it.retry_at = None;
-        }
-        self.touch(&mut st);
-        tell
+        self.offer_assistance(st, id, true)
     }
 
     /// As [`Engine::page_wants_person`], for a pass that found a puzzle
@@ -565,11 +654,14 @@ impl Engine {
     /// with no timer retry (the puzzle is forgotten with the retries,
     /// [`Item::reset_retries`]).
     pub fn page_puzzle(&self, id: &str) -> bool {
-        if self.looked_up_nothing(id) {
+        self.puzzle_locked(self.lock(), id)
+    }
+    fn puzzle_locked(&self, mut st: MutexGuard<'_, State>, id: &str) -> bool {
+        if self.looked_up_nothing(&mut st, id) {
+            self.publish(st);
             return false;
         }
         {
-            let mut st = self.lock();
             let now = Instant::now();
             if let Some(page) = st
                 .items
@@ -594,7 +686,7 @@ impl Engine {
                 it.page_tried.extend(it.manual_urls.iter().cloned());
             }
         }
-        self.page_wants_person(id)
+        self.person_locked(st, id)
     }
 
     /// A person has item `id`'s page open in Haul's window, which is theirs
@@ -640,15 +732,21 @@ impl Engine {
     /// `page` said how long, which is its host's limit on this address rather
     /// than this file's ([`Engine::hold_passes`]).
     pub fn page_later(&self, id: &str, page: &str, reason: &str, seconds: Option<u64>) {
+        self.later_locked(self.lock(), id, page, reason, seconds)
+    }
+    fn later_locked(
+        &self,
+        mut st: MutexGuard<'_, State>,
+        id: &str,
+        page: &str,
+        reason: &str,
+        seconds: Option<u64>,
+    ) {
         // A host's limit on the address is a wait, for a lookup too: its
         // page is passed again once the host's cooldown is over, not left
         // as one that told nothing.
-        let limited_lookup = seconds.is_some() && {
-            let st = self.lock();
-            self.looking_up(&st, id).is_some()
-        };
-        let looked_up = limited_lookup || self.looked_up_nothing(id);
-        let mut st = self.lock();
+        let limited_lookup = seconds.is_some() && self.looking_up(&st, id).is_some();
+        let looked_up = limited_lookup || self.looked_up_nothing(&mut st, id);
         let now = Instant::now();
         let said = seconds.map(|s| Duration::from_secs(s).min(PAGE_LIMIT_AT_MOST));
         if limited_lookup {
@@ -1008,7 +1106,7 @@ impl Engine {
     /// mirror failed like any other, and the item goes on to the next one
     /// (or fails with `reason` when none is left), asking nobody.
     pub fn page_gone(&self, id: &str, reason: &str) {
-        self.page_ended(id, reason, true);
+        self.page_ended(self.lock(), id, reason, true);
     }
 
     /// A page passed out of sight says something that may not last (a site
@@ -1016,21 +1114,21 @@ impl Engine {
     /// as with [`Engine::page_gone`], asking nobody, but the item stays due
     /// for its automatic retries.
     pub fn page_failed(&self, id: &str, reason: &str) {
-        self.page_ended(id, reason, false);
+        self.page_ended(self.lock(), id, reason, false);
     }
 
-    fn page_ended(&self, id: &str, reason: &str, for_good: bool) {
+    fn page_ended(&self, mut st: MutexGuard<'_, State>, id: &str, reason: &str, for_good: bool) {
         let looked_up = match for_good {
-            true => self.looked_up_gone(id, reason),
-            false => self.looked_up_nothing(id),
+            true => self.looked_up_gone(&mut st, id, reason),
+            false => self.looked_up_nothing(&mut st, id),
         };
-        if looked_up || self.drop_tentative(id, reason) {
+        if looked_up || super::drop_tentative_row(&mut st, id, reason) {
+            self.publish(st);
             return;
         }
-        let Some(page) = self.page_for(id) else {
+        let Some(page) = self.page_for_locked(&st, id) else {
             return;
         };
-        let mut st = self.lock();
         if let Some(it) = st.items.get_mut(id) {
             tracing::info!(item = %id, "{page}: {reason}");
             it.manual_urls.remove(&page);
@@ -1268,6 +1366,10 @@ impl Engine {
     }
     fn page_for_locked(&self, st: &State, id: &str) -> Option<String> {
         let it = st.items.get(id)?;
+        // Match the scheduler even when the first mirror has already been checked.
+        if let Some(page) = self.look_up_page(st, it) {
+            return Some(page.to_owned());
+        }
         let now = Instant::now();
         if self.passing(st, it, now)
             && let Some(page) = self.next_pass_page(st, it, now)

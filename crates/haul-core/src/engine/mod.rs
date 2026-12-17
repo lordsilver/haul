@@ -52,7 +52,7 @@ mod unpack;
 mod views;
 
 pub use friction::{Ask, Friction};
-pub use pages::{PageRun, Pasted};
+pub use pages::{PageResult, PageRun, Pasted};
 pub use passes::{ActivePass, Browsing, PassPlan};
 pub use reconnect::ReconnectView;
 pub use services::ServicesView;

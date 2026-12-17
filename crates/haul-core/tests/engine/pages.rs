@@ -56,7 +56,25 @@ async fn a_loading_section_waits_for_the_complete_browser_listing() {
     let id = &s.items[0].id;
     let earlier = browser_run(&engine, id);
     let current = browser_run(&engine, id);
+    use haul_core::engine::PageResult;
     assert!(!engine.page_current(&earlier));
+    for result in [
+        PageResult::Gone("deleted"),
+        PageResult::Failed("temporary"),
+        PageResult::Later("limit", Some(3600)),
+        PageResult::Challenge {
+            gate: Some(hosts::gates::Gate::Cutcaptcha),
+            puzzle: true,
+        },
+        PageResult::BrowserFailure("closed"),
+        PageResult::NeedsClick,
+        PageResult::Person,
+        PageResult::Incomplete(haul_core::pass_ends::PageEnd::Requested),
+    ] {
+        assert_eq!(engine.finish_page(&earlier, result), None);
+        assert!(engine.page_current(&current));
+    }
+    assert_eq!(engine.request_page_help(&earlier), None);
     assert_eq!(engine.page_listed(&earlier, &links, &[], &[], None), 0);
     assert!(!engine.page_led_to(&earlier, &links));
     assert!(engine.snapshot().wrappers.is_empty());
@@ -65,6 +83,7 @@ async fn a_loading_section_waits_for_the_complete_browser_listing() {
         1
     );
     assert!(!engine.page_current(&current));
+    assert_eq!(engine.finish_page(&current, PageResult::Gone("late")), None);
     assert!(!engine.page_led_to(&current, &links));
     let callback = current.clone();
     assert_eq!(
@@ -1824,7 +1843,20 @@ async fn incomplete_folder_is_local_and_ignores_stale_mirrors() {
     let id = &s.items[0].id;
     engine.page_incomplete(id, "https://gofile.io/d/other", PageEnd::Requested);
     assert_eq!(engine.snapshot().items[0].status.as_str(), "passing");
-    engine.page_incomplete(id, "https://gofile.io/d/held", PageEnd::Requested);
+    use haul_core::engine::PageResult;
+    let run = engine.begin_page(id, "https://gofile.io/d/held").unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let finish = || {
+        barrier.wait();
+        engine.finish_page(&run, PageResult::Incomplete(PageEnd::Requested))
+    };
+    let mut outcomes = std::thread::scope(|scope| {
+        let first = scope.spawn(finish);
+        [finish(), first.join().unwrap()]
+    });
+    outcomes.sort();
+    assert_eq!(outcomes, [None, Some(false)]);
+    assert_eq!(engine.finish_page(&run, PageResult::Gone("late")), None);
     let s = engine.snapshot();
     assert_eq!(s.items[0].status.as_str(), "waiting");
     assert!(s.items[0].wait > 0);
@@ -1852,7 +1884,13 @@ async fn incomplete_lookup_stays_paused_and_does_not_hold_siblings() {
         has_page: &|_| false,
     };
     let (id, page) = engine.plan_passes(&idle).start.unwrap();
+    let run = engine.begin_page(&id, &page).unwrap();
     assert!(!engine.page_incomplete(&id, &page, PageEnd::Rejected));
+    assert!(!engine.page_current(&run));
+    assert_eq!(
+        engine.finish_page(&run, haul_core::engine::PageResult::Gone("stale lookup")),
+        None
+    );
     assert!(!engine.page_incomplete(&id, &page, PageEnd::Requested));
     let plan = engine.plan_passes(&idle);
     assert_ne!(plan.start.unwrap().0, id);
