@@ -639,11 +639,32 @@ fn daemon_process(daemon: &haul_cdp::BrowserDaemon) -> Process {
 struct FolderScripts {
     loader: String,
     limited: bool,
+    /// When the server lets its scripts be asked for again.
+    again_at: Option<Instant>,
+    /// The last main document refused with a 429: its loader, and the
+    /// `Retry-After` no page script can read.
+    refused_page: Option<(String, Option<String>)>,
+}
+
+/// How long a script refused without a `Retry-After` is left alone.
+const SCRIPT_WAIT: u64 = 5;
+
+/// What a folder page needs after it is loaded again to ask for its folder.
+const FOLDER_LOADS: Duration = Duration::from_secs(5);
+
+fn retry_after_of(response: &Value) -> Option<&str> {
+    response["headers"]
+        .as_object()?
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))?
+        .1
+        .as_str()
 }
 
 impl FolderScripts {
     fn navigate(&mut self, frame: &Value) {
         self.limited = false;
+        self.again_at = None;
         self.loader.clear();
         if frame["url"]
             .as_str()
@@ -654,7 +675,34 @@ impl FolderScripts {
         }
     }
 
-    fn observe(&mut self, frame_id: &str, params: &Value) {
+    /// When to load the page again: one of its scripts was refused for now,
+    /// so it cannot start, and the wait asked for leaves the pass time to
+    /// read the folder.
+    fn reload_at(&self, deadline: Instant) -> Option<Instant> {
+        self.again_at.filter(|at| *at + FOLDER_LOADS <= deadline)
+    }
+
+    /// The `Retry-After` of the document now shown, when it was refused.
+    fn page_retry_after(&self) -> Option<&str> {
+        let (loader, retry_after) = self.refused_page.as_ref()?;
+        (*loader == self.loader)
+            .then_some(retry_after.as_deref())
+            .flatten()
+    }
+
+    fn observe(&mut self, frame_id: &str, params: &Value, now: Instant) {
+        let response = &params["response"];
+        if params["type"] == "Document"
+            && params["frameId"].as_str() == Some(frame_id)
+            && response["status"].as_f64() == Some(429.0)
+            && let Some(loader) = params["loaderId"].as_str()
+        {
+            self.refused_page = Some((
+                loader.to_string(),
+                retry_after_of(response).map(str::to_string),
+            ));
+            return;
+        }
         // A script response is evidence about that asset only. It cannot
         // establish a folder deletion or an address-wide cooldown.
         if !self.loader.is_empty()
@@ -667,6 +715,10 @@ impl FolderScripts {
                 .is_some_and(|u| u.starts_with("https://gofile.io/"))
         {
             self.limited = true;
+            // Whole seconds, rounded by the server: one more to be past it.
+            let wait = hosts::page_retry_after(retry_after_of(response), SCRIPT_WAIT) + 1;
+            let at = now + Duration::from_secs(wait);
+            self.again_at = Some(self.again_at.map_or(at, |before| before.max(at)));
         }
     }
 }
@@ -1061,7 +1113,7 @@ async fn process_event(
         }
         "Network.responseReceived" | "Network.loadingFinished" => {
             if ev.method == "Network.responseReceived"
-                && ev.params["type"] == "Script"
+                && matches!(ev.params["type"].as_str(), Some("Script" | "Document"))
                 && ev.params["response"]["status"].as_f64() == Some(429.0)
             {
                 let mut state = haul_core::lock::held(fetch_state);
@@ -1070,7 +1122,7 @@ async fn process_event(
                     frame_id,
                     ..
                 } = &mut *state;
-                folder_scripts.observe(frame_id, &ev.params);
+                folder_scripts.observe(frame_id, &ev.params, Instant::now());
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !remaining.is_zero()
@@ -1445,6 +1497,21 @@ async fn drive_loop(
                 .is_some_and(|o| o.is_empty() || o.contains_key("folderStage"))
         {
             if !final_read {
+                // The folder was never asked for: its page lacks a script the
+                // server held back for a few seconds.
+                let due = sent["folderStage"] == "waiting"
+                    && haul_core::lock::held(fetch_state)
+                        .folder_scripts
+                        .reload_at(deadline)
+                        .is_some_and(|at| at <= Instant::now());
+                if due {
+                    haul_core::lock::held(fetch_state).folder_scripts.again_at = None;
+                    haul_core::debug::emit(
+                        "pass",
+                        json!({ "event": "reload", "id": p.item, "url": p.url, "why": "scripts limited" }),
+                    );
+                    let _ = pass_ctx.session().call("Page.reload", json!({})).await;
+                }
                 continue;
             }
             return Ok(expired_pass(
@@ -1464,12 +1531,18 @@ async fn drive_loop(
         if let Some(site) = sent["answered"]["site"].as_str() {
             let http = sent["answered"]["http"].as_u64().unwrap_or(0) as u16;
             let status = sent["answered"]["status"].as_str().unwrap_or_default();
+            let of_page = haul_core::lock::held(fetch_state)
+                .folder_scripts
+                .page_retry_after()
+                .map(str::to_string);
             return Ok(match hosts::page_answer(site, http, status) {
                 hosts::PageAnswer::Gone(reason) => Outcome::Gone(reason),
                 hosts::PageAnswer::Later { reason, seconds } => Outcome::Later {
                     reason,
                     seconds: Some(hosts::page_retry_after(
-                        sent["answered"]["retryAfter"].as_str(),
+                        sent["answered"]["retryAfter"]
+                            .as_str()
+                            .or(of_page.as_deref()),
                         seconds,
                     )),
                 },
@@ -2374,17 +2447,18 @@ mod download_tests {
         let url = "https://gofile.io/d/abc123";
         scripts.navigate(&json!({"url":url,"loaderId":"current"}));
         let event = json!({"type":"Script","frameId":"main","loaderId":"current","response":{"status":429,"url":"https://gofile.io/app.js"}});
-        scripts.observe("child", &event);
+        let now = std::time::Instant::now();
+        scripts.observe("child", &event, now);
         for (key, value) in [("loaderId", "old"), ("type", "Image")] {
             let mut other = event.clone();
             other[key] = json!(value);
-            scripts.observe("main", &other);
+            scripts.observe("main", &other, now);
         }
         let mut foreign = event.clone();
         foreign["response"]["url"] = json!("https://ads.example/ad.js");
-        scripts.observe("main", &foreign);
+        scripts.observe("main", &foreign, now);
         assert!(!scripts.limited);
-        scripts.observe("main", &event);
+        scripts.observe("main", &event, now);
         assert!(matches!(
             super::expired_pass(url, &json!({"folderStage":"waiting"}), 0, scripts.limited),
             super::Outcome::Incomplete(PageEnd::ScriptLimited)
@@ -2394,7 +2468,40 @@ mod download_tests {
             super::Outcome::Incomplete(PageEnd::Requested)
         ));
         scripts.navigate(&json!({"url":url,"loaderId":"next"}));
-        scripts.observe("main", &event);
+        scripts.observe("main", &event, now);
+        assert!(!scripts.limited);
+    }
+
+    #[test]
+    fn a_page_whose_scripts_are_limited_loads_again_when_the_server_says() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(30);
+        let url = "https://gofile.io/d/abc123";
+        let script = |wait: &str| json!({"type":"Script","frameId":"main","loaderId":"first","response":{"status":429,"url":"https://gofile.io/app.js","headers":{"retry-after":wait}}});
+        let mut scripts = super::FolderScripts::default();
+        scripts.navigate(&json!({"url":url,"loaderId":"first"}));
+        assert_eq!(scripts.reload_at(deadline), None);
+        // The longest wait of several scripts counts.
+        scripts.observe("main", &script("6"), now);
+        scripts.observe("main", &script("2"), now);
+        assert_eq!(
+            scripts.reload_at(deadline),
+            Some(now + Duration::from_secs(7))
+        );
+        // One past the pass's time is not waited for.
+        scripts.observe("main", &script("60"), now);
+        assert_eq!(scripts.reload_at(deadline), None);
+        // The next document starts clean.
+        scripts.navigate(&json!({"url":url,"loaderId":"second"}));
+        assert_eq!(scripts.again_at, None);
+
+        // A refused page's own wait is its document's alone.
+        let page = json!({"type":"Document","frameId":"main","loaderId":"third","response":{"status":429,"url":url,"headers":{"Retry-After":"6"}}});
+        scripts.observe("main", &page, now);
+        assert_eq!(scripts.page_retry_after(), None);
+        scripts.navigate(&json!({"url":url,"loaderId":"third"}));
+        assert_eq!(scripts.page_retry_after(), Some("6"));
         assert!(!scripts.limited);
     }
 
