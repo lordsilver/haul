@@ -3414,6 +3414,9 @@ impl Engine {
         tracing::debug!(item = %it.id, "{action:?} by the user");
         if matches!(action, ItemAction::Retry | ItemAction::RetryManual) {
             friction::clicked(st, id);
+            if st.items.get(id).is_some_and(|it| it.wrapper) {
+                st.filecrypt.asked_by_hand();
+            }
         }
         let it = st.items.get_mut(id)?;
         it.browser_run = Default::default();
@@ -3814,6 +3817,7 @@ impl Engine {
     /// Sets every wrapper of wrapper `id`'s release to be read again, as
     /// when it was added; returns them, to read.
     fn reread_in(st: &mut State, id: &str) -> Vec<String> {
+        st.filecrypt.asked_by_hand();
         let root = friction::release_of(&st.items, id);
         let ids: Vec<String> = st
             .items

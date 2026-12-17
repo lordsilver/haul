@@ -123,10 +123,13 @@ impl Engine {
                 PageResult::Failed(reason) if reason.contains("answered Not Found") => {
                     st.filecrypt.missing(Instant::now())
                 }
-                PageResult::Later(reason, Some(seconds))
-                    if reason.starts_with("filecrypt.cc: 429") =>
-                {
-                    st.filecrypt.limited(Instant::now(), seconds)
+                PageResult::Later(reason, Some(seconds)) => {
+                    let now = Instant::now();
+                    if reason.starts_with("filecrypt.cc: 429") {
+                        st.filecrypt.limited(now, seconds);
+                    } else {
+                        st.filecrypt.cool(now, seconds);
+                    }
                 }
                 _ => {}
             }
@@ -136,10 +139,7 @@ impl Engine {
                 self.page_ended(st, run, why, matches!(result, PageResult::Gone(_)));
                 false
             }
-            PageResult::Later(why, seconds) => {
-                self.later_locked(st, run, why, seconds);
-                false
-            }
+            PageResult::Later(why, seconds) => self.later_locked(st, run, why, seconds),
             PageResult::BrowserFailure(why) => self.not_passed_locked(st, run, why),
             PageResult::Incomplete(end) => self.incomplete_locked(st, run, end),
             PageResult::Challenge { gate, puzzle } => {
@@ -732,14 +732,15 @@ impl Engine {
     /// time (a rate limit, an error it shows, no answer): the item waits a
     /// while and the page is passed again, asking nobody. With `seconds`, page
     /// `page` said how long, which is its host's limit on this address rather
-    /// than this file's ([`Engine::hold_passes`]).
+    /// than this file's ([`Engine::hold_passes`]). True when the person is to
+    /// be told, as [`Engine::finish_page`] answers.
     fn later_locked(
         &self,
         mut st: MutexGuard<'_, State>,
         run: &PageRun,
         reason: &str,
         seconds: Option<u64>,
-    ) {
+    ) -> bool {
         let (id, page) = (run.id(), run.page());
         // A host's limit on the address is a wait, for a lookup too: its
         // page is passed again once the host's cooldown is over, not left
@@ -766,14 +767,22 @@ impl Engine {
                 && !run.lookup
                 && st.items.get(id).is_some_and(|it| it.wrapper)
             {
-                st.filecrypt.cool(now + wait);
                 st.tried
                     .retain(|(row, passed, _)| !(row == id && passed == page));
+                // Each pass works a check, so a limit that lasts may not
+                // have it passed for ever: it counts as a try of the row's.
+                let mut spent = false;
                 if let Some(it) = st.items.get_mut(id) {
                     it.set_error(reason, Trouble::Other);
+                    spent = it.auto_retries >= AUTO_RETRIES;
+                    it.auto_retries = AUTO_RETRIES.min(it.auto_retries + 1);
+                    tracing::info!(item = %id, spent, "page later: {reason}");
+                }
+                if spent {
+                    return self.person_locked(st, run);
                 }
                 self.publish(st);
-                return;
+                return false;
             }
             // The way out the page's pass took, and the next one's.
             if let Some(&exit) = self.exits_for(&host, &st).first() {
@@ -796,6 +805,7 @@ impl Engine {
             self.hold_passes(&mut st, now);
         }
         self.publish(st);
+        false
     }
 
     /// Until when page `url` is not to be passed: a wait its host asked of

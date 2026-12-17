@@ -1459,6 +1459,67 @@ mod tests {
         engine.shutdown().await;
     }
 
+    /// A limit that never lifts: each wait is longer than the last, and after
+    /// the row's tries it is the person's, with no pass of its own left.
+    #[tokio::test]
+    async fn a_lasting_captcha_limit_waits_longer_each_time_then_stops() {
+        use crate::engine::{Browsing, PageResult};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::start(Options {
+            data_dir: dir.path().join("data"),
+            download_dir: Some(dir.path().join("dl")),
+            config: Some(Config::default()),
+            recycle_bin: Some(dir.path().join("bin")),
+        })
+        .await
+        .unwrap();
+        engine.set_paused(true);
+        engine.set_pages_pass(true);
+        let idle = Browsing {
+            out_of_sight: &[],
+            with_person: &|_| false,
+            has_page: &|_| false,
+        };
+        let page = "https://filecrypt.cc/Container/AAAAAAAA.html".to_string();
+        let row = {
+            let mut st = engine.lock();
+            let mut row = Item::new([page.clone()], None, String::new());
+            row.wrapper = true;
+            row.status = Status::Captcha;
+            row.manual_urls.insert(page.clone());
+            st.guarded.insert(page);
+            let id = row.id.clone();
+            st.items.insert(id.clone(), row);
+            id
+        };
+        let refuse = |run: &crate::engine::PageRun| {
+            engine.finish_page(run, PageResult::Later("CutCaptcha HTTP 429", Some(90)))
+        };
+        let mut waits = Vec::new();
+        let mut told = 0;
+        for _ in 0..20 {
+            let Some((id, url)) = engine.plan_passes(&idle).start else {
+                break;
+            };
+            let run = engine.begin_page(&id, &url).unwrap();
+            told += u32::from(refuse(&run).unwrap());
+            assert!(engine.plan_passes(&idle).start.is_none());
+            let wait = engine.lock().filecrypt.pass_wait(Instant::now());
+            waits.push((wait.as_secs_f64() / 90.0).round() as u64);
+        }
+        assert_eq!(waits, [1, 2, 4, 8], "in units of 90 seconds");
+        assert_eq!(told, 1, "the person hears of it once");
+        assert!(engine.lock().items[&row].page_wants_person());
+
+        // Asked by hand, it has its tries again.
+        engine.wrappers_action(
+            std::slice::from_ref(&row),
+            crate::engine::WrapperAction::Retry,
+        );
+        assert_eq!(engine.lock().items[&row].auto_retries, 0);
+        engine.shutdown().await;
+    }
+
     #[tokio::test]
     async fn a_filecrypt_refusal_defers_the_other_browser_passes() {
         use crate::engine::{Browsing, PageResult};

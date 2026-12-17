@@ -1002,9 +1002,19 @@ fn tell_engine(
         PageSaid::Failed(reason) => engine
             .finish_page(run, PageResult::Failed(&reason))
             .is_some(),
-        PageSaid::Later { reason, seconds } => engine
-            .finish_page(run, PageResult::Later(&reason, seconds))
-            .is_some(),
+        PageSaid::Later { reason, seconds } => {
+            let told = engine.finish_page(run, PageResult::Later(&reason, seconds));
+            let host = hosts::host_of(run.page());
+            if told == Some(true) && first_ask_in_a_while(&host) {
+                crate::notify_waiting(
+                    app,
+                    std::slice::from_ref(&run.id().to_string()),
+                    &format!("{host} keeps limiting this address"),
+                    "Open the page in Haul, or try again later.",
+                );
+            }
+            told.is_some()
+        }
     }
 }
 

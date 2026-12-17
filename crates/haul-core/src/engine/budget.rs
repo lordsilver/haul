@@ -138,21 +138,58 @@ impl Budgets {
 #[derive(Default)]
 pub(super) struct Filecrypt {
     limited_until: Option<Instant>,
+    /// When it may be asked again: what it asked for, or longer after
+    /// several limits in a row.
     cooldown: Option<Instant>,
+    /// When the wait it asked for itself ends.
+    asked: Option<Instant>,
+    /// Limits in a row, with nothing read in between.
+    limits: u32,
     retry: Option<Instant>,
     probe: Option<String>,
 }
 
 impl Filecrypt {
+    /// Ends the current wait, as if it had gone by, and says how long it was.
+    #[cfg(test)]
+    pub fn pass_wait(&mut self, now: Instant) -> Duration {
+        let left = self.cooldown.map_or(Duration::ZERO, |u| u - now);
+        self.cooldown = Some(now);
+        left
+    }
+
     const COOL: Duration = Duration::from_secs(15 * 60);
 
-    pub fn cool(&mut self, until: Instant) {
-        self.cooldown = self.cooldown.max(Some(until));
+    /// The first wait after a limit, doubled by each one that follows, up to
+    /// [`Self::LONGEST`]. A longer wait the site asks for is kept.
+    const FIRST: Duration = Duration::from_secs(90);
+    const LONGEST: Duration = Duration::from_secs(3600);
+    /// How long one container has to show whether the address is let in.
+    const TURN: Duration = Duration::from_secs(180);
+
+    pub fn cool(&mut self, now: Instant, seconds: u64) {
+        // Answers to requests sent together are one limit.
+        match self.cooldown {
+            Some(until) if until > now => self.limits = self.limits.max(1),
+            Some(until) if now > until + Self::LONGEST => self.limits = 1,
+            _ => self.limits += 1,
+        }
+        let grown = (Self::FIRST * (1 << (self.limits - 1).min(6))).min(Self::LONGEST);
+        let asked = now + Duration::from_secs(seconds.min(86400));
+        self.asked = self.asked.max(Some(asked));
+        self.cooldown = self.cooldown.max(Some(asked.max(now + grown)));
+    }
+
+    /// The person asks for it now: only the wait the site asked for is left.
+    pub fn asked_by_hand(&mut self) {
+        self.limits = 0;
+        self.cooldown = self.asked;
     }
 
     pub fn limited(&mut self, now: Instant, seconds: u64) {
-        self.cool(now + Duration::from_secs(seconds.min(86400)));
-        let until = now + Duration::from_secs(seconds.min(86400)).max(Self::COOL);
+        self.cool(now, seconds);
+        // The first container asked after the wait may still be refused.
+        let until = (now + Self::COOL).max(self.cooldown.unwrap_or(now) + Self::TURN);
         self.limited_until = Some(until);
         if self.retry.is_some() {
             self.retry = Some(until);
@@ -183,12 +220,16 @@ impl Filecrypt {
             && crate::hosts::host_of(url) == "filecrypt.cc"
         {
             self.probe = Some(url.to_owned());
-            self.retry = Some(now + Duration::from_secs(180));
+            self.retry = Some(now + Self::TURN);
         }
     }
 
     pub fn listed(&mut self, url: &str) {
-        if self.retry.is_some() && crate::hosts::host_of(url) == "filecrypt.cc" {
+        if crate::hosts::host_of(url) != "filecrypt.cc" {
+            return;
+        }
+        self.limits = 0;
+        if self.retry.is_some() {
             self.probe = None;
             self.retry = None;
             self.limited_until = None;
@@ -226,6 +267,40 @@ mod tests {
         f.limited(t, 90);
         f.missing(next);
         assert!(f.held(b, next).is_none());
+    }
+
+    #[test]
+    fn filecrypt_waits_grow_until_a_container_is_read() {
+        let a = "https://filecrypt.cc/Container/AAAAAAAA.html";
+        let mut now = Instant::now();
+        let mut f = Filecrypt::default();
+        for wait in [90, 180, 360, 720, 1440, 2880, 3600, 3600] {
+            // Two answers to requests sent together are one limit.
+            f.limited(now, 60);
+            f.limited(now, 60);
+            let until = now + Duration::from_secs(wait);
+            assert_eq!(f.held(a, now), Some(until));
+            now = until;
+        }
+        // Still taken for a refusal after the longest wait.
+        f.missing(now);
+        assert!(f.held(a, now).is_some());
+        f.listed(a);
+        f.limited(now, 60);
+        assert_eq!(f.held(a, now), Some(now + Duration::from_secs(90)));
+        // A longer wait it asks for is kept, by hand too.
+        let mut f = Filecrypt::default();
+        f.limited(now, 7200);
+        f.asked_by_hand();
+        assert_eq!(f.held(a, now), Some(now + Duration::from_secs(7200)));
+        let mut f = Filecrypt::default();
+        for _ in 0..4 {
+            f.limited(now, 60);
+            f.pass_wait(now);
+        }
+        f.limited(now, 60);
+        f.asked_by_hand();
+        assert_eq!(f.held(a, now), Some(now + Duration::from_secs(60)));
     }
 
     /// Ten lookups on one host: a burst, then one per spacing.
