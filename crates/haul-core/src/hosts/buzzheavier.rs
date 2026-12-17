@@ -45,7 +45,9 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
                 super::impersonate::get_follow(cx.http.proxy.as_deref(), &page_url, PEEK).await
                 && !super::generic::challenged(imp.status, &imp.headers)
             {
-                cx.http.gates_on_handshake(&page_url);
+                if imp.status < 400 {
+                    cx.http.gates_on_handshake(&page_url);
+                }
                 if matches!(imp.status, 429 | 503) {
                     return Look::Unknown;
                 }
@@ -116,7 +118,9 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         .await
         {
             Some(imp) if !super::generic::challenged(imp.status, &imp.headers) => {
-                cx.http.gates_on_handshake(&endpoint);
+                if imp.status < 400 {
+                    cx.http.gates_on_handshake(&endpoint);
+                }
                 (imp.status, imp.headers)
             }
             _ => return Look::Unknown,
@@ -177,7 +181,9 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         .await
         {
             Some(imp) if !super::generic::challenged(imp.status, &imp.headers) => {
-                cx.http.gates_on_handshake(&endpoint);
+                if imp.status < 400 {
+                    cx.http.gates_on_handshake(&endpoint);
+                }
                 (imp.status, imp.headers)
             }
             _ => return Err(super::generic::guarded_by(url, r).await),

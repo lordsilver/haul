@@ -255,17 +255,24 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
     if challenge.max_number > MAX_POW_ITERATIONS {
         return Err(unsolved("asks for too many iterations"));
     }
-    let number = {
+    let (_one_at_a_time, number) = {
         let (salt, max) = (challenge.salt.clone(), challenge.max_number);
         let stop = Arc::new(AtomicBool::new(false));
         // Dropping this resolve (the download paused or removed) stops the
         // search as well; the host decides how long it may be.
         let _stop = StopOnDrop(stop.clone());
         // The search is CPU work with no await in it: keep it off the reactor.
-        tokio::task::spawn_blocking(move || search(&salt, &target, max, &stop))
-            .await
-            .map_err(|e| ResolveError::failed(e.to_string()))?
-            .ok_or_else(|| unsolved("has no answer Haul can find"))?
+        // Keep the site lock through physical worker exit on cancellation,
+        // and return it for the rest of the session on normal completion.
+        let (guard, result) = tokio::task::spawn_blocking(move || {
+            (_one_at_a_time, search(&salt, &target, max, &stop))
+        })
+        .await
+        .map_err(|e| ResolveError::failed(e.to_string()))?;
+        (
+            guard,
+            result.ok_or_else(|| unsolved("has no answer Haul can find"))?,
+        )
     };
     let solution = Solution {
         algorithm: &challenge.algorithm,

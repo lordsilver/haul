@@ -76,6 +76,9 @@ impl Http {
             Some(other)
                 if !super::generic::challenged(other.status().as_u16(), other.headers()) =>
             {
+                if !other.status().is_success() || matches!(other.status().as_u16(), 202 | 204) {
+                    return Ok(other);
+                }
                 tracing::info!(
                     site,
                     "the site lets a browser's handshake through: files from it are asked for so"

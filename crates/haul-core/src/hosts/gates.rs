@@ -174,6 +174,38 @@ pub enum PageGate {
     Unconfirmed,
 }
 
+fn widget_visible(el: &lol_html::html_content::Element<'_, '_>) -> bool {
+    !el.has_attribute("hidden")
+        && !el
+            .get_attribute("aria-hidden")
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"))
+}
+
+fn widget_source(el: &lol_html::html_content::Element<'_, '_>, domains: &[&str]) -> bool {
+    if el.tag_name() != "iframe" {
+        return true;
+    }
+    let Some(src) = el.get_attribute("src") else {
+        return false;
+    };
+    let src = if src.starts_with("//") {
+        format!("https:{src}")
+    } else {
+        src
+    };
+    url::Url::parse(&src).ok().is_some_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.host_str().is_some_and(|host| {
+                domains.iter().any(|d| {
+                    host == *d
+                        || host
+                            .strip_suffix(d)
+                            .is_some_and(|prefix| prefix.ends_with('.'))
+                })
+            })
+    })
+}
+
 /// A site-wide script, example in a comment or compatibility field alone
 /// does not establish that the download needs a person. With several forms
 /// the browser can establish which controls actually belong together.
@@ -193,15 +225,15 @@ pub(super) fn on_page(page: &str) -> Option<PageGate> {
         }))
         .append_element_content_handler(element!(
             ".g-recaptcha, iframe[src*='/recaptcha/']",
-            |_| {
-                google = true;
+            |el| {
+                google |= widget_visible(el) && widget_source(el, &["google.com", "recaptcha.net"]);
                 Ok(())
             }
         ))
         .append_element_content_handler(element!(
             ".h-captcha, iframe[src*='hcaptcha.com/']",
-            |_| {
-                hcaptcha = true;
+            |el| {
+                hcaptcha |= widget_visible(el) && widget_source(el, &["hcaptcha.com"]);
                 Ok(())
             }
         ));
@@ -300,6 +332,10 @@ mod tests {
     fn generic_pages_distinguish_widgets_from_shared_scripts_and_other_forms() {
         for page in [
             "<!-- <div class='g-recaptcha'></div> -->",
+            "<div class='h-captcha' hidden></div>",
+            "<div class='h-captcha' aria-hidden='true'></div>",
+            "<script src='https://js.hcaptcha.com/1/api.js'></script><iframe src='https://other.example/hcaptcha.com/'></iframe>",
+            "<iframe src='https://other.example/google.com/recaptcha/'></iframe>",
             "<script>if (window.grecaptcha) showDownload()</script>",
             "<script src='https://js.hcaptcha.com/1/api.js'></script>",
             "<form><div class='h-captcha'></div></form><form><button>Download</button></form>",

@@ -16,6 +16,16 @@ use super::{
     is_text_html, rate_limited, real, site_of, wraps,
 };
 
+/// Queued jobs and empty acknowledgements use the per-item retry path.
+fn resource_status(status: u16) -> Result<(), ResolveError> {
+    if matches!(status, 202 | 204) {
+        return Err(ResolveError::Network(format!(
+            "HTTP {status}: file not available yet"
+        )));
+    }
+    Ok(())
+}
+
 pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, ResolveError> {
     // HEAD first, for the headers it is cheaper for. A 405/501, or a host
     // that never answers it (transfer.it stalls HEAD), gets one byte through
@@ -41,7 +51,12 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             .send()
     };
     let (mut r, headed) = match head {
-        Ok(Ok(r)) if !matches!(r.status().as_u16(), 405 | 501) => (r, true),
+        Ok(Ok(r))
+            if challenged(r.status().as_u16(), r.headers())
+                || !matches!(r.status().as_u16(), 405 | 501) =>
+        {
+            (r, true)
+        }
         _ => (get().await?, false),
     };
     let mut status = r.status().as_u16();
@@ -58,7 +73,10 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         if let Some(imp) = super::impersonate::get_follow(cx.http.proxy.as_deref(), url, PEEK).await
             && !challenged(imp.status, &imp.headers)
         {
-            cx.http.gates_on_handshake(url);
+            if matches!(imp.status, 200 | 206) {
+                cx.http.gates_on_handshake(url);
+            }
+            resource_status(imp.status)?;
             if imp.status < 400 && !is_text_html(&imp.headers) {
                 let size = match content_range(&imp.headers) {
                     Some((_, total)) => total,
@@ -102,14 +120,12 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
             }
         }
         // A check answers HEAD with no page, which names its kind.
-        r = match headed {
-            true => get()
-                .await
-                .ok()
-                .filter(|g| challenged(g.status().as_u16(), g.headers()))
-                .unwrap_or(r),
-            false => r,
-        };
+        if headed && let Ok(page) = get().await {
+            super::wait_429(&page, "", 90)?;
+            if challenged(page.status().as_u16(), page.headers()) {
+                r = page;
+            }
+        }
         status = r.status().as_u16();
         // The machine's last turn before a person's: the challenge solver
         // runs the check's page's JavaScript in the process. What it
@@ -119,7 +135,9 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         // with it. The page is fetched once more either way, and a site
         // still behind its check leaves `r` challenged for the escalation
         // below to take on.
-        if let Some((cookies, agent)) = solve_challenge(cx, url).await {
+        let attempt = solve_challenge(cx, url).await;
+        tracing::debug!(outcome=?attempt.status,candidate=attempt.candidate.is_some(),"embedded solver completed");
+        if let Some((cookies, agent)) = attempt.candidate {
             cx.http.add_clearance(url, &cookies, Some(&agent));
         }
         // One fetch more either way: even a solve that failed can find the
@@ -144,6 +162,7 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         }
     }
     rate_limited(&r)?;
+    resource_status(status)?;
     if status < 400 && !is_text_html(r.headers()) {
         let size = match content_range(r.headers()) {
             Some((_, total)) => total,
@@ -174,6 +193,10 @@ pub(super) async fn resolve(cx: &Cx<'_>, url: &str) -> Result<Vec<Entry>, Resolv
         .send()
         .await
     {
+        Ok(page) if page.status().as_u16() == 429 => return Err(guarded_by(url, page).await),
+        Ok(page) if challenged(page.status().as_u16(), page.headers()) => {
+            return Err(guarded_by(url, page).await);
+        }
         Ok(mut page) if is_html(&page) => {
             gates::on_page(&String::from_utf8_lossy(&read(&mut page, PEEK).await))
         }
@@ -224,15 +247,35 @@ pub(crate) fn gated_page(url: &str, gate: Option<gates::PageGate>) -> ResolveErr
 /// with), or AWS WAF's (202 `x-amzn-waf-action: challenge`, 405
 /// `x-amzn-waf-action: captcha`): a person's browser usually passes either
 /// by itself, and the solver attempts both before that.
-pub(super) fn challenged(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
-    headers
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Cloudflare,
+    WafChallenge,
+    WafCaptcha,
+    Conflicting,
+}
+
+fn check(status: u16, headers: &reqwest::header::HeaderMap) -> Option<Check> {
+    if status == 429 {
+        return None;
+    }
+    let cf = headers
         .get("cf-mitigated")
-        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"challenge"))
-        || (matches!(status, 202 | 405)
-            && headers.get("x-amzn-waf-action").is_some_and(|v| {
-                v.as_bytes().eq_ignore_ascii_case(b"challenge")
-                    || v.as_bytes().eq_ignore_ascii_case(b"captcha")
-            }))
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"challenge"));
+    let waf = headers.get("x-amzn-waf-action").and_then(|v| match status {
+        202 if v.as_bytes().eq_ignore_ascii_case(b"challenge") => Some(Check::WafChallenge),
+        405 if v.as_bytes().eq_ignore_ascii_case(b"captcha") => Some(Check::WafCaptcha),
+        _ => None,
+    });
+    match (cf, waf) {
+        (true, Some(_)) => Some(Check::Conflicting),
+        (true, None) => Some(Check::Cloudflare),
+        (false, action) => action,
+    }
+}
+
+pub(super) fn challenged(status: u16, headers: &reqwest::header::HeaderMap) -> bool {
+    check(status, headers).is_some()
 }
 
 /// What a page behind a browser check needs: a browser, which the desktop
@@ -246,18 +289,40 @@ fn answered_at(r: &reqwest::Response) -> url::Url {
 }
 
 pub(super) async fn guarded_by(url: &str, r: reqwest::Response) -> ResolveError {
+    if let Err(wait) = super::wait_429(&r, "", 90) {
+        return wait;
+    }
     ResolveError::NeedsUser(Need::Check, check_reason(url, r).await)
 }
 
 async fn check_reason(url: &str, mut r: reqwest::Response) -> String {
     // The headers name the shield for free, before the body is read.
     let headers = r.headers().clone();
+    let provider = check(r.status().as_u16(), &headers);
+    match provider {
+        Some(Check::WafChallenge) => {
+            return format!("{} is behind an AWS WAF browser challenge", host_of(url));
+        }
+        Some(Check::WafCaptcha) => return format!("{} requires an AWS WAF CAPTCHA", host_of(url)),
+        Some(Check::Conflicting) => {
+            return format!(
+                "{} returned conflicting browser check headers",
+                host_of(url)
+            );
+        }
+        _ => {}
+    }
     let page = tokio::time::timeout(std::time::Duration::from_secs(1), read(&mut r, PEEK))
         .await
         .unwrap_or_default();
     let page = String::from_utf8_lossy(&page);
-    if let Some(shield) = shield_name(&headers, &page) {
+    if provider.is_none()
+        && let Some(shield) = shield_name(&headers, &page)
+    {
         return format!("{} is behind a browser check ({shield})", host_of(url));
+    }
+    if provider.is_none() {
+        return format!("{} is behind a browser check", host_of(url));
     }
     let kind = challenge_kind(&page)
         .map(|k| format!(", {k}"))
@@ -302,15 +367,36 @@ static SOLVE_SLOTS: LazyLock<tokio::sync::Semaphore> =
 #[cfg(any(feature = "cf-solver", test))]
 async fn run_worker<T: Send + 'static>(
     slots: &'static tokio::sync::Semaphore,
-    work: impl FnOnce() -> T + Send + 'static,
+    work: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> T + Send + 'static,
 ) -> Option<T> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let _stop = super::StopOnDrop(cancel.clone());
+    let queued = std::time::Instant::now();
     let slot = slots.acquire().await.ok()?;
+    let acquired = std::time::Instant::now();
     tokio::task::spawn_blocking(move || {
         let _slot = slot;
-        work()
+        if cancel.load(Ordering::Relaxed) {
+            return None;
+        }
+        let started = std::time::Instant::now();
+        let value = work(cancel.clone());
+        tracing::debug!(
+            queue_ms = acquired.duration_since(queued).as_millis(),
+            dispatch_ms = started.duration_since(acquired).as_millis(),
+            work_ms = started.elapsed().as_millis(),
+            cancelled = cancel.load(Ordering::Relaxed),
+            "solver worker exited"
+        );
+        Some(value)
     })
     .await
     .ok()
+    .flatten()
 }
 
 #[tokio::test]
@@ -325,10 +411,12 @@ async fn cancelled_callers_leave_capacity_with_their_workers() {
         let gate = gate.clone();
         let started = started.clone();
         let finished = finished.clone();
-        callers.push(tokio::spawn(run_worker(&SLOTS, move || {
+        callers.push(tokio::spawn(run_worker(&SLOTS, move |cancel| {
             started.send(()).unwrap();
             gate.wait();
-            finished.send(()).unwrap();
+            finished
+                .send(cancel.load(std::sync::atomic::Ordering::Relaxed))
+                .unwrap();
         })));
     }
     for _ in 0..4 {
@@ -343,7 +431,7 @@ async fn cancelled_callers_leave_capacity_with_their_workers() {
     let available = SLOTS.available_permits();
     gate.wait();
     for _ in 0..4 {
-        done.recv().await.unwrap();
+        assert!(done.recv().await.unwrap());
     }
     let all = tokio::time::timeout(std::time::Duration::from_secs(5), SLOTS.acquire_many(4))
         .await
@@ -352,18 +440,64 @@ async fn cancelled_callers_leave_capacity_with_their_workers() {
     assert_eq!(available, 0);
     assert!(running.try_recv().is_err());
     drop(all);
-    assert_eq!(run_worker(&SLOTS, || 42).await, Some(42));
+    assert_eq!(run_worker(&SLOTS, |_| 42).await, Some(42));
 }
 
-/// The machine's last turn before a person's: the challenge solver, a
-/// headless browser's worth of JavaScript in the process (the vendored
-/// `cf-solver`). What it collects past a site's check is its cookies and
-/// the user agent it used; the caller hands them to the route as a browser
-/// pass hands them over. `None` on any failure — a solve that errors or
-/// leaves the page challenged or blocked is a dead end here, and the
-/// caller's escalation takes the page on.
+/// Keep credentials out of diagnostics. Only a separate resource fetch
+/// can confirm a successful resolution.
+struct Attempt {
+    status: SolverStatus,
+    candidate: Option<(Vec<String>, String)>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SolverStatus {
+    #[cfg(not(feature = "cf-solver"))]
+    Unavailable,
+    #[cfg(feature = "cf-solver")]
+    WorkerFailed,
+    #[cfg(feature = "cf-solver")]
+    Verdict(research_cf::Verdict),
+    #[cfg(feature = "cf-solver")]
+    Error(SolverError),
+}
+
 #[cfg(feature = "cf-solver")]
-async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)> {
+#[derive(Debug, PartialEq, Eq)]
+enum SolverError {
+    Target,
+    Country,
+    Proxy,
+    Machine,
+    Document,
+    Unsolved,
+    HeapExhausted,
+    NetworkStalled,
+    Stalled,
+    Cancelled,
+}
+
+#[cfg(feature = "cf-solver")]
+impl From<research_cf::Error> for SolverError {
+    fn from(error: research_cf::Error) -> Self {
+        use research_cf::Error;
+        match error {
+            Error::Target(_) => Self::Target,
+            Error::Country(_) => Self::Country,
+            Error::Proxy(_) => Self::Proxy,
+            Error::Machine(_) => Self::Machine,
+            Error::Document(_) => Self::Document,
+            Error::Unsolved { .. } => Self::Unsolved,
+            Error::HeapExhausted { .. } => Self::HeapExhausted,
+            Error::NetworkStalled { .. } => Self::NetworkStalled,
+            Error::Stalled { .. } => Self::Stalled,
+            Error::Cancelled { .. } => Self::Cancelled,
+        }
+    }
+}
+
+#[cfg(feature = "cf-solver")]
+async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Attempt {
     // Where the solver sends its own requests: the stand-in's in stand-in
     // mode, else the real site — the URL as it is, for an address or a
     // non-HTTP scheme.
@@ -371,8 +505,9 @@ async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)
     let proxy = cx.http.proxy.clone();
     // The solver blocks, running V8 on a thread of its own: off the
     // runtime's threads, as any blocking work goes.
-    let solved = run_worker(&SOLVE_SLOTS, move || {
+    let result = run_worker(&SOLVE_SLOTS, move |cancel| {
         let mut options = research_cf::Options::new(target)
+            .with_cancel(cancel)
             .with_wait(std::time::Duration::from_secs(SOLVE_WAIT_SECONDS))
             .with_stall_limit(std::time::Duration::from_secs(5));
         if let Some(proxy) = proxy {
@@ -380,23 +515,37 @@ async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Option<(Vec<String>, String)
         }
         research_cf::solve(&options)
     })
-    .await?
-    .ok()?;
-    if !solved.cleared {
-        return None;
+    .await;
+    match result {
+        None => Attempt {
+            status: SolverStatus::WorkerFailed,
+            candidate: None,
+        },
+        Some(Err(e)) => Attempt {
+            status: SolverStatus::Error(e.into()),
+            candidate: None,
+        },
+        Some(Ok(solved)) => Attempt {
+            status: SolverStatus::Verdict(solved.verdict),
+            candidate: solved.cleared.then(|| {
+                let cookies = solved
+                    .clearance
+                    .cookies
+                    .iter()
+                    .map(|(name, value)| format!("{name}={value}"))
+                    .collect();
+                (cookies, solved.clearance.user_agent)
+            }),
+        },
     }
-    let cookies = solved
-        .clearance
-        .cookies
-        .iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect();
-    Some((cookies, solved.clearance.user_agent))
 }
 
 #[cfg(not(feature = "cf-solver"))]
-async fn solve_challenge(_cx: &Cx<'_>, _url: &str) -> Option<(Vec<String>, String)> {
-    None
+async fn solve_challenge(_cx: &Cx<'_>, _url: &str) -> Attempt {
+    Attempt {
+        status: SolverStatus::Unavailable,
+        candidate: None,
+    }
 }
 
 static CHALLENGE_KIND: LazyLock<Regex> =
@@ -450,6 +599,11 @@ pub(super) async fn probe(cx: &Cx<'_>, url: &str) -> Option<Probed> {
         .send()
         .await
         .ok()?;
+    if challenged(r.status().as_u16(), r.headers())
+        || matches!(r.status().as_u16(), 202 | 204 | 429)
+    {
+        return None;
+    }
     if !is_html(&r) {
         return file_probed(&r);
     }
@@ -472,6 +626,9 @@ fn file_probed_headers(
     final_url: &str,
     headers: &reqwest::header::HeaderMap,
 ) -> Option<Probed> {
+    if matches!(status, 202 | 204 | 429) || challenged(status, headers) {
+        return None;
+    }
     let name = disposition_name(headers).or_else(|| {
         (200..300)
             .contains(&status)
@@ -562,9 +719,11 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
         if let Some(imp) = super::impersonate::get_follow(cx.http.proxy.as_deref(), url, PAGE).await
             && !challenged(imp.status, &imp.headers)
         {
-            cx.http.gates_on_handshake(url);
             if imp.status == 429 {
                 return Look::Unknown;
+            }
+            if matches!(imp.status, 200 | 206) {
+                cx.http.gates_on_handshake(url);
             }
             if matches!(imp.status, 404 | 410) {
                 return Look::Gone(format!("{}: HTTP {}", host_of(url), imp.status));
@@ -605,6 +764,10 @@ pub(super) async fn look(cx: &Cx<'_>, url: &str) -> Look {
             .is_none_or(|(_, total)| total.is_none_or(|total| total > page.len() as u64));
     if more {
         match peek(false).await {
+            Ok(whole) if whole.status().as_u16() == 429 => return Look::Unknown,
+            Ok(whole) if challenged(whole.status().as_u16(), whole.headers()) => {
+                return Look::Guarded(check_reason(url, whole).await);
+            }
             Ok(whole) if is_html(&whole) => {
                 r = whole;
                 page = read(&mut r, PAGE).await;
@@ -655,6 +818,7 @@ pub(super) async fn page(
 ) -> Result<(Option<String>, Vec<String>, Option<String>), ResolveError> {
     let mut r = cx.http.client.get(url).send().await?;
     let status = r.status().as_u16();
+    super::wait_429(&r, "", 90)?;
     let base = answered_at(&r);
     // A shortener can redirect straight to a known container or host.
     // Keep that URL even if its own page is a gate, so its resolver (and
@@ -664,9 +828,6 @@ pub(super) async fn page(
         && (base.path().len() > 1 || base.query().is_some())
     {
         return Ok((None, vec![base.to_string()], None));
-    }
-    if status == 429 {
-        rate_limited(&r)?;
     }
     if challenged(status, r.headers()) {
         return Err(guarded_by(url, r).await);
@@ -1343,10 +1504,23 @@ mod challenge_tests {
             (403, vec![("cf-mitigated", "block")], false),
             (202, vec![("x-amzn-waf-action", "challenge")], true),
             (405, vec![("x-amzn-waf-action", "Captcha")], true),
+            (429, vec![("cf-mitigated", "challenge")], false),
+            (202, vec![("x-amzn-waf-action", "captcha")], false),
+            (405, vec![("x-amzn-waf-action", "challenge")], false),
             (202, vec![("x-amzn-waf-action", "allow")], false),
             (200, vec![("x-amzn-waf-action", "challenge")], false),
             (200, vec![], false),
         ];
+        assert_eq!(
+            super::check(
+                202,
+                &headers(&[
+                    ("cf-mitigated", "challenge"),
+                    ("x-amzn-waf-action", "challenge")
+                ])
+            ),
+            Some(super::Check::Conflicting)
+        );
         for (status, pairs, want) in cases {
             assert_eq!(
                 challenged(status, &headers(&pairs)),

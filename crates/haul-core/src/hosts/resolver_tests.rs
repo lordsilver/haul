@@ -2414,3 +2414,93 @@ async fn generic_clears_an_aws_waf_check_with_the_solver() {
         (Some("seam.bin"), Some(4096))
     );
 }
+
+#[tokio::test]
+async fn provider_responses_keep_their_meaning_across_adapters() {
+    let app = Router::new()
+        .route(
+            "/paced.bin",
+            get(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [
+                        ("cf-mitigated", "challenge"),
+                        ("retry-after", "73"),
+                        ("content-disposition", "attachment; filename=example.bin"),
+                    ],
+                    "busy",
+                )
+            }),
+        )
+        .route(
+            "/captcha",
+            get(|| async {
+                (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    [("x-amzn-waf-action", "captcha")],
+                    "",
+                )
+            }),
+        )
+        .route(
+            "/challenge",
+            get(|| async {
+                (
+                    StatusCode::ACCEPTED,
+                    [("x-amzn-waf-action", "challenge")],
+                    "",
+                )
+            }),
+        )
+        .route(
+            "/job.bin",
+            get(|| async { (StatusCode::ACCEPTED, "queued") }),
+        )
+        .route("/empty.bin", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/peek",
+            get(|| async {
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "45")],
+                    "busy",
+                )
+            })
+            .head(|| async { [("content-type", "text/html")] }),
+        );
+    let base = serve(app).await;
+    let cfg = config(&base);
+    let (http, tokens) = (http(), Tokens::default());
+    let cx = context(&http, &cfg, &tokens);
+    let paced = format!("{base}/paced.bin");
+    assert!(matches!(
+        generic::resolve(&cx, &paced).await,
+        Err(ResolveError::Wait { seconds: 73, .. })
+    ));
+    assert!(matches!(
+        generic::page(&cx, &paced).await,
+        Err(ResolveError::Wait { seconds: 73, .. })
+    ));
+    assert!(matches!(generic::look(&cx, &paced).await, Look::Unknown));
+    assert!(generic::probe(&cx, &paced).await.is_none());
+    assert!(matches!(
+        generic::resolve(&cx, &format!("{base}/peek")).await,
+        Err(ResolveError::Wait { seconds: 45, .. })
+    ));
+    for path in ["captcha", "challenge"] {
+        let url = format!("{base}/{path}");
+        assert!(
+            matches!(generic::page(&cx,&url).await,Err(ResolveError::NeedsUser(Need::Check,message)) if message.contains("AWS WAF") && !message.contains("Cloudflare"))
+        );
+        assert!(generic::probe(&cx, &url).await.is_none());
+    }
+    for path in ["job.bin", "empty.bin"] {
+        let url = format!("{base}/{path}");
+        assert!(matches!(
+            generic::resolve(&cx, &url).await,
+            Err(ResolveError::Network(_))
+        ));
+        assert!(generic::probe(&cx, &url).await.is_none());
+        assert!(matches!(generic::look(&cx, &url).await, Look::Unknown));
+    }
+}

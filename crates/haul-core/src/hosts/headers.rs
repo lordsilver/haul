@@ -139,7 +139,7 @@ pub(crate) fn retry_after(headers: &HeaderMap, default: u64) -> u64 {
 /// Parse a browser-observed Retry-After with the same cap as HTTP requests.
 pub fn page_retry_after(raw: Option<&str>, default: u64) -> u64 {
     raw.and_then(|v| v.trim().parse::<u64>().ok())
-        .or_else(|| raw.and_then(http_date_seconds))
+        .or_else(|| raw.and_then(|v| http_date_seconds(v, std::time::SystemTime::now())))
         .unwrap_or(default)
         .min(MAX_RETRY_AFTER)
 }
@@ -148,10 +148,10 @@ pub fn page_retry_after(raw: Option<&str>, default: u64) -> u64 {
 /// already past: a past date asks for no wait, and the caller falls back.
 /// Only the IMF-fixdate form (`Wed, 21 Oct 2015 07:28:00 GMT`) is read — the
 /// form `Retry-After` dates take; the obsolete RFC 850/asctime forms are not.
-fn http_date_seconds(raw: &str) -> Option<u64> {
+fn http_date_seconds(raw: &str, now: std::time::SystemTime) -> Option<u64> {
     let at = parse_http_date(raw.trim())?;
-    let now = std::time::SystemTime::now();
-    Some(at.duration_since(now).ok()?.as_secs())
+    let wait = at.duration_since(now).ok()?;
+    Some(wait.as_secs() + u64::from(wait.subsec_nanos() != 0))
 }
 
 /// Parses an IMF-fixdate into a `SystemTime`, by calendar arithmetic (days
@@ -352,6 +352,31 @@ pub(super) async fn api_json<T: serde::de::DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::parse_http_date;
+
+    #[test]
+    fn retry_after_preserves_zero_caps_delays_and_rounds_dates_up() {
+        use std::time::Duration;
+        let date = "Wed, 21 Oct 2015 07:28:00 GMT";
+        let at = super::parse_http_date(date).unwrap();
+        assert_eq!(
+            super::http_date_seconds(date, at - Duration::from_millis(1001)),
+            Some(2)
+        );
+        assert_eq!(super::http_date_seconds(date, at), Some(0));
+        assert_eq!(
+            super::http_date_seconds(date, at + Duration::from_secs(1)),
+            None
+        );
+        for (raw, want) in [
+            ("0", 0),
+            (" 42 ", 42),
+            ("90000", 86400),
+            ("bogus", 90),
+            ("-1", 90),
+        ] {
+            assert_eq!(super::page_retry_after(Some(raw), 90), want);
+        }
+    }
 
     #[test]
     fn parse_http_date_validates_calendar_days_and_ascii() {

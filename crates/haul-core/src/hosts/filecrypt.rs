@@ -682,16 +682,21 @@ pub(super) async fn unwrap(cx: &Cx<'_>, url: &str) -> Result<Unwrapped, ResolveE
                 "filecrypt.cc asks for a proof of work SHA-1 cannot give; open the page",
             )
         })?;
-    let found = {
+    let (_one_at_a_time, found) = {
         let challenge = challenge_hex.to_string();
         let stop = Arc::new(AtomicBool::new(false));
         // Dropping this resolve (the download paused or removed) stops the
         // search as well; the host decides how long it may be.
         let _stop = StopOnDrop(stop.clone());
         // CPU work with no await in it: keep it off the reactor.
-        tokio::task::spawn_blocking(move || work(&challenge, difficulty, &stop))
-            .await
-            .map_err(|e| ResolveError::failed(e.to_string()))?
+        // Keep the site lock through physical worker exit on cancellation,
+        // and return it for the rest of the session on normal completion.
+        let (guard, result) = tokio::task::spawn_blocking(move || {
+            (_one_at_a_time, work(&challenge, difficulty, &stop))
+        })
+        .await
+        .map_err(|e| ResolveError::failed(e.to_string()))?;
+        (guard, result)
     };
     let Some(found) = found else {
         return Err(ResolveError::failed("the proof of work was stopped"));
