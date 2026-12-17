@@ -2,6 +2,7 @@
 //! passes, and what became of one, whether it handed back a link or a
 //! folder's files, listed links, said its file is gone, or wants a person.
 
+use std::sync::{Arc, Mutex};
 use std::{
     collections::BTreeMap,
     sync::atomic::Ordering,
@@ -13,6 +14,95 @@ use crate::{
     hosts::{self, Entry},
     item::{Fate, Item, Mirror, PageTurn, Status, Trouble},
 };
+
+#[derive(Default)]
+struct BrowserListing {
+    links: indexmap::IndexSet<String>,
+    shown: Option<hosts::Unwrapped>,
+}
+
+/// One browser operation. Cloned callbacks share identity and observed links.
+#[derive(Clone)]
+pub struct PageRun {
+    id: String,
+    page: String,
+    owner: Arc<()>,
+    listing: Arc<Mutex<BrowserListing>>,
+}
+
+impl PageRun {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn page(&self) -> &str {
+        &self.page
+    }
+}
+
+impl Engine {
+    /// Start a replacement only if the requested page is still selected.
+    pub fn begin_page(&self, id: &str, page: &str) -> Option<PageRun> {
+        let mut st = self.lock();
+        if self.page_for_locked(&st, id).as_deref() != Some(page) {
+            return None;
+        }
+        let owner = Arc::new(());
+        st.items.get_mut(id)?.browser_run = Arc::downgrade(&owner);
+        Some(PageRun {
+            id: id.into(),
+            page: page.into(),
+            owner,
+            listing: Default::default(),
+        })
+    }
+
+    fn owns_page(&self, st: &State, run: &PageRun) -> bool {
+        st.items
+            .get(run.id())
+            .is_some_and(|it| it.browser_run.ptr_eq(&Arc::downgrade(&run.owner)))
+            && self.page_for_locked(st, run.id()).as_deref() == Some(run.page())
+    }
+
+    // A listing wins over a late terminal result. Further listing batches
+    // can still contribute new links while this operation owns the row.
+    fn awaiting_result(&self, st: &State, run: &PageRun) -> bool {
+        if !self.owns_page(st, run) {
+            return false;
+        }
+        let listing = crate::lock::held(&run.listing);
+        listing.links.is_empty() && listing.shown.is_none()
+    }
+
+    pub fn page_current(&self, run: &PageRun) -> bool {
+        self.awaiting_result(&self.lock(), run)
+    }
+
+    fn accept_listing(
+        &self,
+        mut st: std::sync::MutexGuard<'_, State>,
+        run: &PageRun,
+        found: hosts::Unwrapped,
+        redirect: bool,
+    ) {
+        let (id, page) = (run.id(), run.page());
+        let started = st
+            .items
+            .get(id)
+            .is_some_and(|it| !it.wrapper && !it.unstarted && it.status != Status::Paused);
+        let event = super::listing(id, page, &found);
+        let probe = self.unwrapped(&mut st, id, page, found);
+        if redirect {
+            self.fold_redirect(&mut st, id, page, started);
+        }
+        drop(st);
+        crate::debug::emit("listing", event);
+        self.settle_parts();
+        self.spawn_probes(probe);
+        if redirect {
+            self.0.wake.notify_one();
+        }
+    }
+}
 
 /// How long a file waits before its host's page is passed again, after the
 /// page could not hand out its link.
@@ -686,17 +776,13 @@ impl Engine {
     /// waiting for a pass are read by Haul again, as before the site put the
     /// check in front of them. Called within the async runtime: a wrapper's
     /// unwrapping starts as a task.
-    pub fn page_cleared(
-        &self,
-        id: &str,
-        expected: &str,
-        cookies: &[String],
-        user_agent: Option<&str>,
-    ) {
+    pub fn page_cleared(&self, run: &PageRun, cookies: &[String], user_agent: Option<&str>) {
         let mut st = self.lock();
-        let Some(page) = self.page_for_locked(&st, id).filter(|p| p == expected) else {
+        if !self.awaiting_result(&st, run) {
             return;
-        };
+        }
+        let (id, page) = (run.id(), run.page.clone());
+        st.items.get_mut(id).unwrap().browser_run = Default::default();
         let site = hosts::site_of(&page);
         self.http_for(&hosts::host_of(&page), &st)
             .add_clearance(&page, cookies, user_agent);
@@ -753,20 +839,16 @@ impl Engine {
     /// row stays as it is.
     pub fn page_listed(
         &self,
-        id: &str,
+        run: &PageRun,
         links: &[String],
         shown: &[String],
         downloads: &[String],
         title: Option<&str>,
     ) -> usize {
-        let Some(page) = self.page_for(id) else {
-            return 0;
-        };
-        if !self.page_lists(id, &page) {
-            return 0;
-        }
-        let mut known = hosts::listed_links(&links.join("\n"), &page, downloads);
-        for link in hosts::pasted_links(shown, &page) {
+        let (id, page) = (run.id(), run.page());
+
+        let mut known = hosts::listed_links(&links.join("\n"), page, downloads);
+        for link in hosts::pasted_links(shown, page) {
             if !known.contains(&link) {
                 known.push(link);
             }
@@ -774,10 +856,25 @@ impl Engine {
         if known.is_empty() {
             return 0;
         }
-        let count = known.len();
+        let st = self.lock();
+        if !self.owns_page(&st, run) || !self.page_lists_locked(&st, id, page) {
+            return 0;
+        }
+        let mut listing = crate::lock::held(&run.listing);
+        let links = &mut listing.links;
+        let before = links.len();
+        links.extend(known);
+        let count = links.len() - before;
+        if count == 0 {
+            return 0;
+        }
+        let known = links.iter().cloned().collect();
+        drop(listing);
         tracing::info!(item = %id, "{page} links {count} files and wrappers, in its window");
-        let title = title.and_then(hosts::short_title);
-        self.take_unwrapped(id, &page, hosts::listed(title, known));
+        let title = title
+            .and_then(hosts::short_title)
+            .or_else(|| st.items.get(id)?.title.clone());
+        self.accept_listing(st, run, hosts::listed(title, known), false);
         count
     }
 
@@ -790,11 +887,9 @@ impl Engine {
     /// file's page. Returns false when the row is gone or `to` holds only
     /// the row's own page. Called within the async runtime: the links'
     /// lookups start as tasks.
-    pub fn page_led_to(&self, id: &str, to: &[String]) -> bool {
-        let Some(page) = self.page_for(id) else {
-            return false;
-        };
-        let own = hosts::wrapper_key(&page);
+    pub fn page_led_to(&self, run: &PageRun, to: &[String]) -> bool {
+        let (id, page) = (run.id(), run.page());
+        let own = hosts::wrapper_key(page);
         let links: Vec<String> = to
             .iter()
             .filter(|l| hosts::wrapper_key(l) != own)
@@ -804,15 +899,11 @@ impl Engine {
             return false;
         }
         tracing::info!(item = %id, "{page} leads to {}", links.join(", "));
-        // Whether the person had started the row: a row still waiting to
-        // be started is only walked to learn what it is.
-        let started = self
-            .lock()
-            .items
-            .get(id)
-            .is_some_and(|it| !it.wrapper && !it.unstarted && it.status != Status::Paused);
-        self.take_unwrapped(id, &page, hosts::listed(None, links));
-        self.fold_redirect(id, &page, started);
+        let st = self.lock();
+        if !self.awaiting_result(&st, run) {
+            return false;
+        }
+        self.accept_listing(st, run, hosts::listed(None, links), true);
         true
     }
 
@@ -824,8 +915,7 @@ impl Engine {
     /// shown for a link that held nothing. A file it led to goes on as the
     /// row did: queued when the person had `started` it. A row that led
     /// only to what the list holds already just goes, as a duplicate does.
-    fn fold_redirect(&self, id: &str, page: &str, started: bool) {
-        let mut st = self.lock();
+    fn fold_redirect(&self, st: &mut State, id: &str, page: &str, started: bool) {
         let Some(row) = st.items.get(id) else {
             return;
         };
@@ -864,9 +954,7 @@ impl Engine {
         if !linked {
             st.hosts.shift_remove(&host);
         }
-        self.touch(&mut st);
-        drop(st);
-        self.0.wake.notify_one();
+        self.touch(st);
     }
 
     /// Whether the links page `url` shows may stand in for row `id`
@@ -876,7 +964,9 @@ impl Engine {
     /// links it shows besides (its ads, its other files): a part of an
     /// archive stays that part, and so does a link whose path names a file.
     pub fn page_lists(&self, id: &str, url: &str) -> bool {
-        let st = self.lock();
+        self.page_lists_locked(&self.lock(), id, url)
+    }
+    fn page_lists_locked(&self, st: &State, id: &str, url: &str) -> bool {
         let Some(it) = st.items.get(id) else {
             return false;
         };
@@ -893,16 +983,24 @@ impl Engine {
     /// when Haul reads the page itself ([`hosts::shown`]). Returns how many
     /// files it took; with none the row stays as it is. Called within the
     /// async runtime: the files' lookups start as tasks.
-    pub fn page_shown(&self, id: &str, html: &str) -> usize {
-        let Some(page) = self.page_for(id) else {
-            return 0;
-        };
-        let Some(found) = hosts::shown(&page, html) else {
+    pub fn page_shown(&self, run: &PageRun, html: &str) -> usize {
+        let (id, page) = (run.id(), run.page());
+        let Some(found) = hosts::shown(page, html) else {
             return 0;
         };
         let count = found.files.len();
         tracing::info!(item = %id, "{page} shows {count} files, in its window");
-        self.take_unwrapped(id, &page, found);
+        let st = self.lock();
+        if !self.owns_page(&st, run) {
+            return 0;
+        }
+        let mut listing = crate::lock::held(&run.listing);
+        if listing.shown.as_ref() == Some(&found) {
+            return 0;
+        }
+        listing.shown = Some(found.clone());
+        drop(listing);
+        self.accept_listing(st, run, found, false);
         count
     }
 

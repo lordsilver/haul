@@ -152,7 +152,7 @@ async fn a_container_page_the_browser_shows_unpacks() {
     engine.add_text("https://filecrypt.cc/Container/abc.html", "");
     let s = wrapper_settled(&engine, "captcha").await;
     let id = s.wrappers[0].id.clone();
-    assert_eq!(engine.page_shown(&id, FC_GATE), 0);
+    assert_eq!(engine.page_shown(&browser_run(&engine, &id), FC_GATE), 0);
     assert_eq!(engine.snapshot().wrappers[0].status, "captcha");
 
     let host = t.ip.trim_start_matches("http://");
@@ -163,7 +163,7 @@ async fn a_container_page_the_browser_shows_unpacks() {
             format!("http://{host}/files/two.bin"),
         ],
     );
-    assert_eq!(engine.page_shown(&id, &shown), 2);
+    assert_eq!(engine.page_shown(&browser_run(&engine, &id), &shown), 2);
     let s = wrapper_settled(&engine, "done").await;
     assert_eq!(s.wrappers[0].title.as_deref(), Some("Example.Set"));
     assert_eq!(s.wrappers[0].found, Some(Found { files: 2, links: 2 }));

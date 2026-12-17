@@ -176,7 +176,7 @@ impl Browser {
         if !browsers.is_empty() {
             return self.pass_in(browsers, id, url);
         }
-        self.open(id, url, None, true)?;
+        let run = self.open(id, url, None, true)?;
         let app = self.app.clone();
         let host = hosts::host_of(url);
         let wait = SHOW_AFTER + hosts::page_takes(url);
@@ -184,6 +184,9 @@ impl Browser {
         let (engine, id) = (self.engine.clone(), id.to_string());
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(wait).await;
+            if !engine.page_current(&run) {
+                return;
+            }
             if let Some(window) = app.get_webview_window(&label) {
                 if hosts::site_of(&page) == "gofile.io" {
                     if off_screen(&window) {
@@ -226,6 +229,9 @@ impl Browser {
         let host = hosts::host_of(url);
         let site = hosts::site_of(url);
         let proxy = self.bridge_for(&host)?;
+        let Some(run) = self.engine.begin_page(id, url) else {
+            return Ok(());
+        };
         let handle = chromium::Handle::default();
         passes(&self.passes).insert(
             id.to_string(),
@@ -282,7 +288,7 @@ impl Browser {
             let take = |s: &chromium::Shown| {
                 entry.current()
                     && !handle.stop.load(std::sync::atomic::Ordering::Relaxed)
-                    && engine.page_listed(&id, &s.links, &s.text, &s.downloads, s.title.as_deref())
+                    && engine.page_listed(&run, &s.links, &s.text, &s.downloads, s.title.as_deref())
                         > 0
             };
             let names: Vec<&'static str> = browsers.iter().map(|b| b.name).collect();
@@ -351,7 +357,10 @@ impl Browser {
                 }
                 break outcome;
             };
-            if !entry.current() || abandoned.load(std::sync::atomic::Ordering::Relaxed) {
+            if !engine.page_current(&run)
+                || !entry.current()
+                || abandoned.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 return;
             }
             if handle.stop.load(std::sync::atomic::Ordering::Relaxed)
@@ -367,10 +376,10 @@ impl Browser {
                         referer: Some(url.clone()),
                         agent,
                     };
-                    tell_engine(&app, &engine, &id, &url, said);
+                    tell_engine(&app, &engine, &run, said);
                 }
                 Ended::Page(chromium::Outcome::Gone(reason)) => {
-                    tell_engine(&app, &engine, &id, &url, PageSaid::Gone(reason));
+                    tell_engine(&app, &engine, &run, PageSaid::Gone(reason));
                 }
                 Ended::Page(chromium::Outcome::Failed(reason)) => engine.page_failed(&id, &reason),
                 Ended::Page(chromium::Outcome::Incomplete(end)) => {
@@ -387,24 +396,18 @@ impl Browser {
                     engine.page_later(&id, &url, end.reason(), None)
                 }
                 Ended::Page(chromium::Outcome::Later { reason, seconds }) => {
-                    tell_engine(
-                        &app,
-                        &engine,
-                        &id,
-                        &url,
-                        PageSaid::Later { reason, seconds },
-                    );
+                    tell_engine(&app, &engine, &run, PageSaid::Later { reason, seconds });
                 }
                 Ended::Page(chromium::Outcome::Cleared { cookies, agent }) => {
                     tracing::info!(item = %id, "{host} let the browser past its check: Haul reads {url} itself");
-                    engine.page_cleared(&id, &url, &cookies, agent.as_deref());
+                    engine.page_cleared(&run, &cookies, agent.as_deref());
                 }
                 Ended::Page(chromium::Outcome::Listed) => {
                     tracing::info!("took the links {url} shows");
                 }
                 Ended::Page(chromium::Outcome::LedTo(to)) => {
-                    let took = engine.page_led_to(&id, &to);
-                    if !took {
+                    let took = engine.page_led_to(&run, &to);
+                    if !took && engine.page_current(&run) {
                         tracing::info!(item = %id, "{url} led back to itself");
                         engine.page_failed(&id, &format!("{host}'s page led back to itself"));
                     }
@@ -508,7 +511,7 @@ impl Browser {
         url: &str,
         user_agent: Option<String>,
         quiet: bool,
-    ) -> Result<(), String> {
+    ) -> Result<haul_core::engine::PageRun, String> {
         let label = format!("browse-{id}");
         // The engine knows the page by its link; the window goes to its
         // stand-in in stand-in mode, and keeps to that.
@@ -541,11 +544,15 @@ impl Browser {
             app: self.app.clone(),
             engine: self.engine.clone(),
             id: id.to_string(),
-            page: url.to_string(),
+            run: self
+                .engine
+                .begin_page(id, url)
+                .ok_or("page changed before opening")?,
             label: label.clone(),
             user_agent,
             stay: stay.clone(),
         };
+        let run = capture.run.clone();
         let on_download = capture.clone();
         let on_handoff = capture.clone();
         let on_navigation = stay.clone();
@@ -671,7 +678,7 @@ impl Browser {
                 pass_ended.notify_one();
             }
         });
-        Ok(())
+        Ok(run)
     }
 }
 
@@ -875,7 +882,7 @@ impl Desktop for Browser {
             let _ = window.set_focus();
             return Ok(());
         }
-        self.open(id, url, user_agent, false)
+        self.open(id, url, user_agent, false).map(|_| ())
     }
 
     fn pick_folder(&self, start: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -925,7 +932,16 @@ enum PageSaid {
 
 /// Tells the engine what page `url` of row `id` said. Answers whether the
 /// row has what it waited for, so its page can go.
-fn tell_engine(app: &AppHandle, engine: &Engine, id: &str, url: &str, said: PageSaid) -> bool {
+fn tell_engine(
+    app: &AppHandle,
+    engine: &Engine,
+    run: &haul_core::engine::PageRun,
+    said: PageSaid,
+) -> bool {
+    if !engine.page_current(run) {
+        return false;
+    }
+    let (id, url) = (run.id(), run.page());
     match said {
         PageSaid::Files {
             files,
@@ -938,15 +954,16 @@ fn tell_engine(app: &AppHandle, engine: &Engine, id: &str, url: &str, said: Page
             // caller's thread is outside of.
             if let Some(html) = &shown {
                 let shown_count = if tokio::runtime::Handle::try_current().is_ok() {
-                    engine.page_shown(id, html)
+                    engine.page_shown(run, html)
                 } else {
-                    tauri::async_runtime::block_on(async { engine.page_shown(id, html) })
+                    tauri::async_runtime::block_on(async { engine.page_shown(run, html) })
                 };
                 if shown_count > 0 {
                     return true;
                 }
             }
-            hand_over(app, engine, id, files, referer.as_deref(), agent.as_deref())
+            engine.page_current(run)
+                && hand_over(app, engine, id, files, referer.as_deref(), agent.as_deref())
         }
         PageSaid::Gone(reason) => {
             engine.page_gone(id, &reason);
@@ -1231,7 +1248,7 @@ struct Capture {
     engine: Engine,
     id: String,
     /// The page the window was opened on.
-    page: String,
+    run: haul_core::engine::PageRun,
     label: String,
     user_agent: Option<String>,
     stay: Arc<Mutex<Stay>>,
@@ -1297,7 +1314,7 @@ impl Capture {
         tauri::async_runtime::spawn(async move {
             let s = shown;
             if this.engine.page_listed(
-                &this.id,
+                &this.run,
                 &s.links,
                 &s.text,
                 &s.downloads,
@@ -1315,14 +1332,14 @@ impl Capture {
     /// The page says its file is gone: the mirror failed, and the window
     /// closes without asking anyone.
     fn gone(&self, reason: &str) {
-        tell_engine(
+        if tell_engine(
             &self.app,
             &self.engine,
-            &self.id,
-            &self.page,
+            &self.run,
             PageSaid::Gone(reason.to_string()),
-        );
-        self.close_soon();
+        ) {
+            self.close_soon();
+        }
     }
 
     /// The page could not hand out its link this time: it is tried again
@@ -1332,8 +1349,9 @@ impl Capture {
             reason: reason.to_string(),
             seconds,
         };
-        tell_engine(&self.app, &self.engine, &self.id, &self.page, said);
-        self.close_soon();
+        if tell_engine(&self.app, &self.engine, &self.run, said) {
+            self.close_soon();
+        }
     }
 
     /// Closes the window, not from inside the webview's own event.
@@ -1357,6 +1375,9 @@ impl Capture {
         }
         // Reading cookies needs the main thread, which is running this handler.
         std::thread::spawn(move || {
+            if !this.engine.page_current(&this.run) {
+                return;
+            }
             let window = this.app.get_webview_window(&this.label);
             let page = window.as_ref().and_then(|w| w.url().ok());
             let cookie = |link: &Url| -> Option<String> {
@@ -1384,7 +1405,7 @@ impl Capture {
                 referer: page.as_ref().map(Url::to_string),
                 agent: this.user_agent.clone(),
             };
-            if tell_engine(&this.app, &this.engine, &this.id, &this.page, said)
+            if tell_engine(&this.app, &this.engine, &this.run, said)
                 && let Some(window) = window
             {
                 let _ = window.close();

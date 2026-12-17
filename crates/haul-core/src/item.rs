@@ -291,6 +291,9 @@ pub(crate) struct Item {
     /// a person during this round, so other passable mirrors still get a turn.
     #[serde(skip)]
     pub page_tried: BTreeSet<String>,
+    /// Identity of the browser currently serving this row.
+    #[serde(skip)]
+    pub browser_run: std::sync::Weak<()>,
     /// Pages that already had their short retry this round.
     #[serde(skip)]
     pub incomplete_pages: BTreeSet<String>,

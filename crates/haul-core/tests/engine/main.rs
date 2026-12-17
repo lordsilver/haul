@@ -27,6 +27,12 @@ mod settings;
 mod throttling;
 mod wrappers;
 
+fn browser_run(engine: &Engine, id: &str) -> haul_core::engine::PageRun {
+    engine
+        .begin_page(id, &engine.page_for(id).unwrap())
+        .unwrap()
+}
+
 #[tokio::test]
 async fn a_saved_row_without_links_is_dropped() {
     let t = Setup::new().await;

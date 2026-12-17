@@ -18,7 +18,13 @@ async fn a_shared_captcha_script_allows_a_browser_listing_without_a_second_probe
     assert_eq!(t.server.requests("/blog/shared-script").len(), 1);
     let links = ["https://pixeldrain.com/u/postone".into()];
     assert_eq!(
-        engine.page_listed(&s.items[0].id, &links, &[], &[], None),
+        engine.page_listed(
+            &browser_run(&engine, &s.items[0].id),
+            &links,
+            &[],
+            &[],
+            None
+        ),
         1
     );
     let s = wait_for(&engine, "the listed file", |s| {
@@ -47,10 +53,29 @@ async fn a_loading_section_waits_for_the_complete_browser_listing() {
         "https://pixeldrain.com/u/postone".into(),
         "https://pixeldrain.com/u/posttwo".into(),
     ];
+    let id = &s.items[0].id;
+    let earlier = browser_run(&engine, id);
+    let current = browser_run(&engine, id);
+    assert!(!engine.page_current(&earlier));
+    assert_eq!(engine.page_listed(&earlier, &links, &[], &[], None), 0);
+    assert!(!engine.page_led_to(&earlier, &links));
+    assert!(engine.snapshot().wrappers.is_empty());
     assert_eq!(
-        engine.page_listed(&s.items[0].id, &links, &[], &[], None),
-        2
+        engine.page_listed(&current, &links[..1], &[], &[], Some("Example")),
+        1
     );
+    assert!(!engine.page_current(&current));
+    assert!(!engine.page_led_to(&current, &links));
+    let callback = current.clone();
+    assert_eq!(
+        engine.page_listed(&callback, &links[..1], &[], &[], None),
+        0
+    );
+    assert_eq!(
+        engine.page_listed(&callback, &links[1..], &[], &[], None),
+        1
+    );
+    assert_eq!(engine.page_listed(&current, &links, &[], &[], None), 0);
     wait_for(&engine, "both parts to appear", |s| s.items.len() == 2).await;
 }
 
@@ -329,7 +354,13 @@ async fn a_guarded_page_takes_the_links_its_window_shows() {
     );
     // Nothing known yet (the check itself, the site's menu): the row stays.
     assert_eq!(
-        engine.page_listed(&id, &[format!("{}/blog/other", t.ip)], &[], &[], None),
+        engine.page_listed(
+            &browser_run(&engine, &id),
+            &[format!("{}/blog/other", t.ip)],
+            &[],
+            &[],
+            None
+        ),
         0
     );
     let shown = [
@@ -339,7 +370,13 @@ async fn a_guarded_page_takes_the_links_its_window_shows() {
         "https://pixeldrain.com/u/posttwo".to_string(),
     ];
     assert_eq!(
-        engine.page_listed(&id, &shown, &[], &[], Some("Example R")),
+        engine.page_listed(
+            &browser_run(&engine, &id),
+            &shown,
+            &[],
+            &[],
+            Some("Example R")
+        ),
         2
     );
     let s = wait_for(&engine, "the page's files, named", |s| {
@@ -367,7 +404,7 @@ async fn a_page_that_led_elsewhere_gives_way_to_what_it_led_to() {
         "https://pixeldrain.com/u/postone".to_string(),
         "https://pixeldrain.com/u/posttwo".to_string(),
     ];
-    assert!(engine.page_led_to(&id, &led));
+    assert!(engine.page_led_to(&browser_run(&engine, &id), &led));
     let s = wait_for(&engine, "the files it led to, named", |s| {
         s.items.len() == 2 && s.items.iter().all(|i| i.name.ends_with(".bin"))
     })
@@ -382,7 +419,7 @@ async fn a_page_that_led_elsewhere_gives_way_to_what_it_led_to() {
         assert_ne!(i.status.as_str(), "paused", "started, as the link was");
     }
     // Led only to its own address, nothing is taken.
-    assert!(!engine.page_led_to(&s.items[0].id, &[]));
+    assert!(!engine.page_led_to(&browser_run(&engine, &s.items[0].id), &[]));
 }
 
 /// A page that led only to links the list holds already just goes, as a
@@ -408,7 +445,10 @@ async fn a_page_that_led_to_what_the_list_holds_goes() {
         .unwrap()
         .id
         .clone();
-    assert!(engine.page_led_to(&id, &["https://pixeldrain.com/u/postone".to_string()]));
+    assert!(engine.page_led_to(
+        &browser_run(&engine, &id),
+        &["https://pixeldrain.com/u/postone".to_string()]
+    ));
     let s = engine.snapshot();
     assert_eq!(s.items.len(), 1, "the file, once");
     assert!(s.items[0].id != id && s.items[0].also_from.is_empty());
@@ -596,7 +636,10 @@ async fn a_downloads_host_page_never_turns_it_into_a_list() {
     assert!(hosts::may_list_links(&unknown));
     assert!(!engine.page_lists(&id, &unknown));
     let shown = ["https://pixeldrain.com/u/adone".to_string()];
-    assert_eq!(engine.page_listed(&id, &shown, &[], &[], None), 0);
+    assert_eq!(
+        engine.page_listed(&browser_run(&engine, &id), &shown, &[], &[], None),
+        0
+    );
     let s = engine.snapshot();
     assert_eq!(s.items.len(), 1);
     assert_eq!(s.items[0].name, name, "still the file");

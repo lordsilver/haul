@@ -52,7 +52,7 @@ mod unpack;
 mod views;
 
 pub use friction::{Ask, Friction};
-pub use pages::Pasted;
+pub use pages::{PageRun, Pasted};
 pub use passes::{ActivePass, Browsing, PassPlan};
 pub use reconnect::ReconnectView;
 pub use services::ServicesView;
@@ -2849,8 +2849,13 @@ impl Engine {
     /// stays where it is, as a pasted one does, so a mirror two wrappers share
     /// downloads nothing twice; another wrapper listed on the page gets a
     /// wrapper row of its own. Returns the new rows to probe.
-    fn unwrapped(&self, id: &str, url: &str, found: hosts::Unwrapped) -> Vec<String> {
-        let mut st = self.lock();
+    fn unwrapped(
+        &self,
+        st: &mut State,
+        id: &str,
+        url: &str,
+        found: hosts::Unwrapped,
+    ) -> Vec<String> {
         let mut probe = Vec::new();
         let Some(row) = st.items.get(id) else {
             return probe;
@@ -2870,13 +2875,13 @@ impl Engine {
             .flat_map(|(k, i)| i.mirrors.iter().map(move |m| (m.url.clone(), k.clone())))
             .collect();
         owner.insert(url.to_string(), id.to_string());
-        let mut wrappers = wrapper_keys(&st);
+        let mut wrappers = wrapper_keys(st);
         wrappers.insert(hosts::wrapper_key(url));
         let mut seen = Found::default();
         let mut found_hosts: Vec<String> = Vec::new();
         let mut after = id.to_string();
         let cfg = self.cfg();
-        let by_part = rename_sibling_parts(&mut st, id, &found);
+        let by_part = rename_sibling_parts(st, id, &found);
         let listing = if found.listing.is_empty() {
             hosts::listing_of(&found.files)
         } else {
@@ -2940,12 +2945,7 @@ impl Engine {
             };
             if !nested {
                 seen.files += 1;
-                join_listed(
-                    &mut st,
-                    &owner,
-                    id,
-                    std::iter::once(&e.url).chain(&e.mirrors),
-                );
+                join_listed(st, &owner, id, std::iter::once(&e.url).chain(&e.mirrors));
             }
             let mut urls = new_links(&mut owner, "", std::iter::once(e.url).chain(e.mirrors));
             // The hosts the user prefers first, in their order: the row shows
@@ -2977,7 +2977,7 @@ impl Engine {
                 .items
                 .get_index_of(&after)
                 .map_or(st.items.len(), |i| i + 1);
-            let holder = match self.insert_row(&mut st, at, it) {
+            let holder = match self.insert_row(st, at, it) {
                 Some((new_id, _)) => {
                     after.clone_from(&new_id);
                     if unprobed {
@@ -3011,11 +3011,11 @@ impl Engine {
         // A wrapper or a paste served its page: the Hosts view counts these as
         // it does a host's files.
         st.host(&hosts::host_of(url)).ok += 1;
-        mark_unwrapped(&mut st, id, url, seen, found_hosts, found.title);
+        mark_unwrapped(st, id, url, seen, found_hosts, found.title);
         if let Some(row) = st.items.get_mut(id) {
             row.listing = listing;
         }
-        self.touch(&mut st);
+        self.touch(st);
         probe
     }
 
@@ -3038,7 +3038,7 @@ impl Engine {
     /// its new rows up.
     fn take_unwrapped(&self, id: &str, url: &str, found: hosts::Unwrapped) {
         crate::debug::emit("listing", listing(id, url, &found));
-        let probe = self.unwrapped(id, url, found);
+        let probe = self.unwrapped(&mut self.lock(), id, url, found);
         self.settle_parts();
         self.spawn_probes(probe);
     }
@@ -3282,6 +3282,7 @@ impl Engine {
             friction::clicked(st, id);
         }
         let it = st.items.get_mut(id)?;
+        it.browser_run = Default::default();
         match action {
             ItemAction::Pause => {
                 it.status = Status::Paused;
@@ -3692,6 +3693,7 @@ impl Engine {
                 && !it.running()
             {
                 tracing::info!(item = %w, "read again by the person");
+                it.browser_run = Default::default();
                 it.status = Status::Queued;
                 it.probed = false;
                 it.unread = false;

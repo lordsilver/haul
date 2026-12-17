@@ -835,11 +835,13 @@ async fn a_clearance_lets_haul_read_the_sites_waiting_containers() {
         .unwrap()
         .id
         .clone();
-    engine.page_cleared(&id, always, &["sid=stale".into()], None);
+    assert!(engine.begin_page(&id, always).is_none());
+    let stale = engine.begin_page(&id, once).unwrap();
+    let current = engine.begin_page(&id, once).unwrap();
+    engine.page_cleared(&stale, &["sid=stale".into()], None);
     assert!(engine.takes_clearance(once) && engine.takes_clearance(always));
     engine.page_cleared(
-        &id,
-        once,
+        &current,
         &["cf_clearance=ok; Path=/".to_string()],
         Some("Browser/1.0"),
     );
@@ -881,8 +883,7 @@ async fn a_site_whose_clearance_does_not_hold_is_read_in_the_browser() {
     engine.add_text(first, "");
     let s = wrapper_settled(&engine, "passing").await;
     engine.page_cleared(
-        &s.wrappers[0].id,
-        first,
+        &engine.begin_page(&s.wrappers[0].id, first).unwrap(),
         &["cf_clearance=ok; Path=/".to_string()],
         Some("Browser/1.0"),
     );
@@ -951,7 +952,11 @@ async fn a_container_behind_another_gate_is_passed_in_the_browser() {
     // What the browser then shows unpacks it, as for any page handed over.
     let host = t.ip.trim_start_matches("http://");
     let shown = fc_solved_with("Example.Set", &[format!("http://{host}/files/one.bin")]);
-    assert_eq!(engine.page_shown(&s.wrappers[0].id, &shown), 1);
+    let stale = browser_run(&engine, &s.wrappers[0].id);
+    let active = browser_run(&engine, &s.wrappers[0].id);
+    assert_eq!(engine.page_shown(&stale, &shown), 0);
+    assert_eq!(engine.page_shown(&active, &shown), 1);
+    assert_eq!(engine.page_shown(&active, &shown), 0);
     wrapper_settled(&engine, "done").await;
 }
 
