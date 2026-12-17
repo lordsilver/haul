@@ -1079,6 +1079,7 @@ struct State {
     releases: HashMap<String, (Instant, bool)>,
     /// How fast each host is asked about files before any download.
     budgets: budget::Budgets,
+    filecrypt: budget::Filecrypt,
     /// The person was told this run that Haul's browser failed.
     browser_told: bool,
     /// What was found wrong with the list and logged ([`audit`]).
@@ -1124,6 +1125,7 @@ impl State {
             held_by_check: HashMap::new(),
             releases: HashMap::new(),
             budgets: budget::Budgets::default(),
+            filecrypt: Default::default(),
             browser_told: false,
             tried: passes::Tried::new(),
             pass_queue: passes::Queue::default(),
@@ -2208,6 +2210,14 @@ impl Engine {
                 && !it.tentative
             {
                 it.set_error(msg, Trouble::Needs(need));
+                // A lookup has no download attempt to register this gate.
+                // Let the browser inspect the anonymous mirror while paused.
+                if let Some(page) = url.as_deref()
+                    && it.source.is_some()
+                    && it.mirrors.iter().any(|m| m.as_str() == page)
+                {
+                    st.note_check(page, need, false);
+                }
             }
         }
         // A page that lists links is a wrapper of them: its links join the
@@ -2494,25 +2504,76 @@ impl Engine {
         tokio::spawn(self.clone().probe(id));
     }
 
+    /// Recheck after the existing budget sleep. Other reads may have
+    /// established a refusal while this task was waiting for its turn.
+    async fn container_turn(&self, id: &str, url: &str) -> bool {
+        let mut waited = false;
+        loop {
+            let delay = {
+                let mut st = self.lock();
+                let now = Instant::now();
+                if !st.items.contains_key(id) {
+                    return false;
+                }
+                if let Some(until) = st.filecrypt.held(url, now) {
+                    waited = true;
+                    until
+                        .saturating_duration_since(now)
+                        .min(Duration::from_secs(2))
+                } else {
+                    st.filecrypt.claim(url, now);
+                    if !waited {
+                        return true;
+                    }
+                    waited = false;
+                    st.budgets.of("filecrypt.cc", now).take(now)
+                }
+            };
+            if !self.idle(delay).await {
+                return false;
+            }
+        }
+    }
+
     /// Unwraps `url` once its site's pace allows it.
     async fn unwrap_at_pace(
         &self,
+        page: &str,
         cx: &hosts::Cx<'_>,
         url: &str,
-    ) -> Result<hosts::Unwrapped, ResolveError> {
+    ) -> Result<Option<hosts::Unwrapped>, ResolveError> {
         let host = hosts::host_of(url);
         let now = Instant::now();
         let wait = self.lock().budgets.of(&host, now).take(now);
         tokio::time::sleep(wait).await;
+        if host == "filecrypt.cc" {
+            let mut st = self.lock();
+            let now = Instant::now();
+            if st.filecrypt.held(page, now).is_some() {
+                return Ok(None);
+            }
+            st.filecrypt.claim(page, now);
+        }
         let found = hosts::unwrap(cx, url).await;
         self.note_pace(&host, &found);
-        found
+        found.map(Some)
     }
 
     /// What a site's answer says of the pace it is asked at.
     fn note_pace(&self, host: &str, found: &Result<hosts::Unwrapped, ResolveError>) {
         let now = Instant::now();
         let mut st = self.lock();
+        if host == "filecrypt.cc" {
+            match found {
+                Err(ResolveError::Wait { seconds, message }) if message.contains("429") => {
+                    st.filecrypt.limited(now, *seconds)
+                }
+                Err(ResolveError::Failed(reason)) if reason.contains("answered Not Found") => {
+                    st.filecrypt.missing(now)
+                }
+                _ => {}
+            }
+        }
         let budget = st.budgets.of(host, now);
         match found {
             Err(ResolveError::Wait { .. }) => budget.limited(now),
@@ -2574,6 +2635,9 @@ impl Engine {
             held
         };
         let started = Instant::now();
+        if !held && url.host.as_ref() == "filecrypt.cc" && !self.container_turn(&id, &url).await {
+            return;
+        }
         let found = if held {
             Ok(Err(ResolveError::NeedsUser(
                 hosts::Need::Check,
@@ -2929,6 +2993,7 @@ impl Engine {
         let Some(row) = st.items.get(id) else {
             return probe;
         };
+        st.filecrypt.listed(url);
         let package = row.package.clone();
         // The one given with the link, else the one the page gives.
         let password = row

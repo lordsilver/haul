@@ -12,6 +12,30 @@ use crate::{hosts, parts::PartName};
 /// What is wrong with the list, as row and words.
 pub(super) fn findings(st: &State) -> Vec<(String, String)> {
     let mut out = Vec::new();
+    for row in st.items.values() {
+        use crate::item::Status;
+        // A dead copy held only for the archive summary is hidden by the view.
+        if !row.wrapper
+            && row.status == Status::Paused
+            && !row.unstarted
+            && row.done == 0
+            && !row.tentative
+            && !row.mirrors.is_empty()
+            && row.mirrors.iter().all(|m| row.gone.contains(m.as_str()))
+        {
+            out.push((row.id.clone(), "paused with every link gone".into()));
+        }
+        if row.status == Status::Captcha
+            && row.page_wants_person()
+            && row.manual_urls.is_empty()
+            && row.page_puzzles.is_empty()
+        {
+            out.push((
+                row.id.clone(),
+                "asks for a person without a page to open".into(),
+            ));
+        }
+    }
     // Per wrapper: the names its files go by, and its rows with none.
     let mut named: HashMap<&str, HashMap<String, u64>> = HashMap::new();
     let mut nameless: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -202,6 +226,29 @@ mod tests {
         let mut st = list(&[(&["https://one.example/a1"], Some("example.rar"))]);
         st.items.values_mut().last().unwrap().hand_backs = 1000;
         assert!(said(&st).contains("opened 1000 times"));
+    }
+
+    #[test]
+    fn dead_rows_and_empty_requests_for_help_are_visible_in_reports() {
+        use crate::item::{PageTurn, Status};
+        let url = "https://one.example/abc123";
+        let mut st = list(&[(&[url], Some("archive.rar"))]);
+        let row = st.items.values_mut().last().unwrap();
+        row.status = Status::Paused;
+        row.unstarted = false;
+        row.gone.insert(url.into());
+        assert!(said(&st).contains("every link gone"));
+        let row = st.items.values_mut().last().unwrap();
+        row.status = Status::Captcha;
+        row.page = PageTurn::WithPerson;
+        assert!(said(&st).contains("without a page"));
+        st.items
+            .values_mut()
+            .last()
+            .unwrap()
+            .manual_urls
+            .insert(url.into());
+        assert!(said(&st).is_empty());
     }
 
     /// Looks over a saved queue, as one from a report:

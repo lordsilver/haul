@@ -211,11 +211,13 @@ impl Engine {
                     let body = pre.as_ref().and_then(|p| p.body.as_deref());
                     let unwrapping = async {
                         match body {
-                            Some(body) => hosts::unwrap_body(&cx, source, body).await,
-                            None => self.unwrap_at_pace(&cx, source).await,
+                            Some(body) => hosts::unwrap_body(&cx, source, body).await.map(Some),
+                            None => self.unwrap_at_pace(url, &cx, source).await,
                         }
                     };
-                    let found = or_cancel(cancel, unwrapping).await??;
+                    let Some(found) = or_cancel(cancel, unwrapping).await?? else {
+                        return Ok(Outcome::Deferred);
+                    };
                     self.take_unwrapped(id, source, found);
                     return Ok(Outcome::Unwrapped);
                 }

@@ -719,6 +719,17 @@ fn file_probed(r: &reqwest::Response) -> Option<Probed> {
     file_probed_headers(r.status().as_u16(), r.url().as_str(), r.headers())
 }
 
+/// A single complete archive name on a checked file page. Ambiguous
+/// titles cannot identify a part, regardless of the order in its container.
+pub fn browser_part_name(title: &str) -> Option<String> {
+    let name = short_title(title)?;
+    if FILE_IN_TITLE.find_iter(title).count() != 1 || name.contains("://") {
+        return None;
+    }
+    crate::parts::PartName::parse(&name)?;
+    Some(name)
+}
+
 /// The file a page's title names (`Download Archive.part1.rar - Host`).
 pub(super) fn named_in_title(page: &str) -> Option<String> {
     OG_TITLE
@@ -895,24 +906,40 @@ fn removed_on(url: &str, page: &str) -> Option<String> {
         Regex::new(r"(?is)<(?:title|h[1-3])\b[^>]*>(.*?)</(?:title|h[1-3])>").unwrap()
     });
     static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<[^>]*>").unwrap());
+    SAYS.captures_iter(page).find_map(|said| {
+        let said = TAG.replace_all(&said[1], " ");
+        let said = super::decode_entities(&said);
+        removed_heading(url, &said)
+    })
+}
+
+/// Only the original site, before the first press, can speak for this link.
+pub fn walk_removed(start: &str, address: &str, presses: u32, headings: &[&str]) -> Option<String> {
+    let url = url::Url::parse(address).ok()?;
+    if presses != 0
+        || !matches!(url.scheme(), "http" | "https")
+        || super::site_of(start) != super::site_of(address)
+    {
+        return None;
+    }
+    removed_at(&url).or_else(|| headings.iter().find_map(|s| removed_heading(address, s)))
+}
+
+fn removed_heading(url: &str, said: &str) -> Option<String> {
     static REMOVED: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?i)^(?:error:? )?(?:sorry, )?(?:the |this |your )?(?:requested )?file (?:was |is |has been |could not be )?(?:not found|found|deleted|removed|no longer available|does not exist)[.!]?$",
         )
         .unwrap()
     });
-    SAYS.captures_iter(page).find_map(|said| {
-        let said = TAG.replace_all(&said[1], " ");
-        let said = super::decode_entities(&said);
-        let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
-        // A title may name the site too ("File Not Found - Host").
-        let said = short_title(&said).unwrap_or(said);
-        // "File found" says the opposite; only "could not be found" is in it.
-        let found = said.to_lowercase();
-        let found = found.contains("found") && !found.contains("not ");
-        (REMOVED.is_match(&said) && !found)
-            .then(|| format!("{}: {}", host_of(url), said.trim_end_matches(['.', '!'])))
-    })
+    let said = said.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A title may name the site too ("File Not Found - Host").
+    let said = short_title(&said).unwrap_or(said);
+    // "File found" says the opposite; only "could not be found" is in it.
+    let found = said.to_lowercase();
+    let found = found.contains("found") && !found.contains("not ");
+    (REMOVED.is_match(&said) && !found)
+        .then(|| format!("{}: {}", host_of(url), said.trim_end_matches(['.', '!'])))
 }
 
 /// The most of a page read for its links.
@@ -1384,6 +1411,24 @@ mod tests {
     }
 
     #[test]
+    fn walk_removal_requires_the_original_site_before_input() {
+        let home = "https://site.example/start";
+        let heading = &["File Not Found"];
+        assert!(walk_removed(home, home, 0, heading).is_some());
+        assert!(walk_removed(home, home, 1, heading).is_none());
+        assert!(walk_removed(home, "https://ads.example/", 0, heading).is_none());
+        assert!(
+            walk_removed(
+                home,
+                "https://site.example/error?e=File+was+removed",
+                0,
+                &[]
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
     fn a_hosts_error_address_says_the_file_is_gone() {
         let said = |url: &str| removed_at(&url::Url::parse(url).unwrap());
         assert_eq!(
@@ -1408,6 +1453,16 @@ mod tests {
             Some("Archive.part1.rar")
         );
         assert_eq!(named("Example.Notes.2026.Final | Blog"), None);
+    }
+
+    #[test]
+    fn browser_titles_cannot_join_two_parts_or_drop_the_set_prefix() {
+        assert_eq!(
+            browser_part_name("Download Example Set.part2.rar - Host").as_deref(),
+            Some("Example Set.part2.rar")
+        );
+        assert!(browser_part_name("Example.part1.rar | Example.part2.rar").is_none());
+        assert!(browser_part_name("Example.part1.rar.bak").is_none());
     }
 
     #[test]

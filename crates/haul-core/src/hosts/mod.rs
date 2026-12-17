@@ -47,10 +47,11 @@ use sites::Site;
 pub(crate) use stand_in::asked as stand_in_asked;
 pub use stand_in::{reach, real, set_stand_in, stand_in};
 
-pub(crate) use generic::{gate_message, gated_page};
 pub use generic::{
-    is_paste, is_paste_host, is_shortener_host, keep_shown_text, pasted_links, short_title,
+    browser_part_name, is_paste, is_paste_host, is_shortener_host, keep_shown_text, pasted_links,
+    short_title, walk_removed,
 };
+pub(crate) use generic::{gate_message, gated_page};
 pub use gofile::{PageAnswer, page_answer};
 pub use headers::page_retry_after;
 pub(crate) use onefichier::look_batch as check_onefichier;

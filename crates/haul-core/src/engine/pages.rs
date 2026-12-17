@@ -47,6 +47,9 @@ pub struct PageRun {
 }
 
 impl PageRun {
+    pub fn is_lookup(&self) -> bool {
+        self.lookup
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -115,6 +118,19 @@ impl Engine {
         }
         let id = run.id();
         st.items.get_mut(id)?.browser_run = Default::default();
+        if hosts::host_of(run.page()) == "filecrypt.cc" {
+            match result {
+                PageResult::Failed(reason) if reason.contains("answered Not Found") => {
+                    st.filecrypt.missing(Instant::now())
+                }
+                PageResult::Later(reason, Some(seconds))
+                    if reason.starts_with("filecrypt.cc: 429") =>
+                {
+                    st.filecrypt.limited(Instant::now(), seconds)
+                }
+                _ => {}
+            }
+        }
         Some(match result {
             PageResult::Gone(why) | PageResult::Failed(why) => {
                 self.page_ended(st, run, why, matches!(result, PageResult::Gone(_)));
@@ -744,6 +760,21 @@ impl Engine {
         }
         if let Some(wait) = said {
             let host = hosts::host_of(page);
+            // Container passes run even while downloads are paused. Moving
+            // these rows to the transfer queue would strand them there.
+            if host == "filecrypt.cc"
+                && !run.lookup
+                && st.items.get(id).is_some_and(|it| it.wrapper)
+            {
+                st.filecrypt.cool(now + wait);
+                st.tried
+                    .retain(|(row, passed, _)| !(row == id && passed == page));
+                if let Some(it) = st.items.get_mut(id) {
+                    it.set_error(reason, Trouble::Other);
+                }
+                self.publish(st);
+                return;
+            }
             // The way out the page's pass took, and the next one's.
             if let Some(&exit) = self.exits_for(&host, &st).first() {
                 st.lane(&host, exit).asked_to_wait(now + wait);
@@ -771,8 +802,9 @@ impl Engine {
     /// the address its pass goes out from, the first of the host's, as
     /// [`Engine::proxy_for`] gives it.
     pub(super) fn pass_held_until(&self, st: &State, url: &str, now: Instant) -> Option<Instant> {
-        self.pass_lane(st, url)?
-            .cooldown
+        st.filecrypt
+            .held(url, now)
+            .or_else(|| self.pass_lane(st, url)?.cooldown)
             .filter(|until| now < *until)
     }
 
@@ -796,6 +828,9 @@ impl Engine {
         now: Instant,
     ) -> Option<Instant> {
         let until = self.pass_held_until(st, url, now)?;
+        if st.filecrypt.held(url, now).is_some() {
+            return Some(until);
+        }
         let slowing = self.pass_lane(st, url).is_some_and(|l| l.slowing);
         (!slowing || self.has_another_way(st, it, url, now)).then_some(until)
     }
@@ -1196,6 +1231,11 @@ impl Engine {
             return Err("not an http(s) link".into());
         }
 
+        if let Some(page) = page
+            && body.as_ref().is_some_and(|body| !body.is_empty())
+        {
+            st.filecrypt.listed(page);
+        }
         let handed_for = self.handed_for(&st, id, page, url);
         let it = st.items.get_mut(id).ok_or("no such item")?;
         if it.status == Status::Done {

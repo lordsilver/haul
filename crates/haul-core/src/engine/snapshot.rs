@@ -667,33 +667,50 @@ impl Engine {
             .items
             .values()
             .filter(|it| it.wrapper)
-            .map(|it| WrapperView {
-                id: it.id.clone(),
-                url: it
-                    .mirrors
-                    .first()
-                    .map(|m| m.url.clone())
-                    .unwrap_or_default(),
-                host: it
-                    .mirrors
-                    .first()
-                    .map(|m| m.host.to_string())
-                    .unwrap_or_default(),
-                title: it.title.clone(),
-                package: it.package.clone(),
-                status: wrapper_state(it, passing(it)),
-                source: it.source.clone(),
-                lists_nothing: it.trouble == Trouble::ListsNothing,
-                gone: all_gone(it),
-                error: it.error.clone(),
-                wait: wait(it),
-                retry_in: retry_in(it),
-                open_urls: open_urls(it),
-                open_hosts: open_hosts(it),
-                found: it.found,
-                hosts: it.found_hosts.clone(),
-                queue: queue(it),
-                unread: it.unread,
+            .map(|it| {
+                let mut view = WrapperView {
+                    id: it.id.clone(),
+                    url: it
+                        .mirrors
+                        .first()
+                        .map(|m| m.url.clone())
+                        .unwrap_or_default(),
+                    host: it
+                        .mirrors
+                        .first()
+                        .map(|m| m.host.to_string())
+                        .unwrap_or_default(),
+                    title: it.title.clone(),
+                    package: it.package.clone(),
+                    status: wrapper_state(it, passing(it)),
+                    source: it.source.clone(),
+                    lists_nothing: it.trouble == Trouble::ListsNothing,
+                    gone: all_gone(it),
+                    error: it.error.clone(),
+                    wait: wait(it),
+                    retry_in: retry_in(it),
+                    open_urls: open_urls(it),
+                    open_hosts: open_hosts(it),
+                    found: it.found,
+                    hosts: it.found_hosts.clone(),
+                    queue: queue(it),
+                    unread: it.unread,
+                };
+                if !it.page_wants_person()
+                    && matches!(
+                        it.status,
+                        Status::Captcha | Status::Queued | Status::Waiting
+                    )
+                    && let Some(until) = st.filecrypt.held(&view.url, now)
+                {
+                    view.status = WrapperState::Waiting;
+                    if !view.error.contains("429") {
+                        view.error =
+                            "Filecrypt is temporarily limiting requests from this address.".into();
+                    }
+                    view.wait = view.wait.max(until.duration_since(now).as_secs().max(1));
+                }
+                view
             })
             .collect();
         let unpacked = self.unpack_progress();
@@ -1347,6 +1364,172 @@ fn being_read(it: &Item) -> bool {
 mod tests {
     use super::*;
     use crate::{Config, Options};
+
+    #[tokio::test]
+    async fn guarded_anonymous_parts_are_matched_by_name_in_reverse_order() {
+        use crate::engine::Browsing;
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::start(Options {
+            data_dir: dir.path().join("data"),
+            download_dir: Some(dir.path().join("dl")),
+            config: Some(Config::default()),
+            recycle_bin: Some(dir.path().join("bin")),
+        })
+        .await
+        .unwrap();
+        engine.set_paused(true);
+        engine.set_pages_pass(true);
+        let idle = Browsing {
+            out_of_sight: &[],
+            with_person: &|_| false,
+            has_page: &|_| false,
+        };
+        let mut probes = vec![];
+        {
+            let mut st = engine.lock();
+            let mut root = Item::new(["https://site.example/release"], None, String::new());
+            root.wrapper = true;
+            root.status = Status::Done;
+            let source = root.id.clone();
+            st.items.insert(source.clone(), root);
+            for part in 1..=2 {
+                let name = format!("Example.part{part}.rar");
+                for (page, label) in [
+                    (format!("https://files.example/{name}"), Some(name)),
+                    (format!("https://other.example/abc{part}"), None),
+                ] {
+                    let mut row = Item::new([page], label, String::new());
+                    row.source = Some(source.clone());
+                    row.unstarted = true;
+                    row.status = Status::Paused;
+                    row.probed = row.name.is_some();
+                    if !row.probed {
+                        probes.push((row.id.clone(), row.mirrors[0].clone()));
+                    }
+                    st.items.insert(row.id.clone(), row);
+                }
+            }
+        }
+        for (id, page) in probes {
+            let now = Instant::now();
+            engine
+                .finish_probe(
+                    id,
+                    Some(page),
+                    crate::hosts::Look::Guarded("Check".into()),
+                    now,
+                    now,
+                )
+                .await;
+        }
+        for _ in 0..2 {
+            let (id, page) = engine.plan_passes(&idle).start.unwrap();
+            let run = engine.begin_page(&id, &page).unwrap();
+            assert!(run.is_lookup());
+            let part = if page.ends_with('1') { 2 } else { 1 };
+            let file = crate::hosts::Entry {
+                url: page,
+                name: Some(format!("Example.part{part}.rar")),
+                ..Default::default()
+            };
+            assert!(engine.page_files(&run, vec![file]).unwrap());
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while engine.snapshot().items.len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        for row in engine.snapshot().items {
+            let other = if row.name == "Example.part1.rar" {
+                "abc2"
+            } else {
+                "abc1"
+            };
+            assert!(
+                engine.lock().items[&row.id]
+                    .mirrors
+                    .iter()
+                    .any(|url| url.ends_with(other))
+            );
+            assert_eq!(row.done, 0);
+        }
+        assert!(engine.plan_passes(&idle).start.is_none());
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_filecrypt_refusal_defers_the_other_browser_passes() {
+        use crate::engine::{Browsing, PageResult};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::start(Options {
+            data_dir: dir.path().join("data"),
+            download_dir: Some(dir.path().join("dl")),
+            config: Some(Config::default()),
+            recycle_bin: Some(dir.path().join("bin")),
+        })
+        .await
+        .unwrap();
+        engine.set_paused(true);
+        engine.set_pages_pass(true);
+        let idle = Browsing {
+            out_of_sight: &[],
+            with_person: &|_| false,
+            has_page: &|_| false,
+        };
+        {
+            let mut st = engine.lock();
+            for key in ["AAAAAAAA", "BBBBBBBB", "CCCCCCCC"] {
+                let page = format!("https://filecrypt.cc/Container/{key}.html");
+                let mut row = Item::new([page.clone()], None, String::new());
+                row.wrapper = true;
+                row.status = Status::Captcha;
+                row.manual_urls.insert(page.clone());
+                st.guarded.insert(page);
+                st.items.insert(row.id.clone(), row);
+            }
+        }
+        let (id, url) = engine.plan_passes(&idle).start.unwrap();
+        let run = engine.begin_page(&id, &url).unwrap();
+        engine
+            .finish_page(&run, PageResult::Later("CutCaptcha HTTP 429", Some(60)))
+            .unwrap();
+        let held = engine.plan_passes(&idle);
+        assert!(held.start.is_none());
+        assert!(held.recheck_after.is_some());
+        assert!(
+            engine
+                .snapshot()
+                .wrappers
+                .iter()
+                .all(|w| w.status == WrapperState::Waiting && w.wait > 0)
+        );
+        engine.lock().filecrypt = Default::default();
+        let (id, url) = engine.plan_passes(&idle).start.unwrap();
+        let run = engine.begin_page(&id, &url).unwrap();
+        engine
+            .lock()
+            .filecrypt
+            .limited(Instant::now() - std::time::Duration::from_secs(91), 90);
+        engine
+            .finish_page(&run, PageResult::Failed("filecrypt.cc: answered Not Found"))
+            .unwrap();
+        let plan = engine.plan_passes(&idle);
+        assert!(plan.start.is_none());
+        assert!(plan.recheck_after.is_some());
+        assert!(
+            engine
+                .snapshot()
+                .wrappers
+                .iter()
+                .filter(|w| w.id != id)
+                .all(|w| w.status == WrapperState::Waiting && w.wait > 0)
+        );
+        engine.lock().filecrypt.listed(&url);
+        assert!(engine.plan_passes(&idle).start.is_some());
+        engine.shutdown().await;
+    }
 
     #[tokio::test]
     async fn progress_tick_shares_rev_computes_archives_hosts_left_and_scales() {

@@ -314,7 +314,7 @@ impl Browser {
             let keep_to_site = !hosts::page_passes(&url);
             // A page Haul reads itself, once the browser is past the check
             // in front of its site.
-            let hand_clearance = engine.takes_clearance(&url);
+            let hand_clearance = !run.is_lookup() && engine.takes_clearance(&url);
 
             let mut force_offscreen = false;
             let outcome = loop {
@@ -331,6 +331,7 @@ impl Browser {
                         scripts: scripts_ref,
                         show_after,
                         handle: handle.clone(),
+                        lookup: run.is_lookup(),
                         take_links,
                         // A page that lists links has shown all it will once it
                         // settles past its checks; a walk tells by itself.
@@ -378,6 +379,14 @@ impl Browser {
                         agent,
                     };
                     tell_engine(&app, &engine, &run, said);
+                }
+                Ended::Page(chromium::Outcome::Named(name)) => {
+                    let entry = hosts::Entry {
+                        url: url.clone(),
+                        name: Some(name),
+                        ..Default::default()
+                    };
+                    let _ = engine.page_files(&run, vec![entry]);
                 }
                 Ended::Page(chromium::Outcome::Gone(reason)) => {
                     tell_engine(&app, &engine, &run, PageSaid::Gone(reason));
@@ -1020,7 +1029,10 @@ fn tell_expired(
         crate::notify_waiting(
             app,
             std::slice::from_ref(&run.id().to_string()),
-            &format!("{host} did not finish loading"),
+            &match ended {
+                chromium::Outcome::Incomplete(end) => format!("{host}: {}", end.reason()),
+                _ => format!("{host} did not finish loading"),
+            },
             "Open the page in Haul to continue.",
         );
     }

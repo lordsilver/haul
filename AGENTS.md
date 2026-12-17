@@ -10,6 +10,10 @@ Before introducing a restriction, explain exactly what would be blocked and why,
 
 Descriptions of current implementation behavior are not permanent prohibitions and do not authorize new restrictions. Preserve unrelated existing behavior unless the user requests a change; do not claim that editing documentation changes the implementation. If approval is missing or ambiguous, ask rather than adding the restriction.
 
+### Standing approval for HTTP 429
+
+The user has approved automatic handling of HTTP 429 (Too Many Requests) from any host or service, including browser requests and third-party challenges such as CutCaptcha. Do not ask again for permission to implement, tune, test, or document these responses. Honor Retry-After when available. Agents may apply temporary cooldowns, reduce concurrency, stagger retries, and hold other affected rows while one request tests recovery. This includes a 429 followed by ambiguous refusals such as Filecrypt's "Not Found". Resume automatically on recovery and keep unrelated traffic moving.
+
 ## Breaking changes
 
 Haul has one user, and until 1.0 anything can change. Break things whenever a change is worth it, without asking first, even if that invalidates existing config, saved state or data folders, the user's own included. Don't add migrations, fallbacks or compatibility code for older versions' formats or API, and remove such code when you find it. Name each break in the release notes, so the user knows what to expect. Removing a feature is still a blocking decision: this section is about old formats, not about what Haul can do.

@@ -203,6 +203,16 @@ impl Engine {
                 {
                     continue;
                 }
+                // Held wrappers do not occupy a transfer slot while another
+                // container is testing whether Filecrypt accepts the address.
+                if it.wrapper
+                    && it
+                        .mirrors
+                        .first()
+                        .is_some_and(|m| st.filecrypt.held(m, now).is_some())
+                {
+                    continue;
+                }
                 // In queue order, as with max_total: the next file waits for
                 // room rather than let smaller ones behind it go first.
                 if size_cap > 0 && busy > 0 && busy.saturating_add(it.size) > size_cap {
@@ -213,6 +223,7 @@ impl Engine {
                 match self.pick(&mut st, &id, now) {
                     Some((url, exit)) => {
                         let host = hosts::host_of(&url);
+                        st.filecrypt.claim(&url, now);
                         let via = self.exit_name(exit);
                         tracing::debug!(item = %id, url = %url, "starting from {host} via {via}");
                         st.lane(&host, exit).active += 1;

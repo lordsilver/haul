@@ -37,6 +37,8 @@ enum Expect {
     File(&'static str),
     /// The walk stopped for a person: a puzzle it would not press.
     WantsPerson,
+    Gone,
+    Named(&'static str),
     /// The walk ended nowhere, on no site Haul knows (issue #85).
     Nowhere,
 }
@@ -484,6 +486,66 @@ const SCENARIOS: &[Scenario] = &[
         within: 20,
         gap: false,
     },
+    Scenario {
+        id: "walk-042",
+        name: "a missing file heading after a browser check",
+        start: "short.localhost/removed",
+        lists: false,
+        expect: Expect::Gone,
+        floor: 0,
+        within: 5,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-043",
+        name: "a missing file heading after a press does not end the walk",
+        start: "short.localhost/after-press",
+        lists: false,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/abc123"]),
+        floor: 0,
+        within: 10,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-044",
+        name: "an answered checkbox stalls until the page reloads",
+        start: "short.localhost/answered-box",
+        lists: false,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/abc123"]),
+        floor: 15,
+        within: 30,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-045",
+        name: "a delayed fourth article step after an ad script loads",
+        start: "short.localhost/fourth",
+        lists: false,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/abc123"]),
+        floor: 4,
+        within: 25,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-046",
+        name: "a guarded anonymous part named by its own page",
+        start: "files.localhost/abc123",
+        lists: false,
+        expect: Expect::Named("Example.Set.part2.rar"),
+        floor: 0,
+        within: 5,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-047",
+        name: "a countdown revealing a covered Get Link with no close button",
+        start: "short.localhost/late-layer",
+        lists: false,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/abc123"]),
+        floor: 2,
+        within: 12,
+        gap: false,
+    },
 ];
 
 /// An ad's empty layer over `#go` that takes every click for a pop-up and
@@ -517,6 +579,46 @@ fn page(site: &str, method: &str, path: &str, body: &str, visit: u32) -> Respons
         format!(r#"<button style="{BUTTON}" onclick="location.href='{known}'">Get Link</button>"#)
     };
     match (site, method, path) {
+        ("files.localhost", "GET", "/abc123") => html(r#"<title>Just a moment...</title><script>setTimeout(()=>document.title='Download Example.Set.part2.rar - Host',500)</script>"#),
+        ("short.localhost", "GET", "/removed") => html(r#"<title>Just a moment...</title><script>setTimeout(()=>{document.title='Example';document.body.innerHTML='<h1>File Not Found</h1>'},500)</script>"#),
+        ("short.localhost", "GET", "/after-press") => html(&to("/next-removed")),
+        ("short.localhost", "GET", "/next-removed") => html(&format!("<h1>File Not Found</h1>{}",to("https://pixeldrain.com/u/abc123"))),
+        ("short.localhost", "GET", "/answered-box") if visit == 1 => html(r#"<form><div class="cutcaptcha"><input type="hidden" name="cutcaptcha-response"><div id="box"></div></div></form><script>
+const root = document.querySelector('#box').attachShadow({mode:'closed'});
+root.innerHTML='<div class="cc"><div class="cc__box" style="width:300px;height:60px">Tick</div></div>';
+root.querySelector('.cc__box').onclick=()=>document.querySelector('input').value='made-up-answer';
+</script>"#),
+        ("short.localhost", "GET", "/answered-box") => html(&to("https://pixeldrain.com/u/abc123")),
+        // Browser filtering exempts loopback. Apply the same rules and
+        // response as a third-party script would receive on a public page.
+        ("ads.localhost", "GET", "/banner.js") => {
+            use base64::Engine as _;
+            let url = "https://ads.example/banner.js";
+            assert!(haul_core::adblock::should_block_subresource(url, "https://articles.example/fourth", "Script", "GET"));
+            let (kind, body) = haul_core::adblock::stand_in(url,"Script");
+            Response {
+                status: 200,
+                headers: vec![("Content-Type".into(),kind.into())],
+                body: base64::engine::general_purpose::STANDARD.decode(body).unwrap(),
+            }
+        }
+        ("short.localhost", "GET", "/fourth") => html(&to("http://articles.localhost:{P}/fourth")),
+        ("articles.localhost", "GET", "/fourth") => html(r#"<button hidden style="padding:20px">Verify</button>
+<script>
+const step = document.querySelector('button');
+const ad = document.createElement('script');
+ad.onload = () => step.hidden = false;
+ad.src = 'http://ads.localhost:{P}/banner.js';
+document.head.append(ad);
+let presses = 0;
+step.onclick = () => {
+    if (++presses === 2) step.textContent = 'Continue';
+    else if (presses === 3) {
+        step.hidden = true;
+        setTimeout(() => { step.hidden = false; step.textContent = 'CONTINUE NEXT'; }, 4200);
+    } else if (presses === 4) location.href='https://pixeldrain.com/u/abc123';
+};
+</script>"#),
         ("short.localhost", "GET", "/chatty") => html(&format!(
             r#"<title>Short</title><div id="step"></div><script>
 for (let i = 0; i < 4000; i++) fetch('data:text/plain,' + i);
@@ -532,6 +634,18 @@ setTimeout(() => {{ document.getElementById('step').innerHTML = `{}`; }}, 2000);
             to("https://pixeldrain.com/u/plain001")
         )),
 
+        ("short.localhost", "GET", "/late-layer") => html(r#"<button id="go" hidden style="padding:20px">Get Link</button>
+<script>
+const go = document.getElementById('go');
+go.onclick = () => location.href = 'https://pixeldrain.com/u/abc123';
+setTimeout(() => {
+  go.hidden = false;
+  const cover = document.createElement('div');
+  cover.style.cssText = 'position:fixed;inset:0;z-index:10000;cursor:pointer';
+  cover.onclick = () => window.open('http://ads.localhost:{P}/pop', '_blank');
+  document.body.append(cover);
+}, 2000);
+</script>"#),
         ("short.localhost", "GET", "/adlayer") => html(&format!(
             r#"<title>Short</title><form method="post" action="/adlayer"><button id="go" style="{BUTTON}">Click here to continue</button></form>
 <p><a href="http://ads.localhost:{{P}}/premium">Download faster with Premium</a></p>{AD_LAYER}"#
@@ -1387,6 +1501,7 @@ fn walk_one(
         scripts: &scripts,
         show_after: Duration::from_secs(30),
         handle: Handle::default(),
+        lookup: matches!(scenario.expect, Expect::Named(_)),
         take_links: if scenario.lists { Some(&take) } else { None },
         ends_settled: false,
         press_download_after: None,
@@ -1408,6 +1523,8 @@ fn walk_one(
                 .collect::<Vec<_>>()
                 .join(" "),
         ),
+        (Expect::Named(want), Ok(Outcome::Named(name))) => (name == want, name.clone()),
+        (Expect::Gone, Ok(Outcome::Gone(reason))) => (true, reason.clone()),
         (Expect::WantsPerson, Ok(Outcome::WantsPerson(_))) => (true, "wants a person".into()),
         (Expect::Nowhere, Ok(Outcome::WalkEnded(end))) => (true, end.reason.into()),
         (_, Ok(Outcome::WantsPerson(look))) => (false, format!("wants a person: {}", look.page)),

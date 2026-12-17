@@ -1868,6 +1868,45 @@ release_cases! {
     release_acceptance_case_two_puzzles => "the acceptance case, two containers behind a puzzle",
 }
 
+/// Reproduce a mix of bad labels and missing links with a fixed seed.
+#[tokio::test]
+async fn mixed_container_faults_keep_one_set_without_reopening_containers() {
+    let _turn = ONE_AT_A_TIME.lock().await;
+    for seed in 1..=4 {
+        let order = Order::Shuffled(seed);
+        let parts = order.listing(5);
+        let part = |i: usize| parts[i] as u32 + 1;
+        let release = Arc::new(
+            Release::new("mixed labels", "Example.Set", "mixed")
+                .set("Example.Set", 5, two_gib)
+                .source(source("AAAAAAAA", Host::Pixeldrain, 0).named(Names::Marked))
+                .source(
+                    source("BBBBBBBB", Host::Megaup, 0)
+                        .odd(Odd::Label(part(0), "Down for Maintenance"))
+                        .odd(Odd::Missing(part(1))),
+                )
+                .source(
+                    source("CCCCCCCC", Host::Gofile, 0)
+                        .odd(Odd::Unnamed(part(2)))
+                        .odd(Odd::Unnamed(4))
+                        .gone(Gone::Parts(&[4])),
+                ),
+        );
+        let result = run(&release, order).await;
+        assert!(result.error.is_none(), "seed {seed}: {:?}", result.error);
+        for want in [
+            Check::OneCard,
+            Check::Sets,
+            Check::ExactSizes,
+            Check::OneReadPerContainer,
+        ] {
+            if let Err(why) = check(&release, &result, &want) {
+                panic!("seed {seed}: {want:?}: {why}");
+            }
+        }
+    }
+}
+
 /// What a report needs for these problems (TEST-04): a paste that lists
 /// no links leaves its text in the report's log, and nowhere a person sees
 /// it; each source's rows as read are a `listing`; the pass queue says who
@@ -1933,6 +1972,7 @@ async fn a_report_shows_the_paste_the_listings_the_pass_queue_and_the_asks() {
     // The release lacks a part only it may have: it asks (plan FLOW-02).
     assert_eq!(lines("asks a person: filecrypt.cc (gate)"), 1, "{log}");
     assert_eq!(lines("set aside unread"), 0, "{log}");
+    assert_eq!(report["list_findings"], serde_json::json!([]));
     let friction = &report["friction"];
     assert_eq!(friction.as_array().map(Vec::len), Some(1), "{friction}");
     let ask = &friction[0]["asks"][0];

@@ -226,6 +226,7 @@ impl Engine {
             "settings": settings,
             "counts": take(&mut view, "counts"),
             "rows": rows,
+            "list_findings": self.audit(),
             "cards": take(&mut view, "wrapper_cards"),
             // Per release: each time a person was asked, the notifications
             // shown and the clicks it took (plan §4.7, the friction count).

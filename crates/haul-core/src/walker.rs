@@ -423,11 +423,31 @@ impl Walker {
         // Away from home, a few presses are the hops onward; past them the
         // walk is pressing on someone else's page (issue #85): over, with
         // where it ended told by [`Walker::left_site`].
-        if foreign && self.foreign_presses >= Self::MAX_FOREIGN_PRESSES {
-            return self.give_up(now);
+        // A countdown can leave the article empty, then reveal a final
+        // new action. Give that action one press, never another attempt on
+        // the same words, even if the page changed their index (#95).
+        let last = foreign && self.foreign_presses >= Self::MAX_FOREIGN_PRESSES;
+        let final_step = |s: &Step| {
+            worded(s) == 0
+                && matches!(
+                    s.text.to_ascii_lowercase().as_str(),
+                    "get link" | "get your link" | "continue next"
+                )
+        };
+        if last {
+            if self.foreign_presses == Self::MAX_FOREIGN_PRESSES
+                && steps.is_empty()
+                && now.duration_since(self.busy) < Self::AFTER_PRESS
+            {
+                return Next::Wait;
+            }
+            if self.foreign_presses > Self::MAX_FOREIGN_PRESSES || !steps.iter().any(final_step) {
+                return self.give_up(now);
+            }
         }
         let Some(step) = steps
             .iter()
+            .filter(|s| !last || final_step(s))
             .filter(|s| presses(s) < Self::AT_MOST)
             .min_by_key(|s| (presses(s), worded(s)))
             .filter(|_| self.presses < Self::IN_ALL)
@@ -665,6 +685,28 @@ mod tests {
             w.next(PAGE, &home, false, at(200)),
             Next::Press(_)
         ));
+    }
+
+    #[test]
+    fn a_delayed_final_action_gets_one_press_after_three_article_steps() {
+        let t = Instant::now();
+        let at = |s| t + Duration::from_secs(s);
+        let mut w = Walker::new(t);
+        let article = "https://articles.example/story";
+        let home = steps(&["Continue"]);
+        let verify = steps(&["Verify"]);
+        let next = steps(&["CONTINUE NEXT"]);
+        assert_eq!(w.next(PAGE, &home, false, t), Next::Press(&home[0]));
+        for s in [5, 10] {
+            assert_eq!(
+                w.next(article, &verify, false, at(s)),
+                Next::Press(&verify[0])
+            );
+        }
+        assert_eq!(w.next(article, &home, false, at(15)), Next::Press(&home[0]));
+        assert_eq!(w.next(article, &[], false, at(19)), Next::Wait);
+        assert_eq!(w.next(article, &next, false, at(22)), Next::Press(&next[0]));
+        assert_eq!(w.next(article, &next, false, at(26)), Next::Over);
     }
 
     /// A press off the walk's site that takes it on to another page of

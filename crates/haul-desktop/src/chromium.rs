@@ -193,6 +193,7 @@ pub struct File {
 
 #[derive(Debug)]
 pub enum Outcome {
+    Named(String),
     WalkEnded(WalkEnd),
     Incomplete(haul_core::pass_ends::PageEnd),
     NoDirectFiles(haul_core::pass_ends::PageEnd),
@@ -255,6 +256,7 @@ pub struct Pass<'a> {
     /// How long the page gets before it is taken to want a person.
     pub show_after: Duration,
     pub handle: Handle,
+    pub lookup: bool,
     /// For a page that lists links: offered every address the page shows,
     /// and those written out in its text, as more appear; true once it took
     /// some, which ends the pass.
@@ -588,6 +590,11 @@ async fn pass_once(p: &Pass<'_>, hurry: bool) -> Result<Outcome, String> {
         }),
     );
 
+    let cpu_start = if haul_core::debug::enabled() {
+        cancel.race(process_cpu(&pass_ctx)).await.flatten()
+    } else {
+        None
+    };
     let result = match cancel
         .race(drive_pass(
             &mut pass_ctx,
@@ -602,6 +609,15 @@ async fn pass_once(p: &Pass<'_>, hurry: bool) -> Result<Outcome, String> {
         Some(res) => res,
         None => Ok(Outcome::Closed(Closed::Stopped)),
     };
+    let cpu = if let Some(before) = cpu_start {
+        cancel
+            .race(process_cpu(&pass_ctx))
+            .await
+            .flatten()
+            .map(|after| cpu_delta(&before, &after))
+    } else {
+        None
+    };
     let closing = Instant::now();
     if cancel.is_cancelled() {
         pass_ctx.dispose().await;
@@ -609,8 +625,47 @@ async fn pass_once(p: &Pass<'_>, hurry: bool) -> Result<Outcome, String> {
         let _ = pass_ctx.finish().await;
     }
 
-    emit_end(p, &result, warm_hit, started, closing);
+    emit_end(p, &result, warm_hit, started, closing, cpu);
     result
+}
+
+// Chromium shares processes across concurrent passes. Measure the overlap
+// window and label it explicitly instead of attributing other tabs to this row.
+async fn process_cpu(ctx: &PassContext) -> Option<Value> {
+    let result = tokio::time::timeout(
+        Duration::from_millis(250),
+        ctx.client().call("SystemInfo.getProcessInfo", json!({})),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    result.get("processInfo").filter(|v| v.is_array()).cloned()
+}
+
+fn cpu_delta(before: &Value, after: &Value) -> Value {
+    let total = |kind: &str| {
+        let seconds = after
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|p| {
+                p["type"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(kind))
+            })
+            .filter_map(|p| {
+                let prior = before
+                    .as_array()?
+                    .iter()
+                    .find(|prev| prev["id"] == p["id"] && prev["type"] == p["type"])
+                    .and_then(|v| v["cpuTime"].as_f64())
+                    .unwrap_or_default();
+                Some((p["cpuTime"].as_f64()? - prior).max(0.0))
+            })
+            .sum::<f64>();
+        (seconds * 1000.0).round() as u64
+    };
+    json!({"scope":"shared_browser","renderer_ms":total("renderer"),"gpu_ms":total("GPU")})
 }
 
 fn emit_end(
@@ -619,6 +674,7 @@ fn emit_end(
     warm_hit: bool,
     started: Instant,
     closing: Instant,
+    cpu: Option<Value>,
 ) {
     let outcome = match result {
         Ok(Outcome::Files { files, .. }) => {
@@ -626,6 +682,7 @@ fn emit_end(
         }
         Ok(Outcome::Incomplete(end)) => json!({"incomplete":end.reason()}),
         Ok(Outcome::NoDirectFiles(end)) => json!({"no_direct_files":end.reason()}),
+        Ok(Outcome::Named(name)) => json!({"named":name}),
         Ok(Outcome::Gone(why)) => json!({ "gone": why }),
         Ok(Outcome::Failed(why)) => json!({ "failed": why }),
         Ok(Outcome::Later { reason, seconds }) => {
@@ -662,6 +719,7 @@ fn emit_end(
             "started": haul_core::lock::held(&p.handle.info).get("started").cloned(),
             "elapsed_ms": started.elapsed().as_millis(),
             "close_ms": closing.elapsed().as_millis(),
+            "cpu": cpu,
         }),
     );
 }
@@ -680,6 +738,8 @@ struct FolderScripts {
     limited: bool,
     /// When the server lets its scripts be asked for again.
     again_at: Option<Instant>,
+    /// Main navigation, including non-folder pages that expose a 429.
+    document_loader: String,
     /// The last main document refused with a 429: its loader, and the
     /// `Retry-After` no page script can read.
     refused_page: Option<(String, Option<String>)>,
@@ -704,6 +764,7 @@ impl FolderScripts {
     fn navigate(&mut self, frame: &Value) {
         self.limited = false;
         self.again_at = None;
+        self.document_loader = frame["loaderId"].as_str().unwrap_or_default().into();
         self.loader.clear();
         if frame["url"]
             .as_str()
@@ -724,7 +785,7 @@ impl FolderScripts {
     /// The `Retry-After` of the document now shown, when it was refused.
     fn page_retry_after(&self) -> Option<&str> {
         let (loader, retry_after) = self.refused_page.as_ref()?;
-        (*loader == self.loader)
+        (*loader == self.document_loader)
             .then_some(retry_after.as_deref())
             .flatten()
     }
@@ -1119,6 +1180,7 @@ async fn process_event(
         }
         "Page.frameNavigated" if ev.params.pointer("/frame/parentId").is_none() => {
             *doc_generation = doc_generation.wrapping_add(1);
+            heard.navigate(&ev.params["frame"]);
             haul_core::lock::held(fetch_state)
                 .folder_scripts
                 .navigate(&ev.params["frame"]);
@@ -1269,7 +1331,11 @@ async fn drive_loop(
         // Adaptive polling interval: fast (200 ms) right after navigation or
         // interaction, backing off gently to 450 ms while waiting on an
         // unchanged page (countdowns, interstitials).
-        let poll_delay = if p.walk || idle_turns < 4 {
+        // Keep the responsive cadence for active steps and fresh documents.
+        // During long countdowns there is no button to measure on every turn.
+        let poll_delay = if p.walk && walk_phase == Some("no_step") && idle_turns >= 5 {
+            Duration::from_millis(500)
+        } else if p.walk || idle_turns < 4 {
             Duration::from_millis(200)
         } else if idle_turns < 10 {
             Duration::from_millis(300)
@@ -1490,6 +1556,19 @@ async fn drive_loop(
                 .await
                 .unwrap_or(false);
 
+            if p.lookup && hosts::host_of(p.url) != "gofile.io" && !interstitial && Instant::now() < deadline
+                && last_pressed.is_none()
+                && haul_core::lock::held(fetch_state).walk.as_ref().is_none_or(|walk| walk.presses()==0)
+                && let Ok(info) = pass_ctx.session_mut().evaluate_apart(
+                    "document.readyState === 'loading' ? null : [location.href, document.title]"
+                ).await
+                && let Some(url) = info[0].as_str()
+                && hosts::site_of(url) == hosts::site_of(p.url)
+                && let Some(name) = info[1].as_str().and_then(hosts::browser_part_name)
+            {
+                return Ok(Outcome::Named(name));
+            }
+
             if Instant::now() < deadline
                 && !interstitial
                 && checkbox_gate(pass_ctx.session(), p, &mut gate, doc_generation).await
@@ -1502,7 +1581,7 @@ async fn drive_loop(
 
             if Instant::now() < deadline
                 && !interstitial
-                && let Some(did) = cut.step(pass_ctx.session(), &heard).await
+                && let Some(did) = cut.step(pass_ctx.session_mut(), &heard).await
             {
                 let mut signal =
                     json!({ "event": "gate", "id": p.item, "url": p.url, "gate": "CutCaptcha" });
@@ -1598,6 +1677,15 @@ async fn drive_loop(
                 .as_object()
                 .is_some_and(|o| o.is_empty() || o.contains_key("folderStage"))
         {
+            if let Some(seconds) = heard.limited
+                && hosts::host_of(p.url) == "filecrypt.cc"
+                && pass_ctx.session().dropped_events() == 0
+            {
+                return Ok(Outcome::Later {
+                    reason: "CutCaptcha rate limited the proof request (HTTP 429)".into(),
+                    seconds: Some(seconds),
+                });
+            }
             if !final_read {
                 // The folder was never asked for: its page lacks a script the
                 // server held back for a few seconds.
@@ -1615,6 +1703,11 @@ async fn drive_loop(
                     let _ = pass_ctx.session().call("Page.reload", json!({})).await;
                 }
                 continue;
+            }
+            if cut.stalled() && pass_ctx.session().dropped_events() == 0 {
+                return Ok(Outcome::Incomplete(
+                    haul_core::pass_ends::PageEnd::CutCaptcha,
+                ));
             }
             return Ok(expired_pass(
                 p.url,
@@ -1660,7 +1753,10 @@ async fn drive_loop(
         if let Some(reason) = sent["later"].as_str() {
             return Ok(Outcome::Later {
                 reason: reason.to_string(),
-                seconds: sent["seconds"].as_u64(),
+                seconds: sent["seconds"].as_u64().map(|fallback| {
+                    let st = haul_core::lock::held(fetch_state);
+                    hosts::page_retry_after(st.folder_scripts.page_retry_after(), fallback)
+                }),
             });
         }
         if let (Some(take), Some(_)) = (p.take_links, sent["links"].as_array()) {
@@ -2204,7 +2300,9 @@ const WALK_STEPS: &str = r#"(() => {
   const waits = pending.size > 0 && !steps.length;
   const pageWide = pending.has(null);
   const hurried = performance.getEntriesByName('hurried', 'mark').length > 0;
-  return { url: location.href, hurried, waits, steps, targets: [...targets], published: [...published],
+  const headings = document.readyState === 'loading' ? [] :
+    [document.title, ...Array.from(document.querySelectorAll('h1,h2,h3'), h => h.innerText)];
+  return { url: location.href, headings, hurried, waits, steps, targets: [...targets], published: [...published],
     pendingForms: pending.size - Number(pageWide), pageWide };
 })()"#;
 
@@ -2349,6 +2447,18 @@ async fn walk(
         })
         .collect();
     let waits = seen["waits"].as_bool().unwrap_or(false);
+
+    if !waits {
+        let presses = haul_core::lock::held(fetch_state).walk.as_ref()?.presses();
+        let headings = seen["headings"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>();
+        if let Some(reason) = hosts::walk_removed(p.url, &address, presses, &headings) {
+            return Some(Outcome::Gone(reason));
+        }
+    }
 
     // The click opened the next page in a new tab, which is closed, and
     // sent this one to an advert: on to that page.
@@ -2607,6 +2717,25 @@ mod download_tests {
         assert_ne!(profile("one/browser.exe"), profile("two/browser.exe"));
     }
     #[test]
+    fn cpu_samples_follow_process_ids_and_include_new_renderers() {
+        let before = serde_json::json!([{"id":1,"type":"renderer","cpuTime":1.0},{"id":2,"type":"GPU","cpuTime":0.5}]);
+        let after = serde_json::json!([{"id":2,"type":"GPU","cpuTime":0.75},{"id":1,"type":"renderer","cpuTime":1.1},{"id":3,"type":"renderer","cpuTime":0.2}]);
+        let delta = super::cpu_delta(&before, &after);
+        assert_eq!(delta["gpu_ms"], 250);
+        assert_eq!(delta["renderer_ms"], 300);
+    }
+
+    #[test]
+    fn a_stalled_folder_with_no_check_reports_the_last_observed_stage() {
+        use haul_core::pass_ends::PageEnd;
+        let url = "https://gofile.io/d/abc123";
+        assert!(matches!(
+            super::expired_pass(url, &serde_json::json!({"folderStage":"waiting"}), 0, false),
+            super::Outcome::Incomplete(PageEnd::Waiting)
+        ));
+    }
+
+    #[test]
     fn script_limit_belongs_to_one_folder_document() {
         use haul_core::pass_ends::PageEnd;
         use serde_json::json;
@@ -2668,6 +2797,14 @@ mod download_tests {
         scripts.observe("main", &page, now);
         assert_eq!(scripts.page_retry_after(), None);
         scripts.navigate(&json!({"url":url,"loaderId":"third"}));
+        assert_eq!(scripts.page_retry_after(), Some("6"));
+        scripts.navigate(
+            &json!({"url":"https://filecrypt.cc/Container/AAAAAAAA.html","loaderId":"fourth"}),
+        );
+        assert_eq!(scripts.page_retry_after(), None);
+        let mut next = page.clone();
+        next["loaderId"] = json!("fourth");
+        scripts.observe("main", &next, now);
         assert_eq!(scripts.page_retry_after(), Some("6"));
         assert!(!scripts.limited);
     }

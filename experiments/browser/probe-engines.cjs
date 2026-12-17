@@ -131,19 +131,18 @@ async function probe(browser, label) {
   return r;
 }
 
-async function runEdge() {
-  const exe = process.env['ProgramFiles(x86)'] + '\\Microsoft\\Edge\\Application\\msedge.exe';
+async function runChromium(exe, label) {
   const t0 = performance.now();
-  const b = await pup.launch({ executablePath: exe, headless: true, args: ['--no-sandbox'] });
+  const b = await pup.launch({ executablePath: exe, headless: true });
   const cold = Math.round(performance.now() - t0);
-  const r = await probe(b, 'edge');
+  const r = await probe(b, label);
   const mb = await rssOf(b.process()?.pid);
   await b.close().catch(() => {});
   return { cold_ms: cold, rss_mb: mb, ...r };
 }
 
 async function runObs(kind) {
-  const exe = path.join(__dirname, kind, 'obscura.exe');
+  const exe = (kind === 'obs-stealth' && process.env.HAUL_OBSCURA) || path.join(__dirname, kind, 'obscura.exe');
   const temp = fs.mkdtempSync(path.join(__dirname, 'probe-'));
   const ready = path.join(temp, 'addr');
   const t0 = performance.now();
@@ -167,11 +166,12 @@ server.listen(0, '127.0.0.1', async () => {
   PORT = server.address().port;
   const filter = process.argv[2] || '';
   const engines = [
-    ['edge', runEdge],
+    ['edge', () => runChromium(path.join(process.env['ProgramFiles(x86)'], 'Microsoft/Edge/Application/msedge.exe'), 'edge')],
+    ...(process.env.HAUL_CHROMIUM ? [['chromium', () => runChromium(process.env.HAUL_CHROMIUM, 'chromium')]] : []),
     ['obs', () => runObs('obs')],
     ['obs-no-render', () => runObs('obs-no-render')],
     ['obs-stealth', () => runObs('obs-stealth')],
-  ].filter(([n]) => !filter || n.includes(filter));
+  ].filter(([n]) => !filter || filter.split(',').some(f => n.includes(f)));
   const out = {};
   for (const [name, fn] of engines) {
     console.log('===', name);
@@ -183,7 +183,7 @@ server.listen(0, '127.0.0.1', async () => {
     } catch (e) { out[name] = { error: String(e.message).slice(0, 240) }; }
     console.log(name, JSON.stringify(out[name]).slice(0, 2600));
   }
-  fs.writeFileSync(path.join(__dirname, 'probe-results.json'), JSON.stringify(out, null, 1));
+  fs.writeFileSync(process.env.HAUL_PROBE_RESULTS || path.join(__dirname, 'probe-results.json'), JSON.stringify(out, null, 1));
   server.close();
   process.exit(0);
 });

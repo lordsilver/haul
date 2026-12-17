@@ -96,7 +96,27 @@ A walk waits three seconds between presses on one page, so a slower next page lo
 * Issue #95: the rest of the real links, and the one walk that ended early.
 * The pace containers are asked at, and the wait after three refused links, were checked in tests only: the site was refusing the address by then.
 * Links with no file name (#99), a site that refuses the address (#100), dead files behind a browser check (#101), a CutCaptcha pass that stalled once (#102), and more checks on the list as a whole (#103).
-* The engine conformance report (#87) and the comparison with and without the embedded solver (#90) are not done.
+* The follow-up below covers engine conformance and local builds with and without the embedded solver. Live challenge parity remains unmeasured.
 * The WebView fallback was checked on Windows against a stand-in, not on Linux or against the real site. It cannot read the site's `Retry-After`, so it waits six seconds.
 * The soak covers contexts, not hours of mixed passes, a large queue or a crash of Haul itself.
 * CPU and memory (#94) are not measured here.
+
+
+## Browser and solver follow-up
+
+On 17 December 2026 the Windows probe ran once per engine against the same local server. Chromium was the bundled 159.0.8154.58 build, headless. Obscura was the Windows x64 stealth release 0.2.9 with its published checksum verified. Times include connecting the driver. Memory is the parent process working set, excluding children.
+
+| Engine | Cold start | Working set | Layout, timer, frame, four fixtures and navigation | Page marker visible in isolated world |
+| --- | ---: | ---: | --- | --- |
+| Chromium | 242 ms | 135 MiB | 8/8 | No |
+| Obscura stealth | 60 ms | 44 MiB | 8/8 | Yes |
+
+To repeat, install the locked dependencies in `experiments/browser`, set `HAUL_CHROMIUM` and `HAUL_OBSCURA` to the two executables and `HAUL_PROBE_RESULTS` to a scratch file. Run `node experiments/browser/probe-engines.cjs chromium,obs-stealth` at the repository root.
+
+The execution context leak in #87 persists upstream. Track changes by rerunning the probe when a new release is available. The comparison gives no basis for retiring the embedded solver (#90). The core library suite passed with default features and with `--no-default-features`. A build without the solver has no in-process challenge attempt. Obscura runs in the desktop app and cannot replace that path for the standalone server. Keep the optional solver. These checks do not establish live Turnstile, interstitial or AWS WAF success rates.
+
+## Pass cost and list diagnostics
+
+With live debugging on, Chromium pass end events include `cpu.renderer_ms` and `cpu.gpu_ms` when process counters are available. Each sample covers the shared browser during that pass. Overlapping intervals double count work, and processes exiting before the final sample can be missed. During a live retry a proof request that ended in HTTP 429 coincided with about 105 CPU seconds of renderer work. CPU time sums work across cores. No overall speedup was measured.
+
+Walks now check every 500 ms after five turns without a step, compared with 200 ms during active steps. Browser events can wake them sooner. The release suite shuffles faulty labels, omitted parts and unnamed mirrors, checks the resulting archive and bounds container reads. Saved reports include `list_findings`. Keep these diagnostics in reports so transient list inconsistencies do not prompt the user to intervene.

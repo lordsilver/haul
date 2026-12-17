@@ -12,6 +12,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageEnd {
     Unknown,
+    CutCaptcha,
     Waiting,
     ScriptLimited,
     Requested,
@@ -48,6 +49,7 @@ impl PageEnd {
             Self::Malformed => "Invalid folder response",
             Self::Empty => "Empty folder listing",
             Self::Nested => "Folder listing contains only subfolders",
+            Self::CutCaptcha => "CutCaptcha checkbox pressed but the page did not advance",
             Self::Unknown => "Page did not finish loading",
             Self::EventGap => "Browser event history incomplete",
         }

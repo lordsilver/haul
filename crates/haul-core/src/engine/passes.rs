@@ -168,6 +168,7 @@ impl Engine {
             })
             .flatten();
         let start = next.map(|w| {
+            st.filecrypt.claim(&w.page, now);
             st.tried.insert(key(w));
             (w.id.clone(), w.page.clone())
         });

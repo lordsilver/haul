@@ -41,6 +41,8 @@ pub struct Widget {
     /// comes first.
     rests: Option<Instant>,
     ticks: u32,
+    refreshed: bool,
+    answered: bool,
     reloads: u32,
     verifies: u32,
     /// Times the page did not answer the pointer: after a few the widget
@@ -85,11 +87,20 @@ const WAITING: i64 = 2;
 pub struct Heard {
     /// The request whose answer says it.
     request: Option<String>,
+    loader: Option<String>,
+    pub limited: Option<u64>,
     /// Whether the widget passes with no click, once heard.
     pub by_itself: Option<bool>,
 }
 
 impl Heard {
+    pub fn navigate(&mut self, frame: &Value) {
+        *self = Self {
+            loader: frame["loaderId"].as_str().map(String::from),
+            ..Self::default()
+        };
+    }
+
     /// Whether `url` is where the widget asks its service about the visit.
     fn asks_service(url: &str) -> bool {
         let path = url.split(['?', '#']).next().unwrap_or(url);
@@ -100,6 +111,23 @@ impl Heard {
     /// be asked for, when the service's answer has all come.
     pub fn finished_event(&mut self, event: &CdpEvent) -> Option<String> {
         let p = &event.params;
+        if event.method == "Network.responseReceived"
+            && matches!(p["type"].as_str(), Some("Fetch" | "XHR"))
+            && self.loader.is_some()
+            && self.loader.as_deref() == p["loaderId"].as_str()
+            && let Some(url) = p["response"]["url"].as_str()
+            && url.split('?').next() == Some("https://api.cutcaptcha.net/v1/pow")
+        {
+            let response = &p["response"];
+            if response["status"].as_f64() == Some(429.0) {
+                self.limited = Some(haul_core::hosts::page_retry_after(
+                    super::retry_after_of(response),
+                    90,
+                ));
+            } else if response["status"].as_f64() == Some(200.0) {
+                self.limited = None;
+            }
+        }
         match event.method.as_str() {
             "Network.responseReceived"
                 if p["type"].as_str() != Some("Preflight")
@@ -218,6 +246,30 @@ fn pixels(style: &str, key: &str) -> Option<f32> {
     })
 }
 
+/// A piece may be positioned by a translation from the stage origin.
+fn position(style: &str) -> Option<(f32, f32)> {
+    let translation = style.split(';').find_map(|part| {
+        let (key, value) = part.split_once(':')?;
+        (key.trim() == "transform").then_some(value.trim())
+    });
+    let x = pixels(style, "left");
+    let y = pixels(style, "top");
+    match translation {
+        None | Some("none") => Some((x?, y?)),
+        Some(value) => {
+            let mut args = value
+                .strip_prefix("translate3d(")?
+                .strip_suffix(')')?
+                .split(',');
+            let mut offset = || args.next()?.trim().strip_suffix("px")?.parse::<f32>().ok();
+            Some((
+                x.unwrap_or_default() + offset()?,
+                y.unwrap_or_default() + offset()?,
+            ))
+        }
+    }
+}
+
 /// Every node under `node`, itself included, into `nodes`.
 fn all_under(node: &Value, nodes: &mut HashSet<i64>) {
     nodes.extend(node["backendNodeId"].as_i64());
@@ -267,10 +319,11 @@ pub fn seen(document: &Value) -> Seen {
                 .as_array()?
                 .iter()
                 .find(|c| c["nodeName"].as_str() == Some("IMG"))?;
+            let (left, top) = position(style)?;
             pieces.push(PieceSeen {
                 image: attribute(image, "src")?.to_string(),
-                left: pixels(style, "left")?,
-                top: pixels(style, "top")?,
+                left,
+                top,
                 width: pixels(style, "width")?,
                 height: pixels(style, "height")?,
             });
@@ -289,6 +342,18 @@ pub fn seen(document: &Value) -> Seen {
         jigsaw,
         nodes,
     }
+}
+
+// Keep the answer itself, form values and request URLs out of diagnostics.
+async fn snapshot(session: &mut CdpSession) -> Value {
+    session.evaluate_apart(r#"(() => {
+        const field = document.querySelector('.cutcaptcha [name=cutcaptcha-response]');
+        const requests = performance.getEntriesByType('resource')
+            .filter(r => ['fetch','xmlhttprequest'].includes(r.initiatorType))
+            .slice(-8).map(r => ({kind:r.initiatorType, status:r.responseStatus,
+                widget:r.name.includes('cutcaptcha')}));
+        return {answered: field ? !!field.value : null, form: field?.form?.method ?? null, requests};
+    })()"#).await.unwrap_or_default()
 }
 
 impl Widget {
@@ -311,13 +376,14 @@ impl Widget {
 
     /// One turn with the page's widget, when it has one that still waits:
     /// what was done, for the signals.
-    pub async fn step(&mut self, session: &CdpSession, heard: &Heard) -> Option<Value> {
+    pub async fn step(&mut self, session: &mut CdpSession, heard: &Heard) -> Option<Value> {
         let now = Instant::now();
         if self.stalls >= STALLS || self.rests.is_some_and(|until| now < until) {
             return None;
         }
         let Some(widget_id) = probe::query_selector(session, ".cutcaptcha").await.ok()? else {
             self.unstarted = false;
+            self.answered = false;
             self.seen = None;
             self.idle = false;
             return None;
@@ -339,8 +405,21 @@ impl Widget {
                 }
             }
         };
+        self.answered = waits == 0;
+        // An answer may be submitted asynchronously. Give it the same grace
+        // period as a tick before refreshing the still-answered document.
+        if self.answered && !self.refreshed && self.retry_due(now) {
+            let evidence = snapshot(session).await;
+            if evidence["answered"] == true {
+                self.refreshed = true;
+                self.seen = None;
+                self.rests = Some(now + AFTER_TICK);
+                let ok = session.call("Page.reload", json!({})).await.is_ok();
+                return Some(json!({"step":"reload", "ok":ok, "before":evidence}));
+            }
+        }
         self.unstarted = waits == NOT_STARTED;
-        let first = match waits {
+        let newly_seen = match waits {
             NOT_STARTED => {
                 let first = self.shown.is_none();
                 self.shown.get_or_insert(now);
@@ -349,7 +428,7 @@ impl Widget {
             WAITING => self.seen.is_none(),
             _ => false,
         };
-        if first {
+        if newly_seen {
             let _ = probe::scroll_into_view(session, widget_id).await;
         }
         if waits != WAITING {
@@ -384,6 +463,7 @@ impl Widget {
         let mut dice = Dice::new(now.elapsed().as_nanos() as u64 ^ 0x51ed);
         let did = match &seen.jigsaw {
             Some(jigsaw) => self.answer(session, &mut dice, jigsaw, &seen.nodes).await,
+            None if first(&document["root"], "ccm__stage").is_some() => Ok(None),
             None => self.tick(session, &mut dice, &seen).await,
         };
         let (rest, done) = match did {
@@ -414,10 +494,21 @@ impl Widget {
         Some(done)
     }
 
+    fn retry_due(&self, now: Instant) -> bool {
+        self.ticks > 0
+            && self
+                .acted
+                .is_some_and(|at| now.duration_since(at) >= TICK_AGAIN)
+    }
+
+    pub fn stalled(&self) -> bool {
+        self.ticks > 0 && (self.seen.is_some() || self.answered || self.refreshed)
+    }
+
     /// The checkbox ticked, when its turn has come.
     async fn tick(
         &mut self,
-        session: &CdpSession,
+        session: &mut CdpSession,
         dice: &mut Dice,
         seen: &Seen,
     ) -> Result<Option<Value>, String> {
@@ -425,10 +516,21 @@ impl Widget {
         let Some(checkbox) = seen.checkbox.filter(|_| self.ticks < TICKS && again) else {
             return Ok(None);
         };
+        let before = if self.ticks > 0 {
+            let evidence = snapshot(session).await;
+            if evidence["answered"] == true {
+                return Ok(None);
+            }
+            Some(evidence)
+        } else {
+            None
+        };
         let (x, y, _, h) = area(session, checkbox).await?;
         press(session, dice, (x + 30.0, y + h / 2.0), &seen.nodes).await?;
         self.ticks += 1;
-        Ok(Some(json!({ "step": "checkbox", "try": self.ticks })))
+        Ok(Some(
+            json!({ "step": "checkbox", "try": self.ticks, "before": before }),
+        ))
     }
 
     /// The open jigsaw: its pieces dragged home and Verify pressed, or
@@ -684,6 +786,18 @@ mod tests {
     /// The widget's parts are found through its closed shadow roots, and a
     /// piece's place is read from its style.
     #[test]
+    fn translated_pieces_keep_fractional_offsets() {
+        assert_eq!(
+            super::position("transform: translate3d(20.5px, 310.25px, 0px); width: 80px"),
+            Some((20.5, 310.25))
+        );
+        assert_eq!(
+            super::position("transform: translate3d(50%, 10px, 0px)"),
+            None
+        );
+    }
+
+    #[test]
     fn the_widget_is_read_from_the_document() {
         let piece = node(
             7,
@@ -755,6 +869,27 @@ mod tests {
         // Before the jigsaw opens, only the checkbox.
         let document = json!({ "root": node(1, "#document", &[], vec![]) });
         assert_eq!(super::seen(&document), Seen::default());
+    }
+
+    #[test]
+    fn only_a_current_proof_request_can_show_a_rate_limit() {
+        let mut heard = Heard::default();
+        heard.navigate(&json!({"loaderId":"first"}));
+        let event = |loader: &str, status: u16| CdpEvent {
+            method: "Network.responseReceived".into(),
+            params: json!({"type":"Fetch","loaderId":loader,"response":{"status":status,
+                "url":"https://api.cutcaptcha.net/v1/pow","headers":{"Retry-After":"120"}}}),
+            session_id: None,
+        };
+        heard.finished_event(&event("other", 429));
+        assert_eq!(heard.limited, None);
+        heard.finished_event(&event("first", 429));
+        assert_eq!(heard.limited, Some(120));
+        heard.finished_event(&event("first", 200));
+        assert_eq!(heard.limited, None);
+        heard.finished_event(&event("first", 429));
+        heard.navigate(&json!({"loaderId":"second"}));
+        assert_eq!(heard.limited, None);
     }
 
     /// The service's word on a visit is read from the answer to the

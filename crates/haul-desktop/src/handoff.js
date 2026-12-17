@@ -333,6 +333,11 @@
         const notFound = () => {
           if (handed || !window.__haulDevTools) return;
           const answered = performance.getEntriesByType("navigation")[0]?.responseStatus;
+          if (answered === 429) {
+            handed = true;
+            window.__haulHandoff = {later: "filecrypt.cc: 429 rate limited", seconds: 90};
+            return;
+          }
           if (answered !== 404 && location.pathname.toLowerCase() !== "/404.html") return;
           handed = true;
           window.__haulHandoff = {

@@ -133,9 +133,100 @@ impl Budgets {
     }
 }
 
+/// Filecrypt uses the same 404 for a deleted container and a refused address.
+/// A recent 429 is required before one such answer affects other containers.
+#[derive(Default)]
+pub(super) struct Filecrypt {
+    limited_until: Option<Instant>,
+    cooldown: Option<Instant>,
+    retry: Option<Instant>,
+    probe: Option<String>,
+}
+
+impl Filecrypt {
+    const COOL: Duration = Duration::from_secs(15 * 60);
+
+    pub fn cool(&mut self, until: Instant) {
+        self.cooldown = self.cooldown.max(Some(until));
+    }
+
+    pub fn limited(&mut self, now: Instant, seconds: u64) {
+        self.cool(now + Duration::from_secs(seconds.min(86400)));
+        let until = now + Duration::from_secs(seconds.min(86400)).max(Self::COOL);
+        self.limited_until = Some(until);
+        if self.retry.is_some() {
+            self.retry = Some(until);
+            self.probe = None;
+        }
+    }
+
+    pub fn missing(&mut self, now: Instant) {
+        if self.retry.is_some() || self.limited_until.is_some_and(|until| until > now) {
+            self.retry = Some((now + Self::COOL).max(self.limited_until.unwrap_or(now)));
+            self.probe = None;
+            tracing::info!(
+                "Filecrypt may be refusing this address. Waiting before trying one container."
+            );
+        }
+    }
+
+    pub fn held(&self, url: &str, now: Instant) -> Option<Instant> {
+        let hold = self.retry.filter(|_| self.probe.as_deref() != Some(url));
+        hold.max(self.cooldown)
+            .filter(|until| *until > now && crate::hosts::host_of(url) == "filecrypt.cc")
+    }
+
+    /// The HTTP read and browser pass for the same container share a turn.
+    /// A cancelled or abandoned turn expires so another row can take over.
+    pub fn claim(&mut self, url: &str, now: Instant) {
+        if self.retry.is_some_and(|until| until <= now)
+            && crate::hosts::host_of(url) == "filecrypt.cc"
+        {
+            self.probe = Some(url.to_owned());
+            self.retry = Some(now + Duration::from_secs(180));
+        }
+    }
+
+    pub fn listed(&mut self, url: &str) {
+        if self.retry.is_some() && crate::hosts::host_of(url) == "filecrypt.cc" {
+            self.probe = None;
+            self.retry = None;
+            self.limited_until = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_limit_then_a_missing_container_holds_the_other_rows() {
+        let t = Instant::now();
+        let a = "https://filecrypt.cc/Container/AAAAAAAA.html";
+        let b = "https://filecrypt.co/Container/BBBBBBBB.html";
+        let mut f = Filecrypt::default();
+        f.missing(t);
+        assert!(f.held(a, t).is_none());
+        f.limited(t, 90);
+        assert_eq!(f.held(a, t), Some(t + Duration::from_secs(90)));
+        assert!(f.held(a, t + Duration::from_secs(90)).is_none());
+        f.missing(t);
+        assert_eq!(f.held(b, t), Some(t + Filecrypt::COOL));
+        assert!(f.held("https://site.example/page", t).is_none());
+        let next = t + Filecrypt::COOL;
+        f.claim(a, next);
+        assert!(f.held(a, next).is_none());
+        assert!(f.held(b, next).is_some());
+        f.missing(next);
+        assert!(f.held(a, next).is_some());
+        f.claim(b, next + Filecrypt::COOL);
+        f.listed(b);
+        assert!(f.held(a, next + Filecrypt::COOL).is_none());
+        f.limited(t, 90);
+        f.missing(next);
+        assert!(f.held(b, next).is_none());
+    }
 
     /// Ten lookups on one host: a burst, then one per spacing.
     #[test]

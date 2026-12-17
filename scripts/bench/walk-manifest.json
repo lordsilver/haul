@@ -162,5 +162,29 @@
   {
     "id": "walk-041",
     "name": "a press that opens the next page in a new tab and sends this one to an advert"
+  },
+  {
+    "id": "walk-042",
+    "name": "a missing file heading after a browser check"
+  },
+  {
+    "id": "walk-043",
+    "name": "a missing file heading after a press does not end the walk"
+  },
+  {
+    "id": "walk-044",
+    "name": "an answered checkbox stalls until the page reloads"
+  },
+  {
+    "id": "walk-045",
+    "name": "a delayed fourth article step after an ad script loads"
+  },
+  {
+    "id": "walk-046",
+    "name": "a guarded anonymous part named by its own page"
+  },
+  {
+    "id": "walk-047",
+    "name": "a countdown revealing a covered Get Link with no close button"
   }
 ]
