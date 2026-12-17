@@ -77,9 +77,9 @@ const full = {
 	browser: "example",
 	base_s: 1,
 	elapsed_s: 30,
-	walk_overhead_s: 31,
-	total: 31,
-	passed: 31,
+	walk_overhead_s: scenarios.length,
+	total: scenarios.length,
+	passed: scenarios.length,
 	scenarios,
 };
 function compare(t, run, baseline) {
@@ -96,7 +96,7 @@ test("reject incomplete, duplicated, miscounted and partial reports", (t) => {
 		{ passed: 27, total: 27 },
 		{ isolated_ok: true, download_ok: true, canvas_det: true, outer_ge_inner: true, webdriver: false },
 		{ ...full, partial: true },
-		{ ...full, passed: 30 },
+		{ ...full, passed: scenarios.length - 1 },
 		{ ...full, scenarios: scenarios.slice(1) },
 		{ ...full, scenarios: scenarios.with(1, scenarios[0]) },
 		{ ...full, elapsed_s: -1 },
@@ -109,7 +109,7 @@ test("complete report and recovered gap", (t) => {
 	const first = scenarios[0];
 	const recovered = compare(
 		t,
-		{ ...full, passed: 30, scenarios: scenarios.with(0, { ...first, verdict: "GAP CLOSED" }) },
+		{ ...full, passed: scenarios.length - 1, scenarios: scenarios.with(0, { ...first, verdict: "GAP CLOSED" }) },
 		{ walk_suite: { scenarios: [{ ...first, verdict: "gap" }] } },
 	);
 	assert.equal(recovered.status, 0, recovered.stderr);

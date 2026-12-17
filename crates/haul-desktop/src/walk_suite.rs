@@ -381,6 +381,27 @@ const SCENARIOS: &[Scenario] = &[
         within: 20,
         gap: false,
     },
+    Scenario {
+        id: "walk-032",
+        name: "a next page that takes its time, beside a step that leads nowhere",
+        start: "short.localhost/slow",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/slowpage1"]),
+        floor: 5,
+        within: 15,
+        gap: false,
+    },
+    Scenario {
+        id: "walk-033",
+        name: "the last press allowed off its site, whose page takes its time",
+        start: "short.localhost/slow-away",
+        lists: true,
+        expect: Expect::LedTo(&["https://pixeldrain.com/u/slowaway1"]),
+        // Two steps that do nothing are pressed first.
+        floor: 11,
+        within: 25,
+        gap: false,
+    },
 ];
 
 /// An ad's empty layer over `#go` that takes every click for a pop-up and
@@ -395,6 +416,12 @@ addEventListener('load', () => {
 });
 document.addEventListener('click', () => window.open('http://ads.localhost:{P}/under', '_blank'), true);
 </script>"#;
+
+/// How long a slow page takes to answer: longer than a walk waits between
+/// two presses on one page. The browser answers no command while it waits
+/// for the page, which is all that keeps the walk from pressing the next
+/// step and losing it.
+const SLOW: Duration = Duration::from_secs(5);
 
 const BUTTON: &str = "font-size:20px;padding:10px 30px";
 
@@ -848,6 +875,30 @@ setTimeout(() => { location.href = '/moment-past'; }, 3000);
             ],
             body: vec![0; 4096],
         },
+        ("short.localhost", "GET", "/slow") => html(&format!(
+            r#"<title>Short</title><button style="{BUTTON}" onclick="location.href='/slow-next'">Get Link</button>
+<button style="{BUTTON}" onclick="location.href='/slow-back'">Continue</button>"#
+        )),
+        ("short.localhost", "GET", "/slow-next") => {
+            std::thread::sleep(SLOW);
+            html(&to("https://pixeldrain.com/u/slowpage1"))
+        }
+        ("short.localhost", "GET", "/slow-back") => {
+            html("<title>Short</title><p>Made-up words.</p>")
+        }
+        ("short.localhost", "GET", "/slow-away") => html(&format!(
+            r#"<title>Short</title><form action="http://articles.localhost:{{P}}/slow-away"><button style="{BUTTON}">Continue</button></form>"#
+        )),
+        ("articles.localhost", "GET", "/slow-away") => html(&format!(
+            r#"<title>Ten things</title><button style="{BUTTON}">Continue</button>
+<button style="{BUTTON}">Proceed</button>
+<button style="{BUTTON}" onclick="location.href='/slow-last'">Get Link</button>"#
+        )),
+        ("articles.localhost", "GET", "/slow-last") => {
+            std::thread::sleep(SLOW);
+            html(&to("https://pixeldrain.com/u/slowaway1"))
+        }
+
         ("ads.localhost", ..) => html("<title>An ad</title><p>An ad.</p>"),
         _ => Response {
             status: 404,

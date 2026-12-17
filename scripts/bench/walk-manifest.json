@@ -122,5 +122,13 @@
   {
     "id": "walk-031",
     "name": "a check page that starts over when its fields are looked up"
+  },
+  {
+    "id": "walk-032",
+    "name": "a next page that takes its time, beside a step that leads nowhere"
+  },
+  {
+    "id": "walk-033",
+    "name": "the last press allowed off its site, whose page takes its time"
   }
 ]

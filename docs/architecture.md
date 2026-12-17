@@ -116,7 +116,8 @@ Measured live against the debug stream and `HAUL_STAND_IN` stand-in server:
 ### Automated test suites covering this stack
 
 - `crates/haul-cdp/tests/cdp_suite.rs` + unit tests in `crates/haul-cdp/src/`: multiplexed CDP sessions, zero-JS `DOM.*` probing, reader-task `Fetch` + dialog handlers, `frameId`-scoped download routing, keep-alive `/json/version` parsing, concurrent `CookieJar` writes, `FallbackCache`, and optional live `HAUL_CHROMIUM` / `HAUL_OBSCURA` passes.
-- `crates/haul-desktop/src/walk_suite.rs`: 29-scenario real-browser walk, checkbox-gate, and CutCaptcha benchmark run on `windows-latest` CI.
+- `crates/haul-cdp/tests/reliability.rs`: event order, deadlines and cleanup against a mock browser, and with `HAUL_CHROMIUM` browser crashes, cancelled launches and context churn (`HAUL_SOAK` sets how many).
+- `crates/haul-desktop/src/walk_suite.rs`: 33-scenario real-browser walk, checkbox-gate, and CutCaptcha benchmark run on `windows-latest` CI.
 - `crates/haul-core/tests/engine/releases.rs` & `crates/haul-core/tests/suite.rs`: end-to-end release friction and host-resolver model suites.
 - `crates/haul-web/ui/src/lib/store.test.ts`: Vitest coverage for `applyProgress()` compact SSE delta patching and object-reference preservation.
 
