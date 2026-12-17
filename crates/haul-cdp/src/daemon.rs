@@ -534,6 +534,7 @@ impl BrowserDaemon {
         let _ = race_cancel(cancel, session.call("Page.enable", json!({}))).await?;
         let _ = race_cancel(cancel, session.call("DOM.enable", json!({}))).await?;
         let _ = race_cancel(cancel, session.call("Network.enable", json!({}))).await?;
+        let capture_order = self.cookies.begin_capture(site);
         if let Err(e) = race_cancel(cancel, self.cookies.restore_into(&session, site)).await? {
             tracing::debug!(site, error = %e, "could not restore persisted cookies");
         }
@@ -543,6 +544,7 @@ impl BrowserDaemon {
             client,
             session,
             cookies: self.cookies.clone(),
+            capture_order,
             site: site.to_string(),
             engine: self.config.kind,
             browser_context_id,
@@ -816,6 +818,7 @@ pub async fn pass_clearance_cancellable(
 
 /// An isolated pass session owned by a [`BrowserDaemon`].
 pub struct PassContext {
+    capture_order: crate::cookies::CaptureOrder,
     client: CdpClient,
     session: CdpSession,
     cookies: CookieJar,
@@ -889,11 +892,12 @@ impl PassContext {
     pub async fn finish(mut self) -> Result<Vec<StoredCookie>, String> {
         let saved = match self
             .cookies
-            .capture_from_context(
+            .capture_ordered(
                 &self.client,
                 &self.session,
                 Some(&self.browser_context_id),
                 &self.site,
+                &self.capture_order,
             )
             .await
         {

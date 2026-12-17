@@ -11,6 +11,23 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use std::{
+    collections::HashMap,
+    sync::{Arc, LazyLock, Mutex, Weak},
+};
+
+// Separate daemons can share a cookie directory. Keep ordering state only
+// while a pass or writer for this path is alive.
+type Writers = HashMap<PathBuf, Weak<Mutex<u64>>>;
+static WRITERS: LazyLock<Mutex<Writers>> = LazyLock::new(Mutex::default);
+static NEXT_PASS: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug)]
+pub(crate) struct CaptureOrder {
+    committed: Arc<Mutex<u64>>,
+    sequence: u64,
+}
+
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Short timeout for teardown cookie capture so a wedged browser cannot stall
@@ -180,9 +197,40 @@ impl CookieJar {
             .collect()
     }
 
+    pub(crate) fn begin_capture(&self, site: &str) -> CaptureOrder {
+        let path = self.path_for(site);
+        let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+        writers.retain(|_, entry| entry.strong_count() > 0);
+        let committed = writers
+            .get(&path)
+            .and_then(Weak::upgrade)
+            .unwrap_or_else(|| {
+                let state = Arc::new(Mutex::new(0));
+                writers.insert(path, Arc::downgrade(&state));
+                state
+            });
+        CaptureOrder {
+            committed,
+            sequence: NEXT_PASS.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
     /// Atomically writes non-expired cookies for `site` (including empty slices,
     /// so deleted or revoked cookies are not restored on the next pass).
     pub fn save(&self, site: &str, cookies: &[StoredCookie]) -> std::io::Result<()> {
+        self.save_ordered(site, cookies, &self.begin_capture(site))
+    }
+
+    fn save_ordered(
+        &self,
+        site: &str,
+        cookies: &[StoredCookie],
+        order: &CaptureOrder,
+    ) -> std::io::Result<()> {
+        let mut committed = order.committed.lock().unwrap_or_else(|e| e.into_inner());
+        if *committed >= order.sequence {
+            return Ok(());
+        }
         let now = unix_now();
         let live: Vec<&StoredCookie> = cookies
             .iter()
@@ -199,8 +247,11 @@ impl CookieJar {
             std::process::id()
         ));
         let json = serde_json::to_vec(&live).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &path)?;
+        if let Err(err) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, &path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        *committed = order.sequence;
         Ok(())
     }
 
@@ -249,6 +300,24 @@ impl CookieJar {
         browser_context_id: Option<&str>,
         site: &str,
     ) -> Result<Vec<StoredCookie>, String> {
+        self.capture_ordered(
+            client,
+            session,
+            browser_context_id,
+            site,
+            &self.begin_capture(site),
+        )
+        .await
+    }
+
+    pub(crate) async fn capture_ordered(
+        &self,
+        client: &CdpClient,
+        session: &CdpSession,
+        browser_context_id: Option<&str>,
+        site: &str,
+        order: &CaptureOrder,
+    ) -> Result<Vec<StoredCookie>, String> {
         let (reply, complete) = fetch_context_cookies(client, session, browser_context_id).await?;
         let raw_list = reply
             .get("cookies")
@@ -261,7 +330,7 @@ impl CookieJar {
             return Ok(captured);
         }
         let for_site = reconcile_for_site(site, &captured);
-        self.save(site, &for_site)
+        self.save_ordered(site, &for_site, order)
             .map_err(|e| format!("saving cookies for {site}: {e}"))?;
         Ok(captured)
     }
@@ -587,6 +656,32 @@ mod tests {
         let kept = reconcile_for_site("host.example", &captured);
         let names: Vec<&str> = kept.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["own", "sub", "local"]);
+    }
+
+    #[test]
+    fn late_capture_cannot_revive_deleted_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = CookieJar::new(dir.path());
+        let other = CookieJar::new(dir.path());
+        let site = "host.example";
+        let stale = jar.begin_capture(site);
+        let cookie =
+            StoredCookie::from_cdp(&json!({"name":"sid","value":"old","domain":site,"path":"/"}))
+                .unwrap();
+        other.save("HOST.example", &[]).unwrap();
+        jar.save_ordered(site, &[cookie], &stale).unwrap();
+        assert!(jar.load(site).is_empty());
+    }
+
+    #[test]
+    fn abandoned_pass_does_not_suppress_earlier_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar = CookieJar::new(dir.path());
+        let site = "host.example";
+        let first = jar.begin_capture(site);
+        drop(jar.begin_capture(site));
+        jar.save_ordered(site, &[], &first).unwrap();
+        assert_eq!(std::fs::read(jar.path_for(site)).unwrap(), b"[]");
     }
 
     #[test]

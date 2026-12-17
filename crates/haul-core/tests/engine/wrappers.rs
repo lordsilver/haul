@@ -835,8 +835,11 @@ async fn a_clearance_lets_haul_read_the_sites_waiting_containers() {
         .unwrap()
         .id
         .clone();
+    engine.page_cleared(&id, always, &["sid=stale".into()], None);
+    assert!(engine.takes_clearance(once) && engine.takes_clearance(always));
     engine.page_cleared(
         &id,
+        once,
         &["cf_clearance=ok; Path=/".to_string()],
         Some("Browser/1.0"),
     );
@@ -879,6 +882,7 @@ async fn a_site_whose_clearance_does_not_hold_is_read_in_the_browser() {
     let s = wrapper_settled(&engine, "passing").await;
     engine.page_cleared(
         &s.wrappers[0].id,
+        first,
         &["cf_clearance=ok; Path=/".to_string()],
         Some("Browser/1.0"),
     );

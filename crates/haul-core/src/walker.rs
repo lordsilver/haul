@@ -55,7 +55,7 @@ pub struct WalkEnd {
 /// One pass's walk.
 #[derive(Debug)]
 pub struct Walker {
-    proposal: Option<(String, bool, bool)>,
+    proposal: Option<(Step, bool, bool)>,
     dispatching: Option<Instant>,
     navigated: bool,
     attempted: Option<Instant>,
@@ -222,7 +222,12 @@ impl Walker {
         let foreign = !site.is_empty()
             && self.sites.first().is_some_and(|home| home != &site)
             && !crate::hosts::walk_ends_at(address);
+        // Preserve the full URL, but a scroll alone cannot restart a wait or retry clock.
+        let changed = without_fragment(address) != without_fragment(&self.page);
         if address != self.page {
+            self.page = address.to_string();
+        }
+        if changed {
             // The last press off the walk's site took it on to another page
             // (a fragment only scrolls): that press is given back.
             if self
@@ -235,7 +240,6 @@ impl Walker {
                 self.foreign_presses = self.foreign_presses.saturating_sub(1);
             }
             self.attempted = None;
-            self.page = address.to_string();
             self.previous_label = None;
             self.replacement = None;
             self.page_since = now;
@@ -246,7 +250,10 @@ impl Walker {
             self.replacement = None;
             let since = *self.captcha_since.get_or_insert(now);
             if now.duration_since(since) >= Self::CAPTCHA_FOR {
-                let tries = self.reloaded.entry(self.page.clone()).or_default();
+                let tries = self
+                    .reloaded
+                    .entry(without_fragment(&self.page).to_owned())
+                    .or_default();
                 if *tries >= Self::RELOADS {
                     // The last full challenge interval has elapsed too.
                     // An additional idle timeout would hold the slot with
@@ -336,13 +343,13 @@ impl Walker {
             }
         }
         self.attempted = Some(now);
-        self.proposal = Some((step.key.clone(), foreign, steps.len() == 1));
+        self.proposal = Some((step.clone(), foreign, steps.len() == 1));
         Next::Press(step)
     }
 
     /// A redirect can reach Fetch before the input acknowledgement.
     pub fn begin_dispatch(&mut self, step: &Step, now: Instant) -> bool {
-        if self.dispatching.is_some() || !self.proposal.as_ref().is_some_and(|p| p.0 == step.key) {
+        if self.dispatching.is_some() || self.proposal.as_ref().is_none_or(|p| &p.0 != step) {
             return false;
         }
         self.dispatching = Some(now);
@@ -351,6 +358,9 @@ impl Walker {
 
     /// Charge a proposal once after dispatch. Abandoned proposals only pace retries.
     pub fn finish_dispatch(&mut self, step: &Step, acknowledged: bool) -> bool {
+        if self.proposal.as_ref().is_none_or(|p| &p.0 != step) {
+            return false;
+        }
         let Some(now) = self.dispatching.take() else {
             return false;
         };
@@ -358,12 +368,9 @@ impl Walker {
             self.proposal = None;
             return false;
         }
-        let Some((key, foreign, single)) = self.proposal.take() else {
+        let Some((_, foreign, single)) = self.proposal.take() else {
             return false;
         };
-        if key != step.key {
-            return false;
-        }
         self.attempted = None;
         if foreign {
             self.foreign_presses += 1;
@@ -639,7 +646,10 @@ mod tests {
         assert_eq!(w.next(PAGE, &page, true, at(2 * wait + 2)), Next::Wait);
         // Keep the entire last interval, then hand the page over immediately.
         assert_eq!(w.next(PAGE, &page, true, at(3 * wait + 1)), Next::Wait);
-        assert_eq!(w.next(PAGE, &page, true, at(3 * wait + 2)), Next::Over);
+        assert_eq!(
+            w.next(&format!("{PAGE}#last"), &page, true, at(3 * wait + 2)),
+            Next::Over
+        );
         // Answered in time, the step is pressed.
         let mut w = Walker::new(t);
         assert_eq!(w.next(PAGE, &page, true, t), Next::Wait);
@@ -767,7 +777,37 @@ mod tests {
         );
     }
 
-    /// A press a dialog took instead does not count against its step.
+    #[test]
+    fn scrolling_does_not_restart_idle_or_challenge_clocks() {
+        let t = Instant::now();
+        let mut w = Walker::new(t);
+        let scroll = format!("{PAGE}#section");
+        assert_eq!(w.propose(PAGE, &[], false, t), Next::Wait);
+        assert_eq!(w.propose(&scroll, &[], false, t + Walker::IDLE), Next::Over);
+        assert_eq!(w.page, scroll);
+        let mut w = Walker::new(t);
+        assert_eq!(w.propose(PAGE, &[], true, t), Next::Wait);
+        assert_eq!(
+            w.propose(&scroll, &[], true, t + Walker::CAPTCHA_FOR),
+            Next::Reload
+        );
+    }
+
+    #[test]
+    fn mismatched_target_cannot_take_a_pending_dispatch() {
+        let t = Instant::now();
+        let mut w = Walker::new(t);
+        let page = steps(&["Continue"]);
+        let mut changed = page[0].clone();
+        changed.leads = Some("https://other.example/".into());
+        assert!(matches!(w.propose(PAGE, &page, false, t), Next::Press(_)));
+        assert!(!w.begin_dispatch(&changed, t));
+        assert!(w.begin_dispatch(&page[0], t));
+        assert!(!w.finish_dispatch(&changed, true));
+        assert!(w.finish_dispatch(&page[0], true));
+        assert_eq!(w.presses(), 1);
+    }
+
     #[test]
     fn dispatch_and_navigation_are_reconciled_once() {
         let t = Instant::now();

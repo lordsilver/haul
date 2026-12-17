@@ -686,12 +686,18 @@ impl Engine {
     /// waiting for a pass are read by Haul again, as before the site put the
     /// check in front of them. Called within the async runtime: a wrapper's
     /// unwrapping starts as a task.
-    pub fn page_cleared(&self, id: &str, cookies: &[String], user_agent: Option<&str>) {
-        let Some(page) = self.page_for(id) else {
+    pub fn page_cleared(
+        &self,
+        id: &str,
+        expected: &str,
+        cookies: &[String],
+        user_agent: Option<&str>,
+    ) {
+        let mut st = self.lock();
+        let Some(page) = self.page_for_locked(&st, id).filter(|p| p == expected) else {
             return;
         };
         let site = hosts::site_of(&page);
-        let mut st = self.lock();
         self.http_for(&hosts::host_of(&page), &st)
             .add_clearance(&page, cookies, user_agent);
         let waiting: Vec<String> = st
@@ -1160,11 +1166,13 @@ impl Engine {
     /// being passed out of sight): prefers the active untried pass mirror,
     /// then any mirror whose host did not ask the address to wait.
     pub fn page_for(&self, id: &str) -> Option<String> {
-        let st = self.lock();
+        self.page_for_locked(&self.lock(), id)
+    }
+    fn page_for_locked(&self, st: &State, id: &str) -> Option<String> {
         let it = st.items.get(id)?;
         let now = Instant::now();
-        if self.passing(&st, it, now)
-            && let Some(page) = self.next_pass_page(&st, it, now)
+        if self.passing(st, it, now)
+            && let Some(page) = self.next_pass_page(st, it, now)
         {
             return Some(page.to_string());
         }
@@ -1174,7 +1182,7 @@ impl Engine {
                 .filter(|m| it.manual_urls.contains(m.as_str()))
         };
         open()
-            .find(|m| self.pass_held_for(&st, it, m, now).is_none())
+            .find(|m| self.pass_held_for(st, it, m, now).is_none())
             .or_else(|| open().next())
             .or_else(|| it.mirrors.first())
             .map(|m| m.url.clone())

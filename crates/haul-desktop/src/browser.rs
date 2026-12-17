@@ -397,7 +397,7 @@ impl Browser {
                 }
                 Ended::Page(chromium::Outcome::Cleared { cookies, agent }) => {
                     tracing::info!(item = %id, "{host} let the browser past its check: Haul reads {url} itself");
-                    engine.page_cleared(&id, &cookies, agent.as_deref());
+                    engine.page_cleared(&id, &url, &cookies, agent.as_deref());
                 }
                 Ended::Page(chromium::Outcome::Listed) => {
                     tracing::info!("took the links {url} shows");
