@@ -352,19 +352,19 @@ fn shield_name(headers: &reqwest::header::HeaderMap, page: &str) -> Option<&'sta
 /// The solver's per-round deadline: a round ends the moment its page
 /// settles, so a well-behaved check clears in seconds; the ceiling is this
 /// wait times the rounds, which the engine's own waits take up.
-#[cfg(feature = "cf-solver")]
+#[cfg(feature = "challenge-solver")]
 const SOLVE_WAIT_SECONDS: u64 = 8;
 
 /// How many solves run at once. A solve keeps a V8 heap to itself, capped
 /// near 200 MiB, and a host's checks arrive in a storm — 32 downloads at
 /// once — which would start that many heaps together; the rest of the
 /// solves wait here for a free one.
-#[cfg(feature = "cf-solver")]
+#[cfg(feature = "challenge-solver")]
 static SOLVE_SLOTS: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(4));
 
 /// Capacity follows the blocking job even when its async caller disappears.
-#[cfg(any(feature = "cf-solver", test))]
+#[cfg(any(feature = "challenge-solver", test))]
 async fn run_worker<T: Send + 'static>(
     slots: &'static tokio::sync::Semaphore,
     work: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> T + Send + 'static,
@@ -452,17 +452,17 @@ struct Attempt {
 
 #[derive(Debug, PartialEq, Eq)]
 enum SolverStatus {
-    #[cfg(not(feature = "cf-solver"))]
+    #[cfg(not(feature = "challenge-solver"))]
     Unavailable,
-    #[cfg(feature = "cf-solver")]
+    #[cfg(feature = "challenge-solver")]
     WorkerFailed,
-    #[cfg(feature = "cf-solver")]
-    Verdict(research_cf::Verdict),
-    #[cfg(feature = "cf-solver")]
+    #[cfg(feature = "challenge-solver")]
+    Verdict(challenge_solver::Verdict),
+    #[cfg(feature = "challenge-solver")]
     Error(SolverError),
 }
 
-#[cfg(feature = "cf-solver")]
+#[cfg(feature = "challenge-solver")]
 #[derive(Debug, PartialEq, Eq)]
 enum SolverError {
     Target,
@@ -477,10 +477,10 @@ enum SolverError {
     Cancelled,
 }
 
-#[cfg(feature = "cf-solver")]
-impl From<research_cf::Error> for SolverError {
-    fn from(error: research_cf::Error) -> Self {
-        use research_cf::Error;
+#[cfg(feature = "challenge-solver")]
+impl From<challenge_solver::Error> for SolverError {
+    fn from(error: challenge_solver::Error) -> Self {
+        use challenge_solver::Error;
         match error {
             Error::Target(_) => Self::Target,
             Error::Country(_) => Self::Country,
@@ -496,7 +496,7 @@ impl From<research_cf::Error> for SolverError {
     }
 }
 
-#[cfg(feature = "cf-solver")]
+#[cfg(feature = "challenge-solver")]
 async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Attempt {
     // Where the solver sends its own requests: the stand-in's in stand-in
     // mode, else the real site — the URL as it is, for an address or a
@@ -506,14 +506,14 @@ async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Attempt {
     // The solver blocks, running V8 on a thread of its own: off the
     // runtime's threads, as any blocking work goes.
     let result = run_worker(&SOLVE_SLOTS, move |cancel| {
-        let mut options = research_cf::Options::new(target)
+        let mut options = challenge_solver::Options::new(target)
             .with_cancel(cancel)
             .with_wait(std::time::Duration::from_secs(SOLVE_WAIT_SECONDS))
             .with_stall_limit(std::time::Duration::from_secs(5));
         if let Some(proxy) = proxy {
             options = options.with_proxy(proxy);
         }
-        research_cf::solve(&options)
+        challenge_solver::solve(&options)
     })
     .await;
     match result {
@@ -540,7 +540,7 @@ async fn solve_challenge(cx: &Cx<'_>, url: &str) -> Attempt {
     }
 }
 
-#[cfg(not(feature = "cf-solver"))]
+#[cfg(not(feature = "challenge-solver"))]
 async fn solve_challenge(_cx: &Cx<'_>, _url: &str) -> Attempt {
     Attempt {
         status: SolverStatus::Unavailable,

@@ -1,6 +1,6 @@
 [package]
-name = "cf-solver"
-description = "Vendored Cloudflare challenge solver (research_cf): a headless V8 engine that solves CF challenges and hands out the clearance cookies and headers"
+name = "challenge-solver"
+description = "Vendored solver for browser checks (Cloudflare, AWS WAF): a headless V8 engine that runs them and hands out the clearance cookies and headers"
 # Vendored from cloudflare-challenge-solver 0.1.0 (research_cf lib); the
 # Windows-only ICU zone wrapping is cfg-gated in src/session.rs.
 version.workspace = true
@@ -10,16 +10,16 @@ repository.workspace = true
 publish = false
 
 [lib]
-name = "research_cf"
+name = "challenge_solver"
 path = "src/lib.rs"
 
 [[bin]]
-name = "cf-solve"
-path = "src/bin/cf-solve.rs"
+name = "challenge-solve"
+path = "src/bin/challenge-solve.rs"
 
 [[bin]]
-name = "cf-sites"
-path = "src/bin/cf-sites.rs"
+name = "challenge-sites"
+path = "src/bin/challenge-sites.rs"
 
 [dependencies]
 brotli = "8"

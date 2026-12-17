@@ -1,8 +1,8 @@
-use research_cf::{DEFAULT_TUNNEL, Error, Options, Outcome};
+use challenge_solver::{DEFAULT_TUNNEL, Error, Options, Outcome};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: cf-solve <url> [--wait seconds] [--machine directory] [--proxy url] [--tunnel] [--seed number] [--country code] [--detect-country] [--synthetic] [--unsafe-gpu] [--clearance] [--minimal] [--rounds n] [--refresh n] [--repeat n] [--concurrency n] [--v8-flags flags]\nattempts Cloudflare checks and AWS WAF challenges (202/405) alike";
+const USAGE: &str = "usage: challenge-solve <url> [--wait seconds] [--machine directory] [--proxy url] [--tunnel] [--seed number] [--country code] [--detect-country] [--synthetic] [--unsafe-gpu] [--clearance] [--minimal] [--rounds n] [--refresh n] [--repeat n] [--concurrency n] [--v8-flags flags]\nattempts Cloudflare checks and AWS WAF challenges (202/405) alike";
 
 fn number(arguments: &[String], name: &str) -> usize {
     arguments
@@ -36,7 +36,7 @@ fn main() -> ExitCode {
     if repeat > 1 || concurrency > 1 {
         return load(options, repeat.max(1), concurrency.max(1));
     }
-    match research_cf::solve(&options) {
+    match challenge_solver::solve(&options) {
         Ok(outcome) => {
             if minimal {
                 println!("{}", outcome.status_line());
@@ -55,7 +55,7 @@ fn main() -> ExitCode {
             }
             let mut refreshed = true;
             for round in 0..refreshes {
-                match research_cf::refresh(&options, &outcome.body) {
+                match challenge_solver::refresh(&options, &outcome.body) {
                     Ok(refresh) => {
                         let cookie = refresh
                             .cookie
@@ -113,7 +113,7 @@ fn load(options: Options, repeat: usize, concurrency: usize) -> ExitCode {
         .map(|index| options.clone().with_seed(base.wrapping_add(index as u64)))
         .collect();
     let started = Instant::now();
-    let results = research_cf::solve_many(jobs, concurrency);
+    let results = challenge_solver::solve_many(jobs, concurrency);
     let wall = started.elapsed().as_secs_f64();
     let mut times: Vec<f64> = Vec::new();
     let mut passed = 0;
@@ -126,7 +126,7 @@ fn load(options: Options, repeat: usize, concurrency: usize) -> ExitCode {
                 if outcome.cleared {
                     passed += 1;
                 }
-                if outcome.verdict == research_cf::Verdict::Escalated {
+                if outcome.verdict == challenge_solver::Verdict::Escalated {
                     escalated += 1;
                 }
             }

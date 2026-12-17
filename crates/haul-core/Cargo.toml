@@ -14,7 +14,7 @@ base64 = "0.23.1"
 bytes = "1.12.1"
 http = "1.5.0"
 cbc = "0.2.1"
-cf-solver = { path = "../cf-solver", optional = true }
+challenge-solver = { path = "../challenge-solver", optional = true }
 ctr = "0.10.1"
 dirs = "7.0.0"
 iana-time-zone = "0.1.65"
@@ -52,11 +52,11 @@ libc = "0.2.190"
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [features]
-default = ["cf-solver"]
+default = ["challenge-solver"]
 # In-process V8/wreq challenge solver. On by default so headless and desktop
 # builds keep full coverage; disable with `--no-default-features` to drop V8
 # and BoringSSL from the dependency graph.
-cf-solver = ["dep:cf-solver"]
+challenge-solver = ["dep:challenge-solver"]
 # What the integration tests reach into the engine with; never in a build.
 test-hooks = []
 

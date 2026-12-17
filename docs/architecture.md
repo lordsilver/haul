@@ -3,7 +3,7 @@
 Haul is a multi-host download manager split into five Rust crates and an embedded web UI:
 
 - `crates/haul-core`: queue engine, mirror selection, host/wrapper/paste resolvers, TLS impersonation (`primp`), ad blocking (`adblock-rust`), shortener walker (`walker`), download-button presser (`presser`), CutCaptcha jigsaw solver (`jigsaw`), local SOCKS5 proxy bridge, and archive extraction.
-- `crates/cf-solver`: optional default-on vendored Cloudflare challenge solver (`wreq` + BoringSSL + `v8`), gated behind `haul-core`'s `cf-solver` feature.
+- `crates/challenge-solver`: optional default-on vendored solver for Cloudflare and AWS WAF challenges (`wreq` + BoringSSL + `v8`), gated behind `haul-core`'s `challenge-solver` feature.
 - `crates/haul-cdp`: standalone async, multiplexed Chrome DevTools Protocol (CDP) driver with zero Tauri/GTK dependencies (`CdpClient`, `CdpSession`, `BrowserDaemon`, `DaemonPool`, `CookieJar`, pure-CDP `DOM.*` prober, link-listing and shortener-walk runners).
 - `crates/haul-web`: loopback HTTP API, server-sent events (`state`, `progress`, `notice`), debug stream (`/api/debug/*`), and the embedded React/TypeScript web UI (`crates/haul-web/ui/dist`).
 - `crates/haul-desktop`: Tauri desktop wrapper (main window, system tray, native notifications, clipboard watcher, interactive **Open here** WebView windows, and background browser-pass orchestration via `haul-cdp`).
@@ -14,7 +14,7 @@ Before opening any browser, Haul tries progressively heavier layers and stops at
 
 1. **Plain HTTP (`reqwest`)**: host APIs, link checkers, and direct page fetches.
 2. **Browser TLS impersonation (`primp` Chrome 158 handshake)**: when a page returns `cf-mitigated: challenge` on the TLS handshake, Haul retries the lookup with a Chrome 158 TLS fingerprint before touching a browser (`buzzheavier.com`, `fuckingfast.co`, and `fuckingfast.net` resolve here without a browser).
-3. **In-process solver (`cf-solver`)**: attempts non-interactive Cloudflare/AWS WAF challenges in process when applicable.
+3. **In-process solver (`challenge-solver`)**: attempts non-interactive Cloudflare/AWS WAF challenges in process when applicable.
 4. **Background browser pass (`haul-cdp` + bundled Chromium / Edge / Chrome)**: opens the page out of sight in an isolated `BrowserContext` to clear checks, read JS-rendered listings, solve CutCaptcha widgets, or walk multi-hop shorteners.
 5. **Interactive **Open here** window (WebView2 / WebKitGTK)**: only when a gate requires a person (such as an image grid puzzle or a stalled challenge).
 
@@ -126,5 +126,5 @@ Measured live against the debug stream and `HAUL_STAND_IN` stand-in server:
 - **Single-daemon failure blast radius:** because concurrent passes share one `chrome.exe` daemon per `(exe, headless)`, a hard browser-process crash interrupts every in-flight pass on that daemon at once. `BrowserDaemon::client()` detects the dead child/socket and respawns cleanly on the next pass, and Haul retries closed passes automatically.
 - **Context-wide cookie persistence:** `CookieJar::capture_from_context()` captures complete isolated-context cookie state via `Storage.getCookies` (falling back to `Network.getAllCookies` and `Network.getCookies` on engines without `Storage.getCookies`), reconciles cookies by site, and persists successful empty captures so expired or revoked sessions are not restored on subsequent passes while preserving on-disk cookies if capture fails.
 - **Obscura isolated-world gap:** `haul-cdp` supports `HAUL_OBSCURA` with per-site `FallbackCache` escalation to Chromium, but Obscura v0.2.9 still leaks page markers across `Page.createIsolatedWorld`, so bundled `ungoogled-chromium` (and Edge/Chrome) remain the production pass engine.
-- **Multiple HTTP/TLS stacks:** `cf-solver` brings `wreq` + BoringSSL + `v8` alongside `reqwest` (`rustls`) and `primp` (`primp-rustls`). Keeping `cf-solver` feature-gated defers TLS-stack consolidation until the solver interface settles (see [Decisions](decisions.md#feature-gating-cf-solver-instead-of-consolidating-tls-stacks)).
+- **Multiple HTTP/TLS stacks:** `challenge-solver` brings `wreq` + BoringSSL + `v8` alongside `reqwest` (`rustls`) and `primp` (`primp-rustls`). Keeping `challenge-solver` feature-gated defers TLS-stack consolidation until the solver interface settles (see [Decisions](decisions.md#feature-gating-challenge-solver-instead-of-consolidating-tls-stacks)).
 - **Windows-only paths need Windows verification:** Linux CI does not exercise `WinJob`, `taskbar::hide`, `ShellExecuteExW`, or real Windows Chromium DevTools behavior. Keep live Windows checks (`walk_suite` on `windows-latest` CI, `HAUL_CHROMIUM` `cdp_suite` via `cargo xwin`, and `windows-test-build.yml` + `haul-windows-test`) in the loop when changing `haul-cdp` or `haul-desktop`.

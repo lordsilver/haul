@@ -24,7 +24,7 @@ pub fn solve_many(jobs: Vec<Options>, concurrency: usize) -> Vec<Result<Outcome,
         let results = results.clone();
         let guard = PermitGuard(permits.clone());
         let handle = std::thread::Builder::new()
-            .name(format!("cf-solve-{index}"))
+            .name(format!("challenge-solve-{index}"))
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
                 let _permit = guard;

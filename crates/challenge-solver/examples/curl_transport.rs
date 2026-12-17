@@ -1,4 +1,4 @@
-use research_cf::{HttpRequest, HttpResponse, Options, Reply, Transport};
+use challenge_solver::{HttpRequest, HttpResponse, Options, Reply, Transport};
 use std::io::Write;
 use std::process::Command;
 use std::sync::Arc;
@@ -93,7 +93,7 @@ fn main() {
         counter: AtomicU64::new(0),
     });
     let options = Options::new(url).with_transport(transport);
-    match research_cf::solve(&options) {
+    match challenge_solver::solve(&options) {
         Ok(outcome) => {
             println!("{}", outcome.body.trim_end());
             eprintln!(

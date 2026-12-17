@@ -2154,7 +2154,7 @@ async fn buzzheavier_gofile_rootz_and_rapidgator_edge_cases() {
 /// the clearance on the browser pass's path. Drop either half of the hand-off
 /// and the re-fetch is challenged again, and the resolve escalates to a person
 /// instead of returning the file.
-#[cfg(feature = "cf-solver")]
+#[cfg(feature = "challenge-solver")]
 #[tokio::test]
 async fn generic_clears_a_check_with_the_solver_and_hands_the_clearance_on() {
     let body = "<html><head><script>location.reload()</script></head></html>";
@@ -2260,7 +2260,7 @@ async fn generic_escalates_when_the_solver_cannot_clear_a_check() {
 /// or the press from the page realm and the reload never comes, the rounds
 /// run out, and the resolve escalates to a person instead of returning the
 /// file.
-#[cfg(feature = "cf-solver")]
+#[cfg(feature = "challenge-solver")]
 #[tokio::test]
 async fn generic_clears_a_button_prompt_with_the_solver() {
     let body = "<html><head><script>postMessage({ event: 'interactiveBegin' }, '*')</script></head><body><button id='verify'>Verify</button><script>document.getElementById('verify').addEventListener('click', () => location.reload())</script></body></html>";
@@ -2361,7 +2361,7 @@ async fn generic_escalates_when_a_button_prompt_never_clears() {
 /// WAF answer, the solver runs its page and returns the token, and
 /// `add_clearance` hands it on. Any link dropped and the re-fetch is
 /// challenged again, and the resolve escalates to a person.
-#[cfg(feature = "cf-solver")]
+#[cfg(feature = "challenge-solver")]
 #[tokio::test]
 async fn generic_clears_an_aws_waf_check_with_the_solver() {
     let body = "<html><head><script>document.cookie = 'aws-waf-token=solver-waf-token; Path=/'; location.reload();</script></head></html>";

@@ -29,8 +29,8 @@ tracing = "0.1.44"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 
 [features]
-default = ["cf-solver"]
-cf-solver = ["haul-core/cf-solver"]
+default = ["challenge-solver"]
+challenge-solver = ["haul-core/challenge-solver"]
 
 [dev-dependencies]
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart"] }

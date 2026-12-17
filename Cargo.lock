@@ -790,25 +790,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cf-solver"
-version = "0.13.0"
-dependencies = [
- "brotli 8.0.4",
- "flate2",
- "getrandom 0.4.3",
- "html5ever 0.40.1",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "url",
- "v8",
- "wreq",
- "wreq-util",
- "zstd 0.13.6",
-]
-
-[[package]]
 name = "cfb"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -850,6 +831,25 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "challenge-solver"
+version = "0.13.0"
+dependencies = [
+ "brotli 8.0.4",
+ "flate2",
+ "getrandom 0.4.3",
+ "html5ever 0.40.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "url",
+ "v8",
+ "wreq",
+ "wreq-util",
+ "zstd 0.13.6",
 ]
 
 [[package]]
@@ -2226,7 +2226,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cbc",
- "cf-solver",
+ "challenge-solver",
  "ctr",
  "dirs",
  "futures-util",

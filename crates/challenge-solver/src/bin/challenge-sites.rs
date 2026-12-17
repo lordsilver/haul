@@ -1,8 +1,8 @@
-use research_cf::{DEFAULT_TUNNEL, Options};
+use challenge_solver::{DEFAULT_TUNNEL, Options};
 use std::process::ExitCode;
 use std::time::Duration;
 
-const USAGE: &str = "usage: cf-sites [list] [--tunnel] [--proxy url] [--wait seconds] [--synthetic] [--only substring]";
+const USAGE: &str = "usage: challenge-sites [list] [--tunnel] [--proxy url] [--wait seconds] [--synthetic] [--only substring]";
 const DEFAULT_LIST: &str = "tests/sites.txt";
 
 struct Site {
@@ -103,7 +103,7 @@ fn main() -> ExitCode {
             options = options.with_synthetic_identity();
         }
         ran += 1;
-        match research_cf::solve(&options) {
+        match challenge_solver::solve(&options) {
             Ok(outcome) => {
                 let status_ok = outcome.status == site.status;
                 let marker_ok = outcome.body.contains(&site.marker);
