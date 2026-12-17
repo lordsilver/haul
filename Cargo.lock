@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "challenge-solver"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "brotli 8.0.4",
  "flate2",
@@ -2202,7 +2202,7 @@ dependencies = [
 
 [[package]]
 name = "haul-cdp"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "futures-util",
  "lol_html",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "haul-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "adblock",
  "aes",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "haul-desktop"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "arboard",
  "base64 0.23.1",
@@ -2288,7 +2288,7 @@ dependencies = [
 
 [[package]]
 name = "haul-web"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "axum",
  "clap",
