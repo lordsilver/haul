@@ -18,13 +18,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use url::Url;
 
 use crate::{
     client::{CdpEvent, CdpSession, EventInterest, parse_download_will_begin},
     cookies::StoredCookie,
-    daemon::{BrowserDaemon, CancelSignal, OpenError},
+    daemon::{Bounded, BrowserDaemon, CancelSignal, OpenError, bounded},
     listing::{enable_document_guard, resolve_http_url, strip_tags},
     probe::{self, Rect},
 };
@@ -459,32 +459,97 @@ pub async fn pass_walk_cancellable(
     let _ = enable_document_guard(pass.session()).await;
     let _ = pass.enable_download_events().await;
 
-    let nav_res = match cancel {
-        Some(c) => {
-            c.race(pass.session().call("Page.navigate", json!({ "url": url })))
-                .await
-        }
-        None => Some(
-            pass.session()
-                .call("Page.navigate", json!({ "url": url }))
-                .await,
-        ),
-    };
-    match nav_res {
-        None => {
+    match pass.navigate(url, cancel).await {
+        Ok(true) => {}
+        Ok(false) => {
             pass.dispose().await;
             return Ok(WalkOutcome::Stopped);
         }
-        Some(Err(e)) => {
+        Err(e) => {
             pass.dispose().await;
             return Err(e);
         }
-        Some(Ok(_)) => {}
     }
 
-    let home_host = host_of(url);
     let deadline = Instant::now() + config.timeout;
-    let poll = Duration::from_millis(200);
+    let mut tracker = WalkEventTracker::new(pass.target_id());
+    let walked = walk_pages(
+        pass.session_mut(),
+        url,
+        &config,
+        &mut tracker,
+        &is_stopped,
+        is_target,
+    );
+    let ended = match bounded(cancel, deadline, walked).await {
+        Bounded::Done(Ok(ended)) => ended,
+        Bounded::Done(Err(e)) => {
+            pass.dispose().await;
+            return Err(format!("browser daemon disconnected during walk: {e}"));
+        }
+        Bounded::Cancelled => Ended::Stopped,
+        // A file that began while the last command ran is still an answer.
+        Bounded::TimedOut => {
+            let mut file = None;
+            for _ in 0..pass.session().buffered_events() {
+                let Some(ev) = pass.session_mut().try_recv_event() else {
+                    break;
+                };
+                file = file.or_else(|| tracker.observe(&ev));
+            }
+            file.map_or(Ended::TimedOut, |(url, name)| Ended::File(url, name))
+        }
+    };
+    Ok(match ended {
+        Ended::Stopped => {
+            pass.dispose().await;
+            WalkOutcome::Stopped
+        }
+        Ended::File(url, name) => {
+            let agent = probe::user_agent(pass.session()).await;
+            let cookies = pass.finish().await.unwrap_or_default();
+            WalkOutcome::File {
+                url,
+                name,
+                cookies,
+                agent,
+            }
+        }
+        Ended::LedTo(to) => {
+            let _ = pass.finish().await;
+            WalkOutcome::LedTo(to)
+        }
+        Ended::Settled => {
+            let _ = pass.finish().await;
+            WalkOutcome::Settled
+        }
+        Ended::TimedOut => {
+            let _ = pass.finish().await;
+            WalkOutcome::TimedOut
+        }
+    })
+}
+
+/// How [`walk_pages`] ended, before the pass is closed.
+enum Ended {
+    LedTo(Vec<String>),
+    File(String, Option<String>),
+    Settled,
+    Stopped,
+    TimedOut,
+}
+
+/// The walk itself. Runs until it is dropped at the pass's deadline.
+async fn walk_pages(
+    session: &mut CdpSession,
+    url: &str,
+    config: &WalkConfig,
+    tracker: &mut WalkEventTracker,
+    is_stopped: &(dyn Fn() -> bool + Sync),
+    is_target: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<Ended, String> {
+    const POLL: Duration = Duration::from_millis(200);
+    let home_host = host_of(url);
     let mut current_page = String::new();
     let mut page_since = Instant::now();
     let mut busy_since = Instant::now();
@@ -492,66 +557,31 @@ pub async fn pass_walk_cancellable(
     let mut total_presses = 0u32;
     let mut foreign_presses = 0u32;
     let mut pressed: HashMap<(String, String), u32> = HashMap::new();
-    let mut tracker = WalkEventTracker::new(pass.target_id());
+    let mut next_poll = Instant::now() + POLL;
 
-    while Instant::now() < deadline {
+    loop {
+        // React at once to navigations, loads and downloads. Other traffic
+        // neither brings the next look forward nor puts it off.
+        let mut download = None;
+        probe::wait_turn(session, next_poll, |ev| {
+            download = tracker.observe(ev);
+            download.is_some() || probe::page_moved(ev)
+        })
+        .await?;
+        next_poll = Instant::now() + POLL;
         if is_stopped() {
-            pass.dispose().await;
-            return Ok(WalkOutcome::Stopped);
+            return Ok(Ended::Stopped);
+        }
+        if let Some((url, name)) = download {
+            return Ok(Ended::File(url, name));
         }
 
-        // Event-driven wait: react immediately to navigations, load events,
-        // and real downloads without blind sleeps.
-        let step = deadline.saturating_duration_since(Instant::now()).min(poll);
-        let mut download: Option<(String, Option<String>)> = None;
-        let maybe_ev = match cancel {
-            Some(c) => match c.race(pass.session_mut().recv_event_timeout(step)).await {
-                Some(ev) => ev,
-                None => {
-                    pass.dispose().await;
-                    return Ok(WalkOutcome::Stopped);
-                }
-            },
-            None => pass.session_mut().recv_event_timeout(step).await,
-        };
-        if let Some(ev) = maybe_ev {
-            if let Some(att) = tracker.observe(&ev) {
-                download = Some(att);
-            }
-            for _ in 0..64 {
-                let Some(more) = pass.session_mut().try_recv_event() else {
-                    break;
-                };
-                if let Some(att) = tracker.observe(&more)
-                    && download.is_none()
-                {
-                    download = Some(att);
-                }
-            }
-        }
-        if let Some((dl_url, name)) = download {
-            let agent = probe::user_agent(pass.session()).await;
-            let cookies = pass.finish().await.unwrap_or_default();
-            return Ok(WalkOutcome::File {
-                url: dl_url,
-                name,
-                cookies,
-                agent,
-            });
-        }
-
-        if !pass.session().client().is_connected() {
-            pass.dispose().await;
-            return Err("browser daemon disconnected during walk".into());
-        }
-
-        let cur_url = probe::current_url(pass.session()).await.unwrap_or_default();
+        let cur_url = probe::current_url(session).await.unwrap_or_default();
         if cur_url.is_empty() || cur_url == "about:blank" {
             continue;
         }
         if is_target(&cur_url) {
-            let _ = pass.finish().await;
-            return Ok(WalkOutcome::LedTo(vec![cur_url]));
+            return Ok(Ended::LedTo(vec![cur_url]));
         }
         if cur_url != current_page {
             current_page = cur_url.clone();
@@ -560,15 +590,12 @@ pub async fn pass_walk_cancellable(
         }
 
         // Check-quiet: never probe steps while an interstitial check is active.
-        if probe::is_interstitial_check(pass.session())
-            .await
-            .unwrap_or(false)
-        {
+        if probe::is_interstitial_check(session).await.unwrap_or(false) {
             busy_since = Instant::now();
             continue;
         }
 
-        let Ok(steps) = discover_steps(pass.session()).await else {
+        let Ok(steps) = discover_steps(session).await else {
             continue;
         };
 
@@ -584,8 +611,7 @@ pub async fn pass_walk_cancellable(
             }
         }
         if !targets.is_empty() {
-            let _ = pass.finish().await;
-            return Ok(WalkOutcome::LedTo(targets));
+            return Ok(Ended::LedTo(targets));
         }
 
         // Wait between presses (shorter settle right after a page navigation).
@@ -599,8 +625,7 @@ pub async fn pass_walk_cancellable(
         let cur_host = host_of(&current_page);
         let foreign = !home_host.is_empty() && !cur_host.is_empty() && cur_host != home_host;
         if foreign && foreign_presses >= config.max_foreign_presses {
-            let _ = pass.finish().await;
-            return Ok(WalkOutcome::Settled);
+            return Ok(Ended::Settled);
         }
 
         let next_step = steps
@@ -627,16 +652,12 @@ pub async fn pass_walk_cancellable(
 
         let Some(chosen) = next_step else {
             if busy_since.elapsed() >= config.idle_timeout {
-                let _ = pass.finish().await;
-                return Ok(WalkOutcome::Settled);
+                return Ok(Ended::Settled);
             }
             continue;
         };
 
-        if probe::click_node(pass.session(), chosen.node_id)
-            .await
-            .is_ok()
-        {
+        if probe::click_node(session, chosen.node_id).await.is_ok() {
             *pressed
                 .entry((current_page.clone(), chosen.key.clone()))
                 .or_default() += 1;
@@ -648,13 +669,12 @@ pub async fn pass_walk_cancellable(
             busy_since = Instant::now();
         }
     }
-
-    let _ = pass.finish().await;
-    Ok(WalkOutcome::TimedOut)
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]

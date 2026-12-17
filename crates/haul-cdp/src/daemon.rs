@@ -22,7 +22,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     process::{Child, Command},
-    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore},
+    sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, oneshot},
 };
 
 use crate::{
@@ -115,6 +115,28 @@ async fn race_cancel<F: Future>(
     match cancel {
         Some(c) => c.race(fut).await.ok_or(OpenError::Cancelled),
         None => Ok(fut.await),
+    }
+}
+
+/// How a pass's own work ended ([`bounded`]).
+pub(crate) enum Bounded<T> {
+    Done(T),
+    TimedOut,
+    Cancelled,
+}
+
+/// Runs a pass's work to its end, its cancellation or `deadline`, whichever
+/// comes first, dropping it where it stands: no command it awaits can hold
+/// the pass past either.
+pub(crate) async fn bounded<F: Future>(
+    cancel: Option<&CancelSignal>,
+    deadline: Instant,
+    work: F,
+) -> Bounded<F::Output> {
+    match race_cancel(cancel, tokio::time::timeout_at(deadline.into(), work)).await {
+        Ok(Ok(out)) => Bounded::Done(out),
+        Ok(Err(_)) => Bounded::TimedOut,
+        Err(_) => Bounded::Cancelled,
     }
 }
 
@@ -369,71 +391,31 @@ pub fn obscura_fallback() -> &'static FallbackCache {
 
 /// Single long-lived browser daemon hosting isolated pass contexts.
 pub struct BrowserDaemon {
-    config: DaemonConfig,
+    host: Arc<Host>,
     cookies: CookieJar,
     permits: Arc<Semaphore>,
+}
+
+/// The browser process, apart from the passes that ask for it: a launch goes
+/// on when the pass that started it is cancelled.
+struct Host {
+    config: DaemonConfig,
     running: Mutex<Option<RunningDaemon>>,
+    /// Ends a launch under way at shutdown.
+    stopping: Notify,
     alive: AtomicBool,
     pid: AtomicU32,
     browser_name: std::sync::Mutex<Option<String>>,
 }
 
-impl BrowserDaemon {
-    pub fn new(config: DaemonConfig) -> Self {
-        let concurrency = config.max_concurrency.max(1);
-        let cookies = CookieJar::new(&config.cookies_dir);
-        Self {
-            config,
-            cookies,
-            permits: Arc::new(Semaphore::new(concurrency)),
-            running: Mutex::new(None),
-            alive: AtomicBool::new(false),
-            pid: AtomicU32::new(0),
-            browser_name: std::sync::Mutex::new(None),
-        }
-    }
-
-    pub fn kind(&self) -> EngineKind {
-        self.config.kind
-    }
-
-    pub fn headless(&self) -> bool {
-        self.config.headless
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
-    }
-
-    pub fn pid(&self) -> Option<u32> {
-        let p = self.pid.load(Ordering::Acquire);
-        (p != 0).then_some(p)
-    }
-
-    pub fn browser_name(&self) -> Option<String> {
-        self.browser_name
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    pub fn max_concurrency(&self) -> usize {
-        self.config.max_concurrency.max(1)
-    }
-
-    /// Number of passes currently holding a context in this daemon.
-    pub fn active_passes(&self) -> usize {
-        self.max_concurrency()
-            .saturating_sub(self.permits.available_permits())
-    }
-
-    pub fn cookies(&self) -> &CookieJar {
-        &self.cookies
-    }
-
-    /// Ensures the daemon process is alive and returns its multiplexed [`CdpClient`].
-    pub async fn client(&self) -> Result<CdpClient, String> {
+impl Host {
+    /// The running browser's client, launching it when needed. Nothing is
+    /// launched when `unwanted` by the time its turn comes.
+    async fn client(&self, unwanted: impl Fn() -> bool) -> Result<CdpClient, String> {
         let mut guard = self.running.lock().await;
+        if unwanted() {
+            return Err("nobody waits for the browser".into());
+        }
         if let Some(ref mut daemon) = *guard {
             let exited = daemon.child.try_wait().ok().flatten();
             if reusable(
@@ -448,7 +430,11 @@ impl BrowserDaemon {
             self.pid.store(0, Ordering::Release);
             *guard = None;
         }
-        let started = spawn_daemon(&self.config).await?;
+        let started = tokio::select! {
+            biased;
+            () = self.stopping.notified() => return Err("the browser is shutting down".into()),
+            started = spawn_daemon(&self.config) => started?,
+        };
         let client = started.client.clone();
         // Enable daemon-wide target lifecycle notifications once so concurrent
         // passes share one in-memory target registry instead of polling
@@ -459,6 +445,81 @@ impl BrowserDaemon {
         self.alive.store(true, Ordering::Release);
         *guard = Some(started);
         Ok(client)
+    }
+}
+
+impl BrowserDaemon {
+    pub fn new(config: DaemonConfig) -> Self {
+        let concurrency = config.max_concurrency.max(1);
+        let cookies = CookieJar::new(&config.cookies_dir);
+        Self {
+            host: Arc::new(Host {
+                config,
+                running: Mutex::new(None),
+                stopping: Notify::new(),
+                alive: AtomicBool::new(false),
+                pid: AtomicU32::new(0),
+                browser_name: std::sync::Mutex::new(None),
+            }),
+            cookies,
+            permits: Arc::new(Semaphore::new(concurrency)),
+        }
+    }
+
+    pub fn kind(&self) -> EngineKind {
+        self.host.config.kind
+    }
+
+    pub fn headless(&self) -> bool {
+        self.host.config.headless
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.host.alive.load(Ordering::Acquire)
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        let p = self.host.pid.load(Ordering::Acquire);
+        (p != 0).then_some(p)
+    }
+
+    pub fn browser_name(&self) -> Option<String> {
+        self.host
+            .browser_name
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn max_concurrency(&self) -> usize {
+        self.host.config.max_concurrency.max(1)
+    }
+
+    /// Number of passes currently holding a context in this daemon.
+    pub fn active_passes(&self) -> usize {
+        self.max_concurrency()
+            .saturating_sub(self.permits.available_permits())
+    }
+
+    pub fn cookies(&self) -> &CookieJar {
+        &self.cookies
+    }
+
+    /// Ensures the daemon process is alive and returns its multiplexed
+    /// [`CdpClient`]. A launch belongs to the daemon rather than to the
+    /// caller: dropping this future leaves it to the others waiting, instead
+    /// of killing a browser the next one would start again on a profile
+    /// still in use.
+    pub async fn client(&self) -> Result<CdpClient, String> {
+        let host = Arc::clone(&self.host);
+        let (reply, answer) = oneshot::channel();
+        tokio::spawn(async move {
+            let client = host.client(|| reply.is_closed()).await;
+            let _ = reply.send(client);
+        });
+        answer
+            .await
+            .map_err(|_| "the browser launch ended early".to_string())?
     }
 
     /// Opens an isolated browser context (`Target.createBrowserContext`) and
@@ -494,8 +555,8 @@ impl BrowserDaemon {
             .map_err(OpenError::Failed)?;
 
         let mut ctx_params = json!({});
-        if self.config.kind == EngineKind::Chromium
-            && let Some(proxy) = proxy_override.or(self.config.proxy)
+        if self.host.config.kind == EngineKind::Chromium
+            && let Some(proxy) = proxy_override.or(self.host.config.proxy)
         {
             ctx_params["proxyServer"] = Value::String(format!("socks5://{proxy}"));
         }
@@ -526,7 +587,7 @@ impl BrowserDaemon {
             "url": "about:blank",
             "browserContextId": browser_context_id,
         });
-        if self.config.kind == EngineKind::Chromium {
+        if self.host.config.kind == EngineKind::Chromium {
             target_params["background"] = Value::Bool(true);
         }
         let target = race_cancel(cancel, client.call("Target.createTarget", target_params))
@@ -567,7 +628,7 @@ impl BrowserDaemon {
             cookies: self.cookies.clone(),
             capture_order,
             site: site.to_string(),
-            engine: self.config.kind,
+            engine: self.host.config.kind,
             browser_context_id,
             target_id,
             disposed: false,
@@ -577,12 +638,13 @@ impl BrowserDaemon {
 
     /// Gracefully stops the running daemon process, if any.
     pub async fn shutdown(&self) {
-        let mut guard = self.running.lock().await;
+        self.host.stopping.notify_waiters();
+        let mut guard = self.host.running.lock().await;
         if let Some(mut daemon) = guard.take() {
             daemon.stop().await;
         }
-        self.alive.store(false, Ordering::Release);
-        self.pid.store(0, Ordering::Release);
+        self.host.alive.store(false, Ordering::Release);
+        self.host.pid.store(0, Ordering::Release);
     }
 }
 
@@ -746,73 +808,32 @@ pub async fn pass_clearance_cancellable(
     pass.session()
         .set_event_interest(EventInterest::NavigationAndDownloads);
 
-    let nav_res = match cancel {
-        Some(c) => {
-            c.race(pass.session().call("Page.navigate", json!({ "url": url })))
-                .await
-        }
-        None => Some(
-            pass.session()
-                .call("Page.navigate", json!({ "url": url }))
-                .await,
-        ),
-    };
-    match nav_res {
-        None => {
+    match pass.navigate(url, cancel).await {
+        Ok(true) => {}
+        Ok(false) => {
             pass.dispose().await;
             return Ok(None);
         }
-        Some(Err(e)) => {
+        Err(e) => {
             pass.dispose().await;
             return Err(e);
         }
-        Some(Ok(_)) => {}
     }
 
     let deadline = Instant::now() + timeout;
-    let mut cleared = false;
-    while Instant::now() < deadline {
-        if is_stopped() {
+    let clearing = wait_cleared(pass.session_mut(), url, &is_stopped);
+    let cleared = match bounded(cancel, deadline, clearing).await {
+        Bounded::Done(Ok(Some(()))) => true,
+        Bounded::TimedOut => false,
+        Bounded::Done(Ok(None)) | Bounded::Cancelled => {
             pass.dispose().await;
             return Ok(None);
         }
-        let step = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(500));
-        let wait_res = match cancel {
-            Some(c) => match c
-                .race(crate::probe::wait_check_clear(
-                    pass.session_mut(),
-                    url,
-                    step,
-                ))
-                .await
-            {
-                Some(r) => r,
-                None => {
-                    pass.dispose().await;
-                    return Ok(None);
-                }
-            },
-            None => crate::probe::wait_check_clear(pass.session_mut(), url, step).await,
-        };
-        match wait_res {
-            crate::probe::CheckOutcome::Cleared { .. } => {
-                if crate::probe::has_clearance_cookie(pass.session())
-                    .await
-                    .unwrap_or(false)
-                {
-                    cleared = true;
-                    break;
-                }
-            }
-            crate::probe::CheckOutcome::Disconnected => {
-                pass.dispose().await;
-                return Err("browser daemon disconnected during clearance pass".into());
-            }
-            crate::probe::CheckOutcome::TimedOut => {}
+        Bounded::Done(Err(e)) => {
+            pass.dispose().await;
+            return Err(e);
         }
-    }
+    };
 
     let agent = if cleared {
         crate::probe::user_agent(pass.session()).await
@@ -835,6 +856,30 @@ pub async fn pass_clearance_cancellable(
         return Ok(None);
     }
     Ok(Some((lines, agent)))
+}
+
+/// Waits until the browser holds the clearance cookie past the check; `None`
+/// when stopped. Runs until it is dropped at the pass's deadline.
+async fn wait_cleared(
+    session: &mut CdpSession,
+    url: &str,
+    is_stopped: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<()>, String> {
+    use crate::probe::{CheckOutcome, has_clearance_cookie, wait_check_clear};
+    while !is_stopped() {
+        match wait_check_clear(session, url, Duration::from_millis(500)).await {
+            CheckOutcome::Cleared { .. } => {
+                if has_clearance_cookie(session).await.unwrap_or(false) {
+                    return Ok(Some(()));
+                }
+            }
+            CheckOutcome::Disconnected => {
+                return Err("browser daemon disconnected during clearance pass".into());
+            }
+            CheckOutcome::TimedOut => {}
+        }
+    }
+    Ok(None)
 }
 
 /// An isolated pass session owned by a [`BrowserDaemon`].
@@ -880,6 +925,23 @@ impl PassContext {
         &mut self.session
     }
 
+    /// Asks for `url`; false when cancelled first. Errs when the browser has
+    /// no page to show for it.
+    pub(crate) async fn navigate(
+        &self,
+        url: &str,
+        cancel: Option<&CancelSignal>,
+    ) -> Result<bool, String> {
+        let asked = self.session.call("Page.navigate", json!({ "url": url }));
+        let Ok(reply) = race_cancel(cancel, asked).await else {
+            return Ok(false);
+        };
+        match crate::probe::navigation_error(&reply?) {
+            Some(e) => Err(format!("Page.navigate: {e}")),
+            None => Ok(true),
+        }
+    }
+
     /// Configures the browser to deny saving downloads to disk and emit
     /// `Browser.downloadWillBegin` events for this pass's isolated context.
     pub async fn enable_download_events(&self) -> Result<(), String> {
@@ -911,6 +973,7 @@ impl PassContext {
     /// the target, disposes the isolated browser context, and releases the
     /// concurrency permit.
     pub async fn finish(mut self) -> Result<Vec<StoredCookie>, String> {
+        self.session.set_deadline(None);
         let saved = match self
             .cookies
             .capture_ordered(

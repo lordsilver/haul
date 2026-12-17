@@ -15,7 +15,44 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::client::CdpSession;
+use crate::client::{CdpEvent, CdpSession};
+
+/// Hands events to `on_event` until it returns true (something the pass acts
+/// on happened) or `next_poll` is due, however many events keep coming.
+/// Errs once the browser is gone.
+pub(crate) async fn wait_turn(
+    session: &mut CdpSession,
+    next_poll: Instant,
+    mut on_event: impl FnMut(&CdpEvent) -> bool,
+) -> Result<(), String> {
+    while Instant::now() < next_poll {
+        match tokio::time::timeout_at(next_poll.into(), session.recv_event()).await {
+            Ok(Some(ev)) if on_event(&ev) => break,
+            Ok(Some(_)) => {}
+            Ok(None) => return Err("the browser went away".into()),
+            Err(_) => break,
+        }
+    }
+    Ok(())
+}
+
+/// Whether `ev` says the main page moved on or loaded.
+pub(crate) fn page_moved(ev: &CdpEvent) -> bool {
+    match ev.method.as_str() {
+        "Page.frameNavigated" => ev.params.pointer("/frame/parentId").is_none(),
+        "Page.domContentEventFired" | "Page.loadEventFired" => true,
+        _ => false,
+    }
+}
+
+/// Why a `Page.navigate` reply is no page: the browser answers the command
+/// either way, and shows an error page of its own.
+pub fn navigation_error(reply: &Value) -> Option<&str> {
+    reply["errorText"]
+        .as_str()
+        .filter(|e| !e.is_empty() && *e != "net::ERR_ABORTED")
+        .filter(|_| reply["isDownload"].as_bool() != Some(true))
+}
 
 /// Viewport-relative layout box returned by `DOM.getBoxModel`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -463,27 +500,22 @@ pub async fn wait_check_clear(
     let deadline = Instant::now() + timeout;
     let poll_interval = Duration::from_millis(350);
 
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return CheckOutcome::TimedOut;
+    while Instant::now() < deadline {
+        let next_poll = deadline.min(Instant::now() + poll_interval);
+        let mut went = None;
+        let waited = wait_turn(session, next_poll, |ev| {
+            went = page_moved(ev)
+                .then(|| ev.params.pointer("/frame/url").and_then(Value::as_str))
+                .flatten()
+                .filter(|u| !u.is_empty() && *u != "about:blank" && *u != initial_url)
+                .map(str::to_string);
+            went.is_some()
+        })
+        .await;
+        if let Some(url) = went {
+            return CheckOutcome::Cleared { url };
         }
-        let step = remaining.min(poll_interval);
-        if let Some(ev) = session.recv_event_timeout(step).await {
-            if ev.method == "Page.frameNavigated"
-                && ev.params.pointer("/frame/parentId").is_none()
-                && let Some(url) = ev.params.pointer("/frame/url").and_then(Value::as_str)
-                && !url.is_empty()
-                && url != "about:blank"
-                && url != initial_url
-            {
-                return CheckOutcome::Cleared {
-                    url: url.to_string(),
-                };
-            }
-            continue;
-        }
-        if !session.client().is_connected() {
+        if waited.is_err() {
             return CheckOutcome::Disconnected;
         }
         if let Ok(url) = current_url(session).await
@@ -502,4 +534,5 @@ pub async fn wait_check_clear(
             return CheckOutcome::Cleared { url };
         }
     }
+    CheckOutcome::TimedOut
 }

@@ -20,7 +20,7 @@ use url::Url;
 
 use crate::{
     client::{CdpEvent, CdpSession, EventInterest},
-    daemon::{BrowserDaemon, CancelSignal, OpenError},
+    daemon::{Bounded, BrowserDaemon, CancelSignal, OpenError, bounded},
     probe,
 };
 
@@ -257,112 +257,99 @@ pub async fn pass_listing_cancellable(
     pass.session().set_fetch_guard(allow_nav);
     let _ = enable_document_guard(pass.session()).await;
 
-    let nav_res = match cancel {
-        Some(c) => {
-            c.race(pass.session().call("Page.navigate", json!({ "url": url })))
-                .await
-        }
-        None => Some(
-            pass.session()
-                .call("Page.navigate", json!({ "url": url }))
-                .await,
-        ),
-    };
-    match nav_res {
-        None => {
+    match pass.navigate(url, cancel).await {
+        Ok(true) => {}
+        Ok(false) => {
             pass.dispose().await;
             return Ok(ListingOutcome::Stopped);
         }
-        Some(Err(e)) => {
+        Err(e) => {
             pass.dispose().await;
             return Err(e);
         }
-        Some(Ok(_)) => {}
     }
 
     let deadline = Instant::now() + timeout;
-    let poll = Duration::from_millis(250);
-    let settle_after = Duration::from_millis(900);
-    let mut last_signature: Option<(usize, usize)> = None;
-    let mut stable_since: Option<Instant> = None;
-
-    while Instant::now() < deadline {
-        if is_stopped() {
+    let listed = list_page(pass.session_mut(), &is_stopped, on_links);
+    let outcome = match bounded(cancel, deadline, listed).await {
+        Bounded::Done(Ok(outcome)) => outcome,
+        Bounded::Done(Err(e)) => {
             pass.dispose().await;
+            return Err(format!("browser daemon disconnected during listing: {e}"));
+        }
+        Bounded::TimedOut => ListingOutcome::TimedOut,
+        Bounded::Cancelled => ListingOutcome::Stopped,
+    };
+    if outcome == ListingOutcome::Stopped {
+        pass.dispose().await;
+    } else {
+        let _ = pass.finish().await;
+    }
+    Ok(outcome)
+}
+
+/// Offers the page's links until some are taken or the page settles. Runs
+/// until it is dropped at the pass's deadline.
+async fn list_page(
+    session: &mut CdpSession,
+    is_stopped: &(dyn Fn() -> bool + Sync),
+    on_links: &(dyn Fn(&PageLinks) -> bool + Sync),
+) -> Result<ListingOutcome, String> {
+    const POLL: Duration = Duration::from_millis(250);
+    const SETTLE: Duration = Duration::from_millis(900);
+    let mut last: Option<(PageLinks, Instant)> = None;
+    let mut next_poll = Instant::now() + POLL;
+
+    loop {
+        probe::wait_turn(session, next_poll, probe::page_moved).await?;
+        next_poll = Instant::now() + POLL;
+        if is_stopped() {
             return Ok(ListingOutcome::Stopped);
         }
 
-        let step = deadline.saturating_duration_since(Instant::now()).min(poll);
-        if let Some(c) = cancel {
-            if c.race(pass.session_mut().recv_event_timeout(step))
-                .await
-                .is_none()
-            {
-                pass.dispose().await;
-                return Ok(ListingOutcome::Stopped);
-            }
-        } else {
-            let _ = pass.session_mut().recv_event_timeout(step).await;
-        }
-        for _ in 0..64 {
-            if pass.session_mut().try_recv_event().is_none() {
-                break;
-            }
-        }
-
-        if !pass.session().client().is_connected() {
-            pass.dispose().await;
-            return Err("browser daemon disconnected during listing pass".into());
-        }
-
         // Wait until the initial navigation has left `about:blank`.
-        let cur_url = probe::current_url(pass.session()).await.unwrap_or_default();
+        let cur_url = probe::current_url(session).await.unwrap_or_default();
         if cur_url.is_empty() || cur_url == "about:blank" {
             continue;
         }
 
-        // Check-quiet: never extract links while an interstitial check is up.
-        if probe::is_interstitial_check(pass.session())
-            .await
-            .unwrap_or(false)
+        // Check-quiet: never extract links while an interstitial check is up,
+        // nor settle while a section says it is still loading.
+        if probe::is_interstitial_check(session).await.unwrap_or(false)
+            || probe::query_selector(session, "[aria-busy=\"true\"]")
+                .await
+                .ok()
+                .flatten()
+                .is_some()
         {
-            stable_since = None;
+            last = None;
             continue;
         }
 
-        // Wait if a dynamic section marks itself aria-busy="true".
-        if probe::query_selector(pass.session(), "[aria-busy=\"true\"]")
-            .await
-            .ok()
-            .flatten()
-            .is_some()
-        {
-            stable_since = None;
+        let Ok(found) = extract_page_links(session).await else {
             continue;
+        };
+        if last.as_ref().is_none_or(|(seen, _)| *seen != found)
+            && !found.is_empty()
+            && on_links(&found)
+        {
+            return Ok(ListingOutcome::Listed);
         }
-
-        if let Ok(found) = extract_page_links(pass.session()).await {
-            if !found.is_empty() && on_links(&found) {
-                let _ = pass.finish().await;
-                return Ok(ListingOutcome::Listed);
+        // Its text may change for ever (a clock), so only links restart the
+        // wait: other links are a change even when there are as many.
+        let since = match &last {
+            Some((seen, since))
+                if seen.links == found.links && seen.downloads == found.downloads =>
+            {
+                *since
             }
-            let sig = (found.links.len(), found.downloads.len());
-            if last_signature == Some(sig) {
-                if let Some(since) = stable_since
-                    && since.elapsed() >= settle_after
-                {
-                    let _ = pass.finish().await;
-                    return Ok(ListingOutcome::Settled);
-                }
-            } else {
-                last_signature = Some(sig);
-                stable_since = Some(Instant::now());
-            }
+            _ => Instant::now(),
+        };
+        if since.elapsed() >= SETTLE {
+            return Ok(ListingOutcome::Settled);
         }
+        last = Some((found, since));
     }
-
-    let _ = pass.finish().await;
-    Ok(ListingOutcome::TimedOut)
 }
 
 pub(crate) fn resolve_http_url(base: Option<&Url>, raw: &str) -> Option<String> {

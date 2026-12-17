@@ -25,8 +25,8 @@ pub mod probe;
 pub mod walk;
 
 pub use client::{
-    CdpClient, CdpEvent, CdpSession, DownloadWillBegin, EventInterest, FetchAction, TargetInfo,
-    context_pages_from_value, parse_download_will_begin,
+    CdpClient, CdpEvent, CdpSession, DownloadWillBegin, EventInterest, FetchAction, Resources,
+    TargetInfo, context_pages_from_value, parse_download_will_begin,
 };
 pub use cookies::{CookieJar, StoredCookie, session_clearance_lines, session_cookie_header_for};
 pub use daemon::{

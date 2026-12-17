@@ -213,7 +213,15 @@ impl Drop for PendingCall<'_> {
             .remove(&self.1);
     }
 }
-type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, String>>>;
+/// A command waiting for its reply.
+struct Waiter {
+    reply: oneshot::Sender<Result<Value, String>>,
+    /// The reply is the target inventory, which the reader applies itself:
+    /// lifecycle events that follow it on the wire must not be undone by a
+    /// caller that wakes up later.
+    inventory: bool,
+}
+type PendingMap = HashMap<u64, Waiter>;
 type SessionMap = HashMap<String, SessionEntry>;
 type FetchHandler = Arc<dyn Fn(&Value) -> FetchAction + Send + Sync>;
 type GuardMap = HashMap<String, FetchHandler>;
@@ -253,6 +261,21 @@ impl Drop for Inner {
         self.connected.store(false, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
     }
+}
+
+/// Counts of what a connection keeps ([`CdpClient::resources`]): all but the
+/// browser's own targets go back to zero once every pass is over.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Resources {
+    pub pending: usize,
+    pub sessions: usize,
+    pub fetch_handlers: usize,
+    pub auto_dialogs: usize,
+    pub frames: usize,
+    pub contexts: usize,
+    pub downloads: usize,
+    pub targets: usize,
+    pub target_contexts: usize,
 }
 
 /// Shared handle to a single multiplexed CDP WebSocket connection.
@@ -384,6 +407,25 @@ impl CdpClient {
         let _ = self.inner.shutdown_tx.send(true);
     }
 
+    /// What this connection holds at the moment, for tests of cleanup.
+    pub fn resources(&self) -> Resources {
+        fn len<T>(m: &Mutex<T>, len: impl Fn(&T) -> usize) -> usize {
+            len(&m.lock().unwrap_or_else(|e| e.into_inner()))
+        }
+        let i = &self.inner;
+        Resources {
+            pending: len(&i.pending, HashMap::len),
+            sessions: len(&i.sessions, HashMap::len),
+            fetch_handlers: len(&i.guards, HashMap::len),
+            auto_dialogs: len(&i.auto_dialogs, HashSet::len),
+            frames: len(&i.frame_sessions, HashMap::len),
+            contexts: len(&i.context_sessions, HashMap::len),
+            downloads: len(&i.download_sessions, HashMap::len),
+            targets: len(&i.targets, HashMap::len),
+            target_contexts: len(&i.target_contexts, HashMap::len),
+        }
+    }
+
     /// Enables daemon-wide target lifecycle notifications
     /// (`Target.setDiscoverTargets`) and seeds the shared target registry once.
     pub async fn enable_target_discovery(&self) -> Result<(), String> {
@@ -433,32 +475,15 @@ impl CdpClient {
     }
 
     async fn sync_targets_locked(&self) -> Result<(), String> {
-        let reply = self.call("Target.getTargets", json!({})).await?;
-        let mut new_targets = HashMap::new();
-        let mut new_contexts = HashMap::new();
-        for raw in reply["targetInfos"].as_array().into_iter().flatten() {
-            if let Some(info) = TargetInfo::from_cdp(raw) {
-                if let Some(ref bcid) = info.browser_context_id {
-                    new_contexts.insert(info.target_id.clone(), bcid.clone());
-                }
-                new_targets.insert(info.target_id.clone(), info);
-            }
-        }
-        *self.inner.targets.lock().unwrap_or_else(|e| e.into_inner()) = new_targets;
-        {
-            let mut ctxs = self
-                .inner
-                .target_contexts
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            ctxs.extend(new_contexts);
-        }
-        *self
-            .inner
-            .last_target_sync
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-        Ok(())
+        self.request(
+            None,
+            "Target.getTargets",
+            json!({}),
+            DEFAULT_CALL_TIMEOUT,
+            true,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Returns page target IDs belonging to `browser_context_id` and the
@@ -539,6 +564,18 @@ impl CdpClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, String> {
+        self.request(session_id, method, params, timeout, false)
+            .await
+    }
+
+    async fn request(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        inventory: bool,
+    ) -> Result<Value, String> {
         if !self.is_connected() {
             return Err("CDP connection closed".into());
         }
@@ -556,7 +593,13 @@ impl CdpClient {
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(id, tx);
+            .insert(
+                id,
+                Waiter {
+                    reply: tx,
+                    inventory,
+                },
+            );
 
         let _pending = PendingCall(&self.inner.pending, id);
         if self.inner.tx.send(msg.to_string()).is_err() {
@@ -567,8 +610,8 @@ impl CdpClient {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err("CDP connection closed".into()),
             Err(_) => Err(format!(
-                "CDP timeout after {}s on {method}",
-                timeout.as_secs()
+                "CDP timeout after {:.1}s on {method}",
+                timeout.as_secs_f32()
             )),
         }
     }
@@ -638,6 +681,7 @@ impl CdpClient {
             isolated_world: None,
             events: rx,
             dropped,
+            deadline: None,
         })
     }
 
@@ -660,6 +704,46 @@ impl CdpClient {
     }
 }
 
+/// Replaces the target registry with a `Target.getTargets` reply. Runs on the
+/// reader, so the registry changes in the order the browser told of it.
+fn apply_inventory(inner: &Inner, reply: &Value) -> Result<(), String> {
+    let infos = reply["targetInfos"]
+        .as_array()
+        .ok_or_else(|| "Target.getTargets returned no targetInfos".to_string())?;
+    let targets: HashMap<String, TargetInfo> = infos
+        .iter()
+        .filter_map(TargetInfo::from_cdp)
+        .map(|info| (info.target_id.clone(), info))
+        .collect();
+    let attached: HashSet<String> = inner
+        .frame_sessions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect();
+    {
+        let mut contexts = inner
+            .target_contexts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // Without lifecycle events nothing else retires a closed target. An
+        // attached one stays: not every engine names its context here.
+        contexts.retain(|id, _| targets.contains_key(id) || attached.contains(id));
+        contexts.extend(
+            targets.values().filter_map(|info| {
+                Some((info.target_id.clone(), info.browser_context_id.clone()?))
+            }),
+        );
+    }
+    *inner.targets.lock().unwrap_or_else(|e| e.into_inner()) = targets;
+    *inner
+        .last_target_sync
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    Ok(())
+}
+
 fn handle_incoming_message(inner: &Inner, value: Value) {
     if let Some(id) = value.get("id").and_then(Value::as_u64) {
         let reply = if let Some(err) = value.get("error") {
@@ -677,8 +761,16 @@ fn handle_incoming_message(inner: &Inner, value: Value) {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
-        if let Some(tx) = waiter {
-            let _ = tx.send(reply);
+        if let Some(waiter) = waiter {
+            let reply = if waiter.inventory {
+                reply.and_then(|inventory| {
+                    apply_inventory(inner, &inventory)?;
+                    Ok(inventory)
+                })
+            } else {
+                reply
+            };
+            let _ = waiter.reply.send(reply);
         }
         return;
     }
@@ -1000,8 +1092,8 @@ fn resolve_event_session(
 
 fn clear_inner_state(inner: &Inner) {
     let mut pending = inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-    for (_, tx) in pending.drain() {
-        let _ = tx.send(Err("CDP connection closed".into()));
+    for (_, waiter) in pending.drain() {
+        let _ = waiter.reply.send(Err("CDP connection closed".into()));
     }
     inner
         .sessions
@@ -1090,9 +1182,17 @@ pub struct CdpSession {
     isolated_world: Option<i64>,
     events: mpsc::Receiver<CdpEvent>,
     dropped: Arc<AtomicU64>,
+    deadline: Option<Instant>,
 }
 
 impl CdpSession {
+    /// Holds every [`CdpSession::call`] to `deadline` besides its own
+    /// timeout, so one unanswered command cannot outlive the pass's time.
+    /// [`CdpSession::call_timeout`] is not held to it.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
@@ -1126,8 +1226,18 @@ impl CdpSession {
 
     /// Sends a session-scoped CDP command with the default timeout.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let timeout = match self.deadline {
+            None => DEFAULT_CALL_TIMEOUT,
+            Some(at) => {
+                let left = at.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(format!("no time left for {method}"));
+                }
+                left.min(DEFAULT_CALL_TIMEOUT)
+            }
+        };
         self.client
-            .call_in(Some(&self.session_id), method, params, DEFAULT_CALL_TIMEOUT)
+            .call_in(Some(&self.session_id), method, params, timeout)
             .await
     }
 
@@ -1237,10 +1347,22 @@ impl CdpSession {
                 )
                 .await
             {
-                Ok(answer) if answer.get("exceptionDetails").is_some()=>return Err("isolated evaluation threw an exception".into()),
-Ok(answer) => return answer["result"].get("value").cloned().ok_or_else(||"isolated evaluation returned no value".into()),
+                Ok(answer) if answer.get("exceptionDetails").is_some() => {
+                    return Err("isolated evaluation threw an exception".into());
+                }
+                Ok(answer) => {
+                    return answer["result"]
+                        .get("value")
+                        .cloned()
+                        .ok_or_else(|| "isolated evaluation returned no value".into());
+                }
                 Err(e) => {
                     self.isolated_world = None;
+                    // Only a navigation that took the world away is worth
+                    // another try: a silent page stays silent.
+                    if e.starts_with("CDP timeout") || !self.client.is_connected() {
+                        return Err(e);
+                    }
                     failed = e;
                 }
             }

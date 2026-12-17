@@ -820,15 +820,9 @@ async fn drive_pass(
             Duration::from_secs(30),
         )
         .await;
-    if let Err(e) = navigation.and_then(|reply| {
-        if reply["isDownload"].as_bool() != Some(true)
-            && let Some(reason) = reply["errorText"]
-                .as_str()
-                .filter(|s| !s.is_empty() && *s != "net::ERR_ABORTED")
-        {
-            return Err(format!("Page.navigate: {reason}"));
-        }
-        Ok(())
+    if let Err(e) = navigation.and_then(|reply| match probe::navigation_error(&reply) {
+        Some(reason) => Err(format!("Page.navigate: {reason}")),
+        None => Ok(()),
     }) {
         let error = if e.contains("CDP timeout") {
             "DevTools: no answer to Page.navigate".to_string()
@@ -1128,6 +1122,7 @@ async fn drive_loop(
     const TARGET_RECONCILE_INTERVAL: Duration = Duration::from_secs(5);
 
     loop {
+        pass_ctx.session_mut().set_deadline(None);
         if p.handle.stop.load(Ordering::Relaxed) {
             return Ok(Outcome::Closed(Closed::Stopped));
         }
@@ -1250,6 +1245,9 @@ async fn drive_loop(
         let cur_refused = haul_core::lock::held(fetch_state).refused;
         let gap = pass_ctx.session().dropped_events();
         if gap == 0 && Instant::now() < deadline {
+            // One silent command of this turn must not hold the pass past
+            // its time; what it hands back at the end is read without this.
+            pass_ctx.session_mut().set_deadline(Some(deadline));
             // Close popup tabs opened inside THIS pass's BrowserContext only; uses
             // the daemon-wide target registry (zero per-pass Target.getTargets
             // polling) with periodic single-flight reconciliation.
@@ -1380,6 +1378,7 @@ async fn drive_loop(
                 );
             }
         }
+        pass_ctx.session_mut().set_deadline(None);
         let final_read = gap > 0 || Instant::now() >= deadline;
         let expression =
             "JSON.stringify(window.__haulHandoff || {folderStage:window.__haulFolderStage})";
@@ -2327,6 +2326,8 @@ async fn click_selector(session: &CdpSession, selector: &str) -> Result<Value, S
 }
 
 async fn look(session: &mut CdpSession) -> Look {
+    // What a pass ends on is worth reading past its time.
+    session.set_deadline(None);
     let page = session
         .evaluate_apart(LOOK)
         .await
