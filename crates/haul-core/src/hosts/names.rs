@@ -26,10 +26,14 @@ pub(super) const ALIASES: &[(&str, &str)] = &[
     ("mega.co.nz", "mega.nz"),
     ("rentry.org", "rentry.co"),
     ("paste.ee", "pastee.dev"),
+    ("jpst.it", "justpaste.it"),
+    ("graph.org", "telegra.ph"),
+    ("filecrypt.co", "filecrypt.cc"),
+    ("filecrypt.to", "filecrypt.cc"),
 ];
 
 /// Every site Haul has code for, a host's other domains left out: its file
-/// hosts, wrappers and pastebins, which the Hosts view lists whether a link
+/// hosts, wrappers and pastebins, and the shorteners it knows by name, which the Hosts view lists whether a link
 /// is on them yet or not.
 pub fn known_sites() -> Vec<String> {
     let alias = |name: &&str| ALIASES.iter().any(|(a, _)| a == name);
@@ -37,6 +41,7 @@ pub fn known_sites() -> Vec<String> {
         .iter()
         .flat_map(|k| k.names.iter())
         .chain(generic::PASTES)
+        .chain(generic::SHORTENERS)
         .filter(|name| !alias(name))
         .map(|name| name.to_string())
         .collect()

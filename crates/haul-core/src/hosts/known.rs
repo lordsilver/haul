@@ -330,7 +330,7 @@ pub(super) static KNOWN: &[Known] = &[
         ..HOST
     },
     Known {
-        names: &["filecrypt.cc"],
+        names: &["filecrypt.cc", "filecrypt.co", "filecrypt.to"],
         site: &sites::Filecrypt,
         wraps: true,
         free: Free {
@@ -484,6 +484,9 @@ mod presses_tests {
     fn a_page_on_a_site_haul_has_no_code_for_is_walked_to_one_it_has() {
         use super::{walk_ends_at, walks};
         assert!(walks("https://short.example/abc123"));
+        // A shortener known by name is walked too, never an end.
+        assert!(walks("https://ouo.io/AAAAAA"));
+        assert!(!walk_ends_at("https://ouo.io/AAAAAA"));
         assert!(!walks("https://filecrypt.cc/Container/AAAAAAAA.html"));
         assert!(!walks("https://paste2.org/paste/example-set"));
         assert!(!walks("https://pixeldrain.com/u/abc123"));

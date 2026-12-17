@@ -48,7 +48,9 @@ pub(crate) use stand_in::asked as stand_in_asked;
 pub use stand_in::{reach, real, set_stand_in, stand_in};
 
 pub(crate) use generic::{gate_message, gated_page};
-pub use generic::{is_paste, is_paste_host, keep_shown_text, pasted_links, short_title};
+pub use generic::{
+    is_paste, is_paste_host, is_shortener_host, keep_shown_text, pasted_links, short_title,
+};
 pub use gofile::{PageAnswer, page_answer};
 pub use headers::page_retry_after;
 pub(crate) use onefichier::look_batch as check_onefichier;
@@ -322,9 +324,13 @@ pub async fn allowance(cx: &Cx<'_>, host: &str) -> Option<Allowance> {
 }
 
 /// Whether a link is worth adding when it shows up on the clipboard: a host
-/// Haul knows, or a link to a file rather than to a web page.
+/// Haul knows, a shortener's link, or a link to a file rather than to a web
+/// page.
 pub fn is_download_link(url: &str) -> bool {
-    if known_of(url).is_some() || is_paste(url) {
+    if known_of(url).is_some()
+        || is_paste(url)
+        || url::Url::parse(url).is_ok_and(|u| generic::is_short_link(&u))
+    {
         return true;
     }
     // A page that names a file (`name.rar.html`), or whose address ends
@@ -639,7 +645,9 @@ pub fn reads_past_check(url: &str) -> bool {
 pub fn listed_links(text: &str, page: &str, downloads: &[String]) -> Vec<String> {
     url::Url::parse(page).map_or_else(
         |_| Vec::new(),
-        |base| generic::merge_links(text, &base, page, downloads),
+        // A browser may be pages away from the one asked for, on a blog that
+        // advertises shorteners: only its download section lists them.
+        |base| generic::merge_links(text, &base, page, downloads, false),
     )
 }
 
@@ -806,7 +814,13 @@ mod tests {
 
     #[test]
     fn every_host_is_known_once() {
-        let mut names: Vec<&str> = KNOWN.iter().flat_map(|k| k.names.iter().copied()).collect();
+        let mut names: Vec<&str> = KNOWN
+            .iter()
+            .flat_map(|k| k.names)
+            .chain(generic::PASTES)
+            .chain(generic::SHORTENERS)
+            .copied()
+            .collect();
         let all = names.len();
         names.sort_unstable();
         names.dedup();
@@ -881,6 +895,8 @@ mod tests {
         ));
         assert!(is_download_link("https://fileguard.cc/9f8e7d6c5b/1fichier"));
         assert!(is_download_link("https://filecrypt.cc/DLC/0123ABCDEF.dlc"));
+        assert!(is_download_link("https://ouo.io/AAAAAA"));
+        assert!(!is_download_link("https://ouo.io/"));
         // Pastes are lists of links to take.
         assert!(is_download_link("https://zpaste.net/p/q7r6s"));
         // Any other page may list download links: looked at, not taken
@@ -920,6 +936,8 @@ mod tests {
         assert!(wraps("https://fileguard.cc/9f8e7d6c5b"));
         assert!(wraps("https://filecrypt.cc/DLC/0123ABCDEF.dlc"));
         assert!(wraps("https://www.filecrypt.cc/Container/0123ABCDEF.html"));
+        assert!(wraps("https://filecrypt.co/Container/0123ABCDEF.html"));
+        assert!(wraps("https://filecrypt.to/Container/0123ABCDEF.html"));
         assert!(!wraps("https://pixeldrain.com/u/AbCd1234"));
     }
 

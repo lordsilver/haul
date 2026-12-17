@@ -1053,12 +1053,12 @@ pub(super) fn counts(
     }
 }
 
-/// What site `name` is to Haul: a wrapper's or a paste's by its name, a
+/// What site `name` is to Haul: a wrapper's (a shortener's too) or a paste's by its name, a
 /// host when Haul has code for it as one, else a site (a page Haul reads
 /// links from, or a host it has no code for, used as any web server).
 pub(super) fn site_kind(name: &str) -> SiteKind {
     let name = hosts::main_name(name);
-    if hosts::wraps_host(&name) {
+    if hosts::wraps_host(&name) || hosts::is_shortener_host(&name) {
         SiteKind::Wrapper
     } else if hosts::is_paste_host(&name) {
         SiteKind::Paste
@@ -1800,7 +1800,9 @@ mod tests {
     fn sites_are_hosts_wrappers_pastes_or_pages() {
         assert_eq!(site_kind("pixeldrain.com"), "host");
         assert_eq!(site_kind("filecrypt.cc"), "wrapper");
+        assert_eq!(site_kind("ouo.io"), "wrapper");
         assert_eq!(site_kind("zpaste.net"), "paste");
+        assert_eq!(site_kind("jpst.it"), "paste");
         // A site Haul has no code for, files on it or not.
         assert_eq!(site_kind("files.example"), "site");
         assert_eq!(site_kind("links.example"), "site");

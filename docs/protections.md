@@ -80,10 +80,17 @@ walks other sites through the generic route. Probed 2026-12-14:
 | ControlC (`controlc.com`) | Cloudflare | Turnstile **script embedded**, no challenge (200) | |
 | Pastes.io (`pastes.io`) | Cloudflare | none — passes | |
 | Paste.ee (`paste.ee`) | Caddy | — | **301s to `pastee.dev`**; `paste.ee` is now an alias of `pastee.dev`, which is what the paste list holds, so pastes are recognised at either domain |
+| Pastelink (`pastelink.net`), Telegraph (`telegra.ph`, `graph.org`), Notes.io (`notes.io`), Pastebin.pl (`pastebin.pl`), PasteCode (`pastecode.io`), BitBin (`bitbin.it`), dpaste (`dpaste.com`) | not recorded | none — passes | added 2026-12-17, once a public paste of each showed its text in the HTML |
 | PrivateBin (`privatebin.net`) | nginx 1.30 | none — passes | |
 | Anotepad (`anotepad.com`) | nginx 1.22 | none — passes | |
 | Fuckingfast (`fuckingfast.net`) | Cloudflare | **challenged — 403 "Just a moment..."** | no resolver code; walked by the generic route, whose page recipe presses its download button once past the check |
 | MegaUp (`megaup.net`) | plain nginx | none | mentioned in `hosts.md` as a host seen through the generic route; no `KNOWN` entry (see the main table) |
+
+Haul also knows link shorteners, link protectors and mirror indexes by name (the
+fixed `SHORTENERS` list in `generic.rs`), so a page's link to one is taken. It has
+no code for them: their pages are walked. Each front page answered on 2026-12-17;
+`ouo.io`, `ouo.press`, `linkjust.com` and `work.ink` answered with a check. Being on
+the list says nothing of whether a walk reaches the end.
 
 ## Caveats
 

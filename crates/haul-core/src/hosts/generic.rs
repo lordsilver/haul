@@ -926,7 +926,78 @@ pub(super) const PASTES: &[&str] = &[
     "pastee.dev",
     "privatebin.net",
     "anotepad.com",
+    "pastelink.net",
+    "telegra.ph",
+    "notes.io",
+    "pastebin.pl",
+    "pastecode.io",
+    "bitbin.it",
+    "dpaste.com",
 ];
+
+/// Sites whose links stand for links elsewhere and that Haul has no code
+/// for: link shorteners, link protectors and mirror indexes. A page's link
+/// to one is taken ([`links_in`]) and the Hosts view lists them with the
+/// wrappers; their pages are walked like any other ([`super::walks`]).
+/// Shorteners anyone uses for any page (a plain redirect) are not here: a
+/// link to one says nothing of a download.
+pub(super) const SHORTENERS: &[&str] = &[
+    "adfoc.us",
+    "bc.vc",
+    "clk.sh",
+    "clksz.com",
+    "cpmlink.net",
+    "cuty.io",
+    "droplink.co",
+    "exe.io",
+    "exeo.app",
+    "exey.io",
+    "fc.lc",
+    "gplinks.co",
+    "link-to.net",
+    "linkjust.com",
+    "linkvertise.com",
+    "loot-link.com",
+    "lootdest.org",
+    "mboost.me",
+    "oii.io",
+    "ouo.io",
+    "ouo.press",
+    "rekonise.com",
+    "shorte.st",
+    "shrinki.cc",
+    "shrinkme.click",
+    "shrinkme.io",
+    "srnky.com",
+    "sub2unlock.com",
+    "tmearn.com",
+    "tmearn.net",
+    "try2link.com",
+    "uii.io",
+    "work.ink",
+    "za.gl",
+    // Link protectors.
+    "hide.cx",
+    "keeplinks.org",
+    "tolink.to",
+    // Mirror indexes.
+    "mirrorace.org",
+    "multiup.io",
+    "multiup.org",
+];
+
+/// Whether host `name` is a shortener, a link protector or a mirror index
+/// Haul knows by name only ([`SHORTENERS`]).
+pub fn is_shortener_host(name: &str) -> bool {
+    !super::generic_only() && SHORTENERS.contains(&name)
+}
+
+/// Whether `url` is a link on one of [`SHORTENERS`] that may lead to a
+/// download: not its front page, nor a banner that invites to join it.
+pub fn is_short_link(url: &url::Url) -> bool {
+    let path = url.path().trim_matches('/');
+    is_shortener_host(&host_of(url.as_str())) && !path.is_empty() && !path.starts_with("ref/")
+}
 
 /// Scripts and styles, whose addresses are no paste's list.
 static SCRIPT: LazyLock<Regex> =
@@ -996,7 +1067,8 @@ pub fn pasted_links(shown: &[String], page: &str) -> Vec<String> {
             // knows, where a file's or a list's name would be anything else.
             let u = url::Url::parse(&format!("https://{s}")).ok()?;
             let host = host_of(u.as_str());
-            (super::known(&host).is_some() || PASTES.contains(&host.as_str())).then_some(u)
+            (super::known(&host).is_some() || PASTES.contains(&host.as_str()) || is_short_link(&u))
+                .then_some(u)
         })
         .filter(|u| matches!(u.scheme(), "http" | "https"))
         .filter(|u| host_of(u.as_str()) != site && (u.path().len() > 1 || u.query().is_some()))
@@ -1021,16 +1093,23 @@ static FILE_EXTENSION: LazyLock<Regex> =
 /// left out.
 pub(super) fn links_in(page: &str, base: &url::Url, own: &str) -> Vec<String> {
     let page = super::html_links::without_ads(page);
-    merge_links(&page, base, own, &super::html_links::downloads(&page))
+    // The blogs a shortener leads through advertise others of its kind:
+    // only the page that was asked for lists any.
+    let shorteners = !is_shortener_host(&host_of(own)) && site_of(base.as_str()) == site_of(own);
+    let downloads = super::html_links::downloads(&page);
+    merge_links(&page, base, own, &downloads, shorteners)
 }
 
 /// The HTTP parser and browser both know which links were in the
-/// download section. A short link outside it has no such evidence.
+/// download section. A short link outside it has no such evidence, unless
+/// its site is one of [`SHORTENERS`] and the page may list them
+/// (`shorteners`).
 pub(super) fn merge_links(
     page: &str,
     base: &url::Url,
     own: &str,
     downloads: &[String],
+    shorteners: bool,
 ) -> Vec<String> {
     let page = &EMBEDDED.replace_all(page, " ");
     let mut plain = std::borrow::Cow::Borrowed(page.as_ref());
@@ -1089,8 +1168,10 @@ pub(super) fn merge_links(
                 u.set_fragment(None);
                 return Some(u.to_string());
             }
+            let short = shorteners && is_short_link(&u);
             let u = u.to_string();
-            (wraps(&u)
+            (short
+                || wraps(&u)
                 || super::known_of(&u).is_some_and(|k| !k.wraps())
                 || download_links.contains(&u)
                 || (site_of(&u) != own_site_of && names_file(&u)))
@@ -1313,6 +1394,38 @@ https://unknown.example/f/x?y=1&amp;z=2</pre></body></html>"#;
         let ads = r#"<a href="https://anon.example/?https://casino.example/win">Win</a>
             <a href="https://go.example/go?u=aHR0cHM6Ly9jYXNpbm8uZXhhbXBsZS93aW4=">Win</a>"#;
         assert!(find(ads).is_empty(), "{:?}", find(ads));
+    }
+
+    #[test]
+    fn a_page_lists_links_on_known_shorteners_but_no_invitation_to_one() {
+        let page = r#"<p><a href="https://ouo.io/AAAAAA">Part 1</a>
+            <a href="https://short.example/abc123">Elsewhere</a>
+            <a href="https://www.keeplinks.org/p1/abc123">All parts</a>
+            <a href="https://ouo.io/ref/abc123">Earn money</a>
+            <a href="https://ouo.io/">Shortener</a></p>"#;
+        let own = "https://blog.example/post/1";
+        let base = url::Url::parse(own).unwrap();
+        assert_eq!(
+            links_in(page, &base, own),
+            [
+                "https://ouo.io/AAAAAA",
+                "https://www.keeplinks.org/p1/abc123"
+            ]
+        );
+        // A shortener's own page, and a blog it leads through, advertise
+        // others: the walk goes on instead.
+        assert!(links_in(page, &base, "https://exe.io/abc123").is_empty());
+        assert!(links_in(page, &base, "https://short.example/abc123").is_empty());
+    }
+
+    #[test]
+    fn a_paste_names_a_known_shorteners_link_without_its_scheme() {
+        let shown =
+            ["ouo.io/AAAAAA", "short.example/abc123", "ouo.io/ref/abc123"].map(String::from);
+        assert_eq!(
+            pasted_links(&shown, "https://paste2.org/paste/abc123"),
+            ["https://ouo.io/AAAAAA"]
+        );
     }
 
     #[test]

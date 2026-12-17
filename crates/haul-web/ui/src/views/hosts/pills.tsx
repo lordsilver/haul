@@ -131,7 +131,10 @@ export function Pills({ h, proxy }: { h: HostView; proxy: boolean }) {
 export const HEADINGS: Record<HostView['group'], [string, string]> = {
   preferred: ['Preferred hosts, in order', 'A file downloads from the first of these that has it.'],
   other: ['Other hosts', 'Used when no preferred host has the file, the fastest first; one switched off never.'],
-  wrapper: ['Wrappers', 'Sites that hold download links on file hosts (containers, link protectors).'],
+  wrapper: [
+    'Wrappers',
+    'Sites that lead to download links on file hosts (containers, link protectors, shorteners, mirror indexes).',
+  ],
   paste: ['Pastebins', 'Paste sites whose pages list links.'],
   site: ['Other sites', 'Sites Haul has no code for that you gave a setting; the rest are used without one.'],
 };

@@ -323,7 +323,7 @@
       // button names the attribute holding its id
       // (`DownloadDLC(this.getAttribute('data-…'))`). That link is not
       // gated, and stands in when Haul finds nothing in the page.
-      site: /(^|\.)filecrypt\.cc$/,
+      site: /(^|\.)filecrypt\.(cc|co|to)$/,
       watch() {
         // Out of sight, "Not Found" ends the pass instead of waiting out its
         // time for nobody. The site says it of a deleted container and to an
